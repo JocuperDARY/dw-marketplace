@@ -41,16 +41,18 @@ function normalizeProjectPath(filePath) {
   return String(filePath || '').replace(/\\/g, '/');
 }
 
-const DEFAULT_MODEL = 'gpt-6.2-sol';
+const DEFAULT_MODEL = process.env.GPT_BRIDGE_BALANCED_MODEL || 'gpt-6.2-sol';
 const DEFAULT_EFFORT = 'medium';
-const SUPPORTED_MODELS = new Set(['gpt-6.1-terra', DEFAULT_MODEL, 'gpt-6.2-astra']);
+const FAST_MODEL = process.env.GPT_BRIDGE_FAST_MODEL || 'gpt-6.1-terra';
+const MAX_MODEL = process.env.GPT_BRIDGE_MAX_MODEL || 'gpt-6.2-astra';
+const SUPPORTED_MODELS = new Set([FAST_MODEL, DEFAULT_MODEL, MAX_MODEL]);
 const SUPPORTED_MODEL_IDS = [...SUPPORTED_MODELS].join(', ');
 const EFFORTS = new Set(['low', 'medium', 'high']);
 
 const PROFILES = {
-  fast:     { model: 'gpt-6.1-terra', mode: 'strict',    effort: 'low' },
-  balanced: { model: DEFAULT_MODEL,  mode: 'workspace', effort: DEFAULT_EFFORT },
-  max:      { model: 'gpt-6.2-astra', mode: 'full',      effort: 'high' },
+  fast:     { model: FAST_MODEL,    mode: 'strict',    effort: 'low' },
+  balanced: { model: DEFAULT_MODEL, mode: 'workspace', effort: DEFAULT_EFFORT },
+  max:      { model: MAX_MODEL,     mode: 'full',      effort: 'high' },
 };
 
 const SANDBOX_BY_MODE = {
@@ -80,7 +82,7 @@ const TOOL_DEF = {
       },
       model: {
         type: 'string',
-        description: `Allowed model IDs: ${SUPPORTED_MODEL_IDS}. Matching is case-insensitive and ignores leading and trailing whitespace. Default: ${DEFAULT_MODEL}, also on resume. Check provider support for the model and effort. Mutually exclusive with profile.`,
+        description: `Preset model IDs: ${SUPPORTED_MODEL_IDS}; any non-retired model ID from gpt_doctor is also accepted (case-insensitive, trims outer whitespace). Default: ${DEFAULT_MODEL}, also on resume. Check provider support for the model and effort. Mutually exclusive with profile.`,
       },
       mode: {
         type: 'string',
