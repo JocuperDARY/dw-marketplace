@@ -1,21 +1,34 @@
 {
   "name": "gpt-bridge",
-  "version": "3.0.0",
-  "description": "MCP Server bridging Claude Code to GPT via Codex CLI",
-  "license": "Apache-2.0",
+  "version": "4.0.0",
+  "description": "MCP Server supporting persistent Codex app-server GPT subagents, Swarm-isolated workers, and legacy synchronous gpt calls",
   "type": "module",
   "main": "index.js",
-  "bin": { "gpt-bridge": "./index.js" },
-  "scripts": { "test": "node test/gpt-bridge.test.js" },
+  "bin": {
+    "gpt-bridge": "index.js"
+  },
+  "files": [
+    "index.js",
+    "src/",
+    "skills/",
+    "plugin.json",
+    "mcp.json",
+    ".mcp.json",
+    ".claude-plugin/",
+    ".codex-plugin/",
+    "README.md"
+  ],
+  "scripts": {
+    "doctor": "node index.js --doctor",
+    "test": "node --test test/gpt-bridge.test.js test/app-server-agent.test.js",
+    "test:legacy": "node --test test/gpt-bridge.test.js",
+    "test:app-server": "node --test test/app-server-agent.test.js"
+  },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.0.0",
     "cross-spawn": "^7.0.6",
     "glob": "^11.0.0"
   },
-  "keywords": ["gpt", "codex", "mcp", "bridge", "openai"],
-  "author": { "name": "JocuperDARY" },
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/JocuperDARY/dw-marketplace.git"
-  }
+  "author": "JocuperDARY",
+  "license": "Apache-2.0"
 }

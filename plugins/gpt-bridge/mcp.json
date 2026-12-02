@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "gpt-bridge": {
+      "command": "node",
+      "args": ["${PLUGIN_DIR}/index.js"]
+    }
+  }
+}

@@ -7,8 +7,10 @@ Development Workflow 工具集 —— AI 编程助手的开发方法、GPT 桥�
 | 插件 | 版本 | 说明 |
 |------|------|------|
 | [development-workflow](./plugins/development-workflow/) | 5.13.1 | 按任务风险调整计划、实现、验证与协作，含四层技能架构、文件治理与无损归档、分层 TODO 计划管理、泛化团队选模、人机配合、方案质询、自动化覆盖清单、Windows 命令资源适配与测试进程回收、16个 Skill（1个总纲 + 15个子 Skill）、2 个 hooks 和 8 组规则 |
-| [gpt-bridge](./plugins/gpt-bridge/) | 3.0.0 | MCP Server：Claude Code 对话中调用 GPT 执行子任务 |
+| [gpt-bridge](./plugins/gpt-bridge/) | 4.0.0 | MCP Server：基于 `codex app-server` 的持续 GPT 子智能体与 Swarm 写域隔离桥接 |
 | [deepseek-harness-bridge](./plugins/deepseek-harness-bridge/) | 4.0.0 | Codex MCP：持续子智能体、持久约束与运行中通信 |
+
+**gpt-bridge 4.0.0**：升级为基于官方 `codex app-server --listen stdio://` 双向 JSON-RPC 2.0 协议的持续 GPT 子智能体桥接（`gpt_doctor`、`gpt_spawn_agent`、`gpt_steer`、`gpt_followup`、`gpt_interrupt`、`gpt_wait_agents`、`gpt_result`、`gpt_list_agents`、`gpt_close_agent`），新增动态 `model/list` 查询、Antigravity 原生清单（`plugin.json` / `mcp.json`）与双技能（[gpt-subagent](./plugins/gpt-bridge/skills/gpt-subagent/SKILL.md)、[gpt-swarm-worker](./plugins/gpt-bridge/skills/gpt-swarm-worker/SKILL.md)），并保留同步 `gpt` 工具与环境变量预设兼容；默认 `approvalPolicy="never"` 自动拒绝危险审批请求，写模式受 `WORKSPACE_BUSY` 独占写域保护。已完成离线 fake `app-server` 回归与本地零推理 `gpt_doctor` 握手探针（真实付费模型推理未运行）。
 
 **development-workflow 5.13.1**：重构 [development-workflow](./plugins/development-workflow/skills/development-workflow/SKILL.md) 四层技能架构导航（L0–L4）、四组相邻边界速辨与按领域优势分工的中英双语规范；将跨阶段 [方法整合说明](./plugins/development-workflow/skills/dw-reference/references/method-integration.md) 迁入 `dw-reference`，并将 `dw-planning`、`dw-optimization`、`dw-debugging` 的长示例与代码清单拆入按需 `references/`，补齐跨模块互链与架构契约回归。技能 ID、路由与脚本契约完全兼容，真实宿主安装与激活验证继续暂缓。
 

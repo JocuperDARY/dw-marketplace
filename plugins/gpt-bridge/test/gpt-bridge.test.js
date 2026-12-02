@@ -254,10 +254,10 @@ test('invalid selection arguments fail before direct or MCP Codex launch', async
 const retiredModels = ['gpt-5.5', 'gpt-5.6', 'gpt-6-luna', 'gpt-6-sol', 'gpt-6.1-sol', 'gpt-6-astra'];
 const unsupportedModels = [
   ...retiredModels.flatMap(model => [model, ` ${model.toUpperCase()}-TEST `]),
-  ' unverified-provider-alias ', 'gpt-6.2-sol-preview',
+  '--invalid-flag', 'bad model name',
 ];
 for (const sessionId of [undefined, 'previous-session']) {
-  test(`unsupported models fail before project I/O or launch for ${sessionId ? 'resume' : 'new exec'}`, async () => {
+  test(`retired and malformed models fail before project I/O or launch for ${sessionId ? 'resume' : 'new exec'}`, async () => {
     const cwd = makeDir();
     process.env.CODEX_PATH = makeFakeCodex(cwd);
     for (const model of unsupportedModels) {
@@ -273,6 +273,15 @@ for (const sessionId of [undefined, 'previous-session']) {
     }
   });
 }
+
+test('dynamic non-retired models are accepted without a hardcoded 3-model allowlist', async () => {
+  const cwd = makeDir();
+  process.env.CODEX_PATH = makeFakeCodex(cwd);
+  const result = await runCodex({ prompt: 'Use dynamic model.', cwd, model: 'gpt-6.2-sol-preview', timeout: 5 });
+  assert.strictEqual(result.success, true, result.error);
+  const argv = JSON.parse(readFileSync(join(cwd, 'argv.json'), 'utf8'));
+  assert.strictEqual(argv[argv.indexOf('-m') + 1], 'gpt-6.2-sol-preview');
+});
 
 test('unsupported provider selection returns its error without a model fallback', async () => {
   const cwd = makeDir();
@@ -421,6 +430,26 @@ test('escaping explicit files are rejected before launching Codex', async () => 
   assert.throws(() => readFileSync(join(cwd, 'argv.json'), 'utf8'));
 });
 
+test('escaping outputFile and images are rejected before launching Codex', async () => {
+  const cwd = makeDir();
+  const outsideFile = join(cwd, '..', `outside-${Date.now()}.png`);
+  write(outsideFile, 'png');
+  process.env.CODEX_PATH = makeFakeCodex(cwd);
+  try {
+    const badOut = await runCodex({ prompt: 'Reject out.', cwd, outputFile: '../escape-out.txt', timeout: 5 });
+    assert.strictEqual(badOut.success, false);
+    assert.match(badOut.error, /escapes cwd/);
+    assert.throws(() => readFileSync(join(cwd, 'argv.json'), 'utf8'));
+
+    const badImg = await runCodex({ prompt: 'Reject img.', cwd, images: [outsideFile], timeout: 5 });
+    assert.strictEqual(badImg.success, false);
+    assert.match(badImg.error, /escapes cwd/);
+    assert.throws(() => readFileSync(join(cwd, 'argv.json'), 'utf8'));
+  } finally {
+    try { rmSync(outsideFile, { force: true }); } catch {}
+  }
+});
+
 test('project-relative files starting with dotdot text are allowed inside cwd', async () => {
   const cwd = makeDir();
   write(join(cwd, '..not-parent.txt'), 'local');
@@ -566,7 +595,21 @@ test('MCP server exposes gpt tool over stdio', () => {
   const messages = child.stdout.trim().split('\n').map(line => JSON.parse(line));
   const manifest = JSON.parse(readFileSync(join(pluginRoot, 'package.json'), 'utf8'));
   assert.strictEqual(messages.find(message => message.id === 1).result.serverInfo.version, manifest.version);
-  const tool = messages.find(message => message.id === 2).result.tools.find(({ name }) => name === 'gpt');
+  const tools = messages.find(message => message.id === 2).result.tools;
+  const toolNames = tools.map(({ name }) => name).sort();
+  assert.deepStrictEqual(toolNames, [
+    'gpt',
+    'gpt_close_agent',
+    'gpt_doctor',
+    'gpt_followup',
+    'gpt_interrupt',
+    'gpt_list_agents',
+    'gpt_result',
+    'gpt_spawn_agent',
+    'gpt_steer',
+    'gpt_wait_agents',
+  ]);
+  const tool = tools.find(({ name }) => name === 'gpt');
   assert(tool);
   const { model, profile } = tool.inputSchema.properties;
   assert.strictEqual(model.type, 'string');

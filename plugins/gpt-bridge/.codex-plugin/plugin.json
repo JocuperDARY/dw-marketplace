@@ -1,0 +1,12 @@
+{
+  "name": "gpt-bridge",
+  "version": "4.0.0",
+  "description": "Persistent Codex app-server GPT subagents and Swarm-compatible MCP bridge",
+  "author": {
+    "name": "JocuperDARY"
+  },
+  "license": "Apache-2.0",
+  "repository": "https://github.com/JocuperDARY/dw-marketplace",
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json"
+}
