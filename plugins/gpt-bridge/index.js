@@ -13,6 +13,11 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'path';
 import { pathToFileURL } from 'url';
 import { existsSync, createWriteStream, readFileSync } from 'fs';
 import { glob } from 'glob';
+import { terminateChildTree } from './src/codex-binary.js';
+import { isRetiredModel, validateModelSyntax } from './src/model-policy.js';
+import { resolveScopedPath, validateWorkspaceCwd } from './src/path-policy.js';
+import { GptAgentManager } from './src/agent-manager.js';
+import { APP_SERVER_TOOL_DEFS, handleAppServerToolCall } from './src/app-server-tools.js';
 
 // Resolve codex binary: prefer CODEX_PATH env, then PATH, then common locations
 function resolveCodexPath() {
@@ -274,9 +279,14 @@ function selectInvocation({ model, mode, effort, profile }) {
     throw new Error(`Invalid effort: ${effort}`);
   }
   const preset = profile === undefined ? undefined : PROFILES[profile];
-  const selectedModel = (model ?? preset?.model ?? DEFAULT_MODEL).trim().toLowerCase();
-  if (!SUPPORTED_MODELS.has(selectedModel)) {
-    throw new Error(`Unsupported model ID. Use one of: ${SUPPORTED_MODEL_IDS}.`);
+  const rawModel = model ?? preset?.model ?? DEFAULT_MODEL;
+  const syntaxCheck = validateModelSyntax(String(rawModel).trim());
+  if (!syntaxCheck.ok) {
+    throw new Error(`Unsupported model ID: ${syntaxCheck.error}`);
+  }
+  const selectedModel = syntaxCheck.model.toLowerCase();
+  if (isRetiredModel(selectedModel)) {
+    throw new Error(`Unsupported model ID "${selectedModel}". Current presets: ${SUPPORTED_MODEL_IDS}.`);
   }
   const selectedMode = preset?.mode ?? (mode === undefined ? 'workspace' : mode);
   codexSandboxArgs(selectedMode);
@@ -441,14 +451,41 @@ async function runCodex({ prompt, model, mode, files, images, outputSchema, outp
     await writeFile(schemaFile, JSON.stringify(safeSchema), 'utf-8');
   }
 
+  const cwdCheck = validateWorkspaceCwd(effectiveCwd);
+  if (!cwdCheck.ok) {
+    return {
+      success: false,
+      error: cwdCheck.error,
+      model: model || DEFAULT_MODEL,
+      mode: mode || 'workspace',
+      effort,
+      elapsedSec: '0.0',
+    };
+  }
+  const scopedCwd = cwdCheck.cwd;
+
   // Always route final output through a file (-o) to avoid stdout buffer truncation
-  const finalOutputFile = outputFile ? resolveUserPath(outputFile, effectiveCwd) : join(tmpdir(), `gpt-bridge-out-${randomUUID()}.txt`);
+  let finalOutputFile;
+  let resolvedImages;
+  try {
+    finalOutputFile = outputFile
+      ? resolveScopedPath(scopedCwd, outputFile, { allowCreate: true, label: 'outputFile' }).fullPath
+      : join(tmpdir(), `gpt-bridge-out-${randomUUID()}.txt`);
+    resolvedImages = (images || []).map((img) => resolveScopedPath(scopedCwd, img, { allowCreate: false, label: 'image' }).fullPath);
+  } catch (err) {
+    return {
+      success: false,
+      error: err.message,
+      model: model || DEFAULT_MODEL,
+      mode: mode || 'workspace',
+      effort,
+      elapsedSec: '0.0',
+    };
+  }
   await mkdir(dirname(finalOutputFile), { recursive: true });
 
   // Progress file for real-time tailing (JSONL events written as they arrive)
   const progressFile = join(tmpdir(), `gpt-bridge-progress-${randomUUID()}.log`);
-
-  const resolvedImages = (images || []).map((img) => resolveUserPath(img, effectiveCwd));
   const args = ['exec', ...sandboxArgs];
   if (sessionId) {
     // `codex exec resume` only accepts sandbox and cwd-related options before the
@@ -485,7 +522,7 @@ async function runCodex({ prompt, model, mode, files, images, outputSchema, outp
     });
     const timer = setTimeout(() => {
       timedOut = true;
-      try { proc.kill('SIGTERM'); } catch {}
+      terminateChildTree(proc).catch(() => {});
     }, (timeout || 300) * 1000);
 
     let stderr = '';
@@ -637,16 +674,24 @@ const server = new Server(
   { capabilities: { tools: {} } }
 );
 
+const ALL_TOOL_DEFS = [TOOL_DEF, ...APP_SERVER_TOOL_DEFS];
+const defaultAgentManager = new GptAgentManager();
+
 server.setRequestHandler(ListToolsRequestSchema, async () => ({
-  tools: [TOOL_DEF],
+  tools: ALL_TOOL_DEFS,
 }));
 
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
-  if (request.params.name !== 'gpt') {
-    return { content: [{ type: 'text', text: `Unknown tool: ${request.params.name}` }], isError: true };
+  const { name, arguments: rawArgs } = request.params;
+  const args = rawArgs || {};
+  const appServerResult = await handleAppServerToolCall(name, args, defaultAgentManager);
+  if (appServerResult) {
+    return appServerResult;
+  }
+  if (name !== 'gpt') {
+    return { content: [{ type: 'text', text: `Unknown tool: ${name}` }], isError: true };
   }
 
-  const args = request.params.arguments || {};
   if (!args.prompt || typeof args.prompt !== 'string') {
     return { content: [{ type: 'text', text: 'prompt is required' }], isError: true };
   }
@@ -676,12 +721,40 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 });
 
 async function main() {
+  if (process.argv.includes('--doctor')) {
+    const manager = new GptAgentManager();
+    try {
+      const report = await manager.doctor();
+      console.log(JSON.stringify(report, null, 2));
+      process.exitCode = report.ok ? 0 : 1;
+    } catch (err) {
+      console.log(JSON.stringify({ ok: false, error: err.message }, null, 2));
+      process.exitCode = 1;
+    } finally {
+      await manager.shutdown();
+    }
+    return;
+  }
+
+  const shutdown = () => defaultAgentManager.shutdown().catch(() => {});
+  process.once('SIGINT', () => {
+    shutdown().finally(() => process.exit(0));
+  });
+  process.once('SIGTERM', () => {
+    shutdown().finally(() => process.exit(0));
+  });
+  process.stdin.once('close', () => {
+    shutdown();
+  });
+
   const transport = new StdioServerTransport();
   await server.connect(transport);
 }
 
 export {
   TOOL_DEF,
+  APP_SERVER_TOOL_DEFS,
+  ALL_TOOL_DEFS,
   PROFILES,
   SANDBOX_BY_MODE,
   buildStdin,
@@ -695,6 +768,8 @@ export {
   formatToolResult,
   buildToolResponse,
   runCodex,
+  GptAgentManager,
+  defaultAgentManager,
   main,
 };
 

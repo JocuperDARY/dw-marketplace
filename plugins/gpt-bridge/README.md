@@ -1,0 +1,30 @@
+# gpt-bridge (`4.0.0`)
+
+Persistent **Codex `app-server`** subagent bridge for **Antigravity**, **Claude Code**, and **Codex**, with **Swarm** write-domain isolation and full backward compatibility for the legacy synchronous `gpt` MCP tool.
+
+## What `4.0.0` Adds
+
+- **Persistent Async Subagents (`codex app-server --listen stdio://`)**:
+  - `gpt_doctor`: Zero-model-call check of local Codex CLI path, auth method (without returning tokens), live `model/list`, and resolved presets.
+  - `gpt_spawn_agent`: Starts a persistent GPT thread (`ephemeral: true`, `approvalPolicy: "never"`) and initial turn with idempotency (`requestId`) and exclusive write-domain guard (`WORKSPACE_BUSY`).
+  - `gpt_wait_agents`: Event-driven wait across one or more agents without polling loops.
+  - `gpt_result`: UTF-16-safe paginated full output plus structured telemetry (`commands`, `fileChanges`, `plan`, `tokenUsage`, `pendingQuestions`).
+  - `gpt_steer` / `gpt_followup` / `gpt_interrupt` / `gpt_list_agents` / `gpt_close_agent`: Full mid-turn steering, multi-turn thread continuation, user-input responses, cancellation, and cleanup.
+- **Dynamic Model Catalog + Presets**:
+  - Queries live models from `codex app-server` (`model/list`, `includeHidden: false`) instead of restricting callers to a hardcoded list.
+  - Retains `fast` (`gpt-6.1-terra`), `balanced` (`gpt-6.2-sol`), and `max` (`gpt-6.2-astra`) presets (overridable via `GPT_BRIDGE_FAST_MODEL`, `GPT_BRIDGE_BALANCED_MODEL`, `GPT_BRIDGE_MAX_MODEL`) while blocking retired legacy IDs unless `GPT_BRIDGE_ALLOW_RETIRED=1`.
+- **Antigravity Native Plugin Manifests & Skills**:
+  - Added [`plugin.json`](./plugin.json), [`mcp.json`](./mcp.json), [`.codex-plugin/plugin.json`](./.codex-plugin/plugin.json), [`skills/gpt-subagent/SKILL.md`](./skills/gpt-subagent/SKILL.md), and [`skills/gpt-swarm-worker/SKILL.md`](./skills/gpt-swarm-worker/SKILL.md).
+- **Tightened Security & Windows Process Safety**:
+  - `cwd`, `files`, `images`, and `outputFile` are confined away from sensitive credential directories (`.codex`, `.ssh`, `.gnupg`, `.aws`, `.cc-switch`, `.gemini/config`).
+  - Unwraps Windows npm shims (`codex.cmd`) to `@openai/codex/bin/codex.js` when available and terminates only its own `child.pid` tree on shutdown.
+
+## Quick Verification
+
+```bash
+cd plugins/gpt-bridge
+npm test
+npm run doctor
+```
+
+Note: `npm test` runs offline tests with local fake Codex fixtures; `npm run doctor` performs a zero-model `initialize` / `getAuthStatus` / `model/list` handshake against your local Codex CLI without consuming inference tokens.
