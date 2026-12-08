@@ -25,7 +25,8 @@ description: Use when 需要快速查阅开发流程的场景裁剪、规范入�
 | 人机协作复盘 | 可定位的用户要求与响应、导致返工的差异、适用条件及改进后的行为 | [人机配合](../dw-interaction/SKILL.md) |
 | 团队协作 | 责任范围、依赖、回传渠道与可核验结果；规模按实际需要 | [协作](../dw-collaboration/references/ordinary-collaboration.md) |
 | 进度汇报 | 已知状态、结果依据、实际限制与下一步 | [表述](../dw-writing/SKILL.md#让进度和决定可追溯) |
-| 复杂技术文档与交互流程图 | 阅读框架与正文对应、术语就近可懂、受影响入口的实际阅读检查 | [写作](../dw-writing/SKILL.md)、[交互流程说明](../dw-writing/references/interactive-html.md) |
+| 复杂技术文档与交互流程图 | 阅读框架与正文对应、术语就近可懂、公式/图表几何与受影响入口的实际阅读检查 | [写作](../dw-writing/SKILL.md)、[公式与图表几何](../dw-writing/references/diagram-and-chart-geometry.md)、[交互流程说明](../dw-writing/references/interactive-html.md) |
+| 学术与科研论文及建模交付 | 单论点重构、双语同步（`TBL_ERR=0`）、公开标识引文核查、四维度架构拆解与 `PII=0` | [学术与科研论文](../dw-writing/references/academic-and-scientific-papers.md)、[写作](../dw-writing/SKILL.md) |
 | 只读监控台 | 来源与新鲜度、查询无副作用、失败与未知状态、适用的页面和数据检查 | [工具规范](../dw-tooling/references/readonly-dashboard.md)、[验证](../dw-verification/SKILL.md#观测与协作工具的验证) |
 | 文件治理与无损归档 | 审计/干跑结果、6 门控脱水包或冷归档清单及 SHA-256 复核退出码 0 | [文件治理](../dw-file-governance/SKILL.md) |
 
@@ -48,7 +49,10 @@ description: Use when 需要快速查阅开发流程的场景裁剪、规范入�
 | 团队职责、依赖、消息与普通宿主能力适配 | [ordinary-collaboration](../dw-collaboration/references/ordinary-collaboration.md) |
 | 只读监控台的数据、接口与服务维护 | [readonly-dashboard](../dw-tooling/references/readonly-dashboard.md) |
 | 方案追问、反例测试、增量工作包与外部方法取舍 | [method-integration](references/method-integration.md) |
-| 用户说明、进度与决定、任务名称和代号 | [dw-writing](../dw-writing/SKILL.md) |
+| 用户说明、平实中文分级治理、计量单位、脱敏与任务代号 | [dw-writing](../dw-writing/SKILL.md) |
+| 学术与科研论文、双语同步、模型架构与优化目标拆解 | [academic-and-scientific-papers](../dw-writing/references/academic-and-scientific-papers.md) |
+| 行间/行内数学公式编译、对称图解、分图型几何与 11 项布线校验 | [diagram-and-chart-geometry](../dw-writing/references/diagram-and-chart-geometry.md) |
+| 交互式离线网页、导航状态机、零 CDN 与严格 CSP 验收 | [interactive-html](../dw-writing/references/interactive-html.md) |
 
 ## 完成前简查
 

@@ -1086,6 +1086,93 @@ test('hub organizes skills into four layers with bilingual policy and concise en
   }
 });
 
+function walkMarkdownFiles(dir, acc = []) {
+  if (!fs.existsSync(dir)) return acc;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) walkMarkdownFiles(full, acc);
+    else if (entry.isFile() && entry.name.endsWith('.md')) acc.push(full);
+  }
+  return acc;
+}
+
+test('dw-writing hub links all reference guides with substantive prose, geometry, and CSP rules', () => {
+  const writingHub = fs.readFileSync(path.join(pluginRoot, 'skills', 'dw-writing', 'SKILL.md'), 'utf8');
+  const referenceHub = fs.readFileSync(path.join(pluginRoot, 'skills', 'dw-reference', 'SKILL.md'), 'utf8');
+  const expectedRefs = [
+    'references/interactive-html.md',
+    'references/diagram-and-chart-geometry.md',
+    'references/academic-and-scientific-papers.md',
+  ];
+
+  assert.match(writingHub, /^## 让进度和决定可追溯$/m, 'dw-writing must keep progress anchor intact');
+  assert.match(writingHub, /两级反黑话|硬拦截[\s\S]*exit 1/);
+  assert.match(writingHub, /WARN/);
+  for (const token of ['HOLD', 'PAUSED', 'UNVERIFIED', 'BLOCKED', 'TempLease1']) {
+    assert(writingHub.includes(token), `dw-writing must preserve canonical safety token ${token}`);
+  }
+  assert.match(writingHub, /pp\s*=\s*Δratio\s*×\s*100/);
+  assert.match(writingHub, /ERRATA/);
+  assert.match(writingHub, /SOTA/);
+  assert.match(writingHub, /PII=0/);
+
+  for (const rel of expectedRefs) {
+    assert(writingHub.includes(`](${rel})`), `dw-writing/SKILL.md must link to ${rel}`);
+    assert(referenceHub.includes(`](../dw-writing/${rel})`), `dw-reference/SKILL.md must link to ../dw-writing/${rel}`);
+    assert(fs.existsSync(path.join(pluginRoot, 'skills', 'dw-writing', ...rel.split('/'))), `missing ${rel}`);
+  }
+
+  const interactiveHtml = fs.readFileSync(
+    path.join(pluginRoot, 'skills', 'dw-writing', 'references', 'interactive-html.md'),
+    'utf8',
+  );
+  assert.match(interactiveHtml, /default-src 'none'/);
+  assert.match(interactiveHtml, /connect-src 'none'/);
+  assert.match(interactiveHtml, /ResizeObserver/);
+  assert.match(interactiveHtml, /aria-current="location"/);
+  assert.match(interactiveHtml, /document\.getElementById/);
+  assert.match(interactiveHtml, /EXT_LEAKS=0/);
+
+  const geometryGuide = fs.readFileSync(
+    path.join(pluginRoot, 'skills', 'dw-writing', 'references', 'diagram-and-chart-geometry.md'),
+    'utf8',
+  );
+  assert.match(geometryGuide, /MathML/);
+  assert.match(geometryGuide, /corpus_leaks\s*==\s*0/);
+  assert.match(geometryGuide, /340\s*px[\s\S]*900\s*px/);
+  assert.match(geometryGuide, />=\s*14\s*px/);
+  assert.match(geometryGuide, /肉眼实看/);
+
+  const paperGuide = fs.readFileSync(
+    path.join(pluginRoot, 'skills', 'dw-writing', 'references', 'academic-and-scientific-papers.md'),
+    'utf8',
+  );
+  assert.match(paperGuide, /TBL_ERR=0/);
+  assert.match(paperGuide, /PLACEHOLDERS=0/);
+  assert.match(paperGuide, /DOI[\s\S]*arXiv/);
+  assert.match(paperGuide, /四维度/);
+  assert.match(paperGuide, /PII=0/);
+});
+
+test('published skills and rules pass anonymization and vendor-neutrality guards', () => {
+  const markdownFiles = [
+    ...walkMarkdownFiles(path.join(pluginRoot, 'skills')),
+    ...walkMarkdownFiles(path.join(pluginRoot, 'rules')),
+  ];
+  assert(markdownFiles.length > 0, 'expected shipped skill and rule markdown files');
+
+  const uuidPattern = /\b[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b/i;
+  const personalHomePattern = /(?:[A-Za-z]:\\Users\\|\/Users\/|\/home\/)(?!your-user\b|username\b|user\b|example\b|<[^>]+>)[A-Za-z0-9._-]+/i;
+
+  for (const file of markdownFiles) {
+    const rel = path.relative(pluginRoot, file).split(path.sep).join('/');
+    const text = fs.readFileSync(file, 'utf8');
+    assert.doesNotMatch(text, /conversation:\/\//i, `${rel} must not contain private conversation:// links`);
+    assert.doesNotMatch(text, uuidPattern, `${rel} must not leak raw session or personal UUIDs`);
+    assert.doesNotMatch(text, personalHomePattern, `${rel} must not leak personal OS home paths`);
+  }
+});
+
 const retainedContractTests = new Set([
   'development-workflow package includes check-updates skill assets',
   'documentation states evidence boundaries and manager entry points',
@@ -1114,6 +1201,8 @@ const retainedContractTests = new Set([
   'check-updates reclaims a child after its CLI parent exits normally on Windows',
   'domain reference notes link to existing plugin assets',
   'development-workflow manifests and README agree on version and skill count',
+  'dw-writing hub links all reference guides with substantive prose, geometry, and CSP rules',
+  'published skills and rules pass anonymization and vendor-neutrality guards',
 ]);
 const selectedTests = tests.filter(({ name }) => retainedContractTests.has(name));
 assert.strictEqual(
