@@ -1154,22 +1154,62 @@ test('dw-writing hub links all reference guides with substantive prose, geometry
   assert.match(paperGuide, /PII=0/);
 });
 
+function walkTextFiles(dir, extensions, acc = []) {
+  if (!fs.existsSync(dir)) return acc;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name === 'node_modules' || entry.name === '.git') continue;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) walkTextFiles(full, extensions, acc);
+    else if (entry.isFile() && extensions.has(path.extname(entry.name).toLowerCase())) acc.push(full);
+  }
+  return acc;
+}
+
 test('published skills and rules pass anonymization and vendor-neutrality guards', () => {
+  const trackedExts = new Set(['.md', '.json', '.js', '.py', '.ps1']);
+  const scannedFiles = walkTextFiles(pluginRoot, trackedExts);
+  if (isRepositoryCheckout) {
+    const rootReadme = path.join(repoRoot, 'README.md');
+    if (fs.existsSync(rootReadme)) scannedFiles.push(rootReadme);
+  }
+  assert(scannedFiles.length > 0, 'expected shipped plugin source, test, and markdown files');
+
+  const conversationPattern = new RegExp('conversation' + '://', 'i');
+  const uuidPattern = /\b[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b/i;
+  const personalHomePattern = /(?:[A-Za-z]:[\\/]Users[\\/]|\/Users\/|\/home\/)(?!your-user\b|username\b|user\b|example\b|tester\b|<[^>]+>)[A-Za-z0-9._-]+/i;
+
+  for (const file of scannedFiles) {
+    const rel = path.relative(isRepositoryCheckout ? repoRoot : pluginRoot, file).split(path.sep).join('/');
+    const text = fs.readFileSync(file, 'utf8');
+    if (file !== __filename) {
+      assert.doesNotMatch(text, conversationPattern, `${rel} must not contain private conversation links`);
+    }
+    assert.doesNotMatch(text, uuidPattern, `${rel} must not leak raw session or personal UUIDs`);
+    assert.doesNotMatch(text, personalHomePattern, `${rel} must not leak personal OS home paths`);
+  }
+
   const markdownFiles = [
     ...walkMarkdownFiles(path.join(pluginRoot, 'skills')),
     ...walkMarkdownFiles(path.join(pluginRoot, 'rules')),
   ];
   assert(markdownFiles.length > 0, 'expected shipped skill and rule markdown files');
 
-  const uuidPattern = /\b[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b/i;
-  const personalHomePattern = /(?:[A-Za-z]:\\Users\\|\/Users\/|\/home\/)(?!your-user\b|username\b|user\b|example\b|<[^>]+>)[A-Za-z0-9._-]+/i;
+  const vendorLeakPatterns = [
+    [/-80\.11%/, 'residual private manuscript metric (-80.11%)'],
+    [/0\.1989/, 'residual private manuscript ratio (0.1989)'],
+    [/-prefsdir\b/i, 'vendor-specific solver CLI flag (-prefsdir)'],
+    [/\.pbtxt\b/i, 'host-specific annotation sidecar extension (.pbtxt)'],
+    [/\bCU\/CCU\b/, 'vendor-specific compute-unit acronym (CU/CCU)'],
+    [/\bCU=0\b/, 'vendor-specific compute-unit gate token (CU=0)'],
+    [/\bn_dots\b/, 'project-specific fixture field (n_dots)'],
+  ];
 
   for (const file of markdownFiles) {
     const rel = path.relative(pluginRoot, file).split(path.sep).join('/');
     const text = fs.readFileSync(file, 'utf8');
-    assert.doesNotMatch(text, /conversation:\/\//i, `${rel} must not contain private conversation:// links`);
-    assert.doesNotMatch(text, uuidPattern, `${rel} must not leak raw session or personal UUIDs`);
-    assert.doesNotMatch(text, personalHomePattern, `${rel} must not leak personal OS home paths`);
+    for (const [pattern, label] of vendorLeakPatterns) {
+      assert.doesNotMatch(text, pattern, `${rel} must remain vendor-neutral and de-correlated: ${label}`);
+    }
   }
 });
 

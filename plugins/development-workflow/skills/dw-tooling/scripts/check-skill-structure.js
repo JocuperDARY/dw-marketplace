@@ -34,12 +34,60 @@ function frontmatter(content) {
   return fields;
 }
 
+function stripFencedCode(content) {
+  return content.replace(/^\s*(`{3,}|~{3,})[^\n]*\n[\s\S]*?^\s*\1\s*$/gm, '');
+}
+
+function gfmHeadingSlug(raw) {
+  let text = String(raw || '')
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/`([^`]*)`/g, '$1')
+    .replace(/<[^>]+>/g, '')
+    .replace(/(\*\*|__|~~)/g, '')
+    .replace(/(^|[\s(])[*_]([^*_]+)[*_](?=[\s).,;:!?]|$)/g, '$1$2')
+    .trim()
+    .toLowerCase();
+  text = text.replace(/[^\p{L}\p{M}\p{N}\s_-]+/gu, '');
+  text = text.replace(/\s/g, '-');
+  return text;
+}
+
+function extractHeadingAnchors(content) {
+  const prose = stripFencedCode(content);
+  const counts = new Map();
+  const anchors = new Set();
+  for (const match of prose.matchAll(/^[ \t]{0,3}#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$/gm)) {
+    const base = gfmHeadingSlug(match[1]);
+    if (!base) continue;
+    const seen = counts.get(base) || 0;
+    counts.set(base, seen + 1);
+    anchors.add(seen === 0 ? base : `${base}-${seen}`);
+  }
+  return anchors;
+}
+
+function markdownLinks(content) {
+  const prose = stripFencedCode(content);
+  const links = [];
+  for (const match of prose.matchAll(/\[[^\]\n]*\]\(([^)\n]+)\)/g)) {
+    const raw = match[1].trim().replace(/^<(.*)>$/, '$1');
+    if (/^[a-z][a-z0-9+.-]*:/i.test(raw)) continue;
+    const hashIdx = raw.indexOf('#');
+    const target = hashIdx === -1 ? raw : raw.slice(0, hashIdx);
+    const rawAnchor = hashIdx === -1 ? '' : raw.slice(hashIdx + 1);
+    let anchor = rawAnchor;
+    if (rawAnchor) {
+      try { anchor = decodeURIComponent(rawAnchor); } catch { anchor = rawAnchor; }
+    }
+    if (!target && !anchor) continue;
+    links.push({ raw, target, anchor });
+  }
+  return links;
+}
+
 function markdownTargets(content) {
-  const prose = content.replace(/^\s*(`{3,}|~{3,})[^\n]*\n[\s\S]*?^\s*\1\s*$/gm, '');
-  return [...prose.matchAll(/\[[^\]\n]*\]\(([^)\n]+)\)/g)]
-    .map(match => match[1].trim().replace(/^<(.*)>$/, '$1'))
-    .filter(target => !/^(?:[a-z][a-z0-9+.-]*:|#)/i.test(target))
-    .map(target => target.split('#')[0]).filter(Boolean);
+  return markdownLinks(content).map(link => link.target).filter(Boolean);
 }
 
 function checkSkillStructure({ pluginRoot = DEFAULT_ROOT, routes = ROUTES, skillIds = SKILL_IDS } = {}) {
@@ -102,15 +150,35 @@ function checkSkillStructure({ pluginRoot = DEFAULT_ROOT, routes = ROUTES, skill
     if (!registered.includes(name)) add('SKILL_NOT_REGISTERED', `skills/${name}/SKILL.md`, 'Missing explicit-call registration');
   }
   if (new Set(registered).size !== registered.length) add('DUPLICATE_SKILL_ID', 'hooks/skill-router.js', 'Skill IDs must be unique');
+  const anchorCache = new Map();
+  function getAnchors(relMdFile) {
+    if (!anchorCache.has(relMdFile)) {
+      const content = read(relMdFile);
+      anchorCache.set(relMdFile, content === null ? new Set() : extractHeadingAnchors(content));
+    }
+    return anchorCache.get(relMdFile);
+  }
   for (const file of files.filter(file => file.endsWith('.md'))) {
-    for (const target of markdownTargets(read(file) || '')) {
+    for (const { raw, target, anchor } of markdownLinks(read(file) || '')) {
+      if (!target) {
+        if (anchor && !getAnchors(file).has(anchor.toLowerCase())) {
+          add('LINK_ANCHOR_MISSING', file, raw);
+        }
+        continue;
+      }
       const resolved = path.resolve(root, path.dirname(file), target);
       if (!inside(root, resolved)) add('LINK_OUTSIDE_PLUGIN', file, target);
       else if (!fs.existsSync(resolved)) add('LINK_MISSING', file, target);
       else if (!inside(root, fs.realpathSync(resolved))) add('LINK_OUTSIDE_PLUGIN', file, target);
-      // A valid source link can still break after installation if its target is
-      // omitted. Check tracked asset paths, excluding npm's automatic root files.
-      else if (files.includes(relative(resolved))) requirePackaged(relative(resolved));
+      else {
+        const relResolved = relative(resolved);
+        // A valid source link can still break after installation if its target is
+        // omitted. Check tracked asset paths, excluding npm's automatic root files.
+        if (files.includes(relResolved)) requirePackaged(relResolved);
+        if (anchor && relResolved.endsWith('.md') && !getAnchors(relResolved).has(anchor.toLowerCase())) {
+          add('LINK_ANCHOR_MISSING', file, raw);
+        }
+      }
     }
   }
   const hub = 'skills/development-workflow/SKILL.md';
@@ -221,4 +289,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { checkSkillStructure, frontmatter, markdownTargets };
+module.exports = { checkSkillStructure, frontmatter, markdownTargets, markdownLinks, gfmHeadingSlug, extractHeadingAnchors };

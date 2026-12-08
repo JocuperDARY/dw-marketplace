@@ -224,7 +224,7 @@
       "owner": "dw-file-governance",
       "enforcement": "opt-in-runtime",
       "tests": ["test/file-governance.test.js"],
-      "limits": "Cross-project Python 3.9+ stdlib CLI for path checks, lightweight temp leases, reparse-safe reclaim, inode-dedup audit, 6-gate lossless dehydration (including optional --leases-dir slot-scoped sibling-lease process-tree isolation), bundle verification and cold archive sealing; runs only when explicitly invoked and does not intercept host shell commands or replace managed process supervision."
+      "limits": "Cross-project Python 3.9+ stdlib CLI for path checks, lightweight temp leases (including optional --slot-path binding), reparse-safe reclaim, inode-dedup audit, 6-gate lossless dehydration (including optional --leases-dir slot-scoped sibling-lease isolation with self/ancestor PID exclusion, fail-closed lease/reparse discovery, full command-line process enumeration, and non-mutating open-handle probes bounded by Windows CreateFileW sharing semantics or readable Linux /proc/<pid>/fd permissions), bundle verification and cold archive sealing; runs only when explicitly invoked and does not intercept host shell commands or replace managed process supervision."
     }
   ]
 }

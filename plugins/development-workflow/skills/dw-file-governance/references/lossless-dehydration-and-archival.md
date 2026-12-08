@@ -8,7 +8,7 @@
 
 | 产物特征 | 推荐策略 | 保留内容 |
 |----------|----------|----------|
-| 可由确定性命令 + 锁定参数 + 固定引擎版本精确或容差内复算的重型产物（如求解器 `.mph`、大型缓存网格、中间张量） | **无损脱水（`dehydrate`）** | 全部结果表/指标/几何/日志证据 + `dw-dehydrated-bundle.json` + 重建参数与验证证明 |
+| 可由确定性命令 + 锁定参数 + 固定引擎版本精确或容差内复算的重型产物（如求解器 `.vtk`/`.hdf5`/`.bin`、大型缓存网格、中间张量） | **无损脱水（`dehydrate`）** | 全部结果表/指标/几何/日志证据 + `dw-dehydrated-bundle.json` + 重建参数与验证证明 |
 | 不可复算的原始采集数据、最终认证模型权重、里程碑交付包 | **只读冷归档（`archive-index`）** | 完整原始文件 + `ARCHIVE-MANIFEST.json` + `SHA256SUMS` |
 | 纯可重建中间缓存与过期草稿 | **安全清理（`reclaim-temp` / 零引用清理）** | 仅保留回收收据；遵循三类产物生命周期（见 [temp-and-directory-governance.md](temp-and-directory-governance.md)） |
 | 受 `ProtectedSet`（已跟踪文件、`SHA256SUMS` 锚定文件、`templates/**`）保护的基线资产 | **保持原位** | 禁止脱水或自动删除；若确需变更须先按仓库规则解除锚定并获明确授权 |
@@ -18,13 +18,15 @@
 执行 `dehydrate` 时（无论 `--dry-run` 或 `--execute`），脚本先串行校验 6 道门控；任一门控失败即以退出码 `2` 终止，保证目标文件零删除：
 
 1. **Gate 1（目标合法且未受保护）**：所有 `--target` 位于 `--slot-dir` 内、为常规非链接文件，且不在动态 `ProtectedSet` 中。
-2. **Gate 2（零冲突进程与可选槽位级租约隔离）**：
+2. **Gate 2（目标零打开句柄、零冲突进程与可选槽位级租约隔离）**：
+   - **目标文件零打开句柄前提（`TARGET_FILE_HANDLE_OPEN`）**：删除任意 `--target` 前执行非修改打开句柄探测（Windows 通过 `CreateFileW(GENERIC_READ, dwShareMode=0)` 检测 `ERROR_SHARING_VIOLATION (32)`；Linux 扫描当前权限可读的 `/proc/<pid>/fd` inode/realpath）；任一目标存在活跃句柄即以 `TARGET_FILE_HANDLE_OPEN`（`exit 2`）阻断。该探测受操作系统权限与内核共享语义边界约束（例如 Linux 非 root 进程无法读取他用户 `/proc/<pid>/fd`），须与槽位租约及进程检测配合使用。
+   - **Fail-Closed 全命令行进程枚举（`GATE2_PROCESS_TABLE_UNREADABLE`）**：Windows 通过 PowerShell CIM 查询 `Win32_Process` 的完整 `Name + CommandLine`（可识别 `python solver.py --tag=...` 等解释器参数），Linux 读取 `/proc/<pid>/{comm,cmdline}`，macOS/BSD 在 `LC_ALL=C` 下运行 `ps`；进程表枚举失败或零有效行时一律 fail-closed 返回 `GATE2_PROCESS_TABLE_UNREADABLE`（`exit 2`）。
    - **默认全局模式（未传入 `--leases-dir`）**：当前系统活跃进程中存在任一匹配 `--conflict-proc-substr` 的运行实例（自动排除脚本自身 PID）即以 `GATE2_CONFLICT_PROCESS`（`exit 2`）全局阻断，确保向后兼容。
-   - **槽位级实时脱水模式（显式传入 `--leases-dir <DIR>`）**：扫描 `<DIR>`、`--slot-dir` 及其向上至 `--repo-root` 的 `.dw-temp-lease.json`（`TempLease1`）租约，仅当以下两项同时成立时才允许对已完工目标槽执行实时脱水，任一违例均 fail-closed 返回 `exit 2`：
-     a. **目标槽零活跃租约**：目标 `--slot-dir` 本身及其祖先/后代路径均无活跃或损坏租约（否则返回 `TARGET_SLOT_LEASE_ACTIVE`）。
-     b. **全部冲突进程均由不相交兄弟槽租约背书**：对每一个匹配 `--conflict-proc-substr` 的活跃 PID（包含沿进程父子链向上溯源经启动时间单调性校验的祖先 PID，确保租约工作进程拉起的子求解器进程可被识别），均能绑定到同仓库、存活、`process_start_token` 精确匹配（防 PID 复用）且租约路径与目标槽严格不相交的兄弟租约；只要存在任一无归属进程、启动令牌不匹配进程或路径重叠进程，即以 `CONFLICTING_PROCESS_UNOWNED` 阻断。
+   - **槽位级实时脱水模式（显式传入 `--leases-dir <DIR>`）**：先校验 `<DIR>` 及其全部祖先链无符号链接/重解析点（否则 `GATE2_INVALID_LEASES_DIR`），再 fail-closed 递归扫描 `<DIR>`、`--slot-dir` 及其向上至 `--repo-root` 的 `.dw-temp-lease.json`（`TempLease1`）。发现目录遍历错误、重解析点子项、损坏/哈希不匹配/非绝对路径租约即返回 `GATE2_INVALID_OR_UNREADABLE_LEASE`（`exit 2`）。仅当以下条件全部成立时才允许实时脱水，任一违例均 fail-closed 返回 `exit 2`：
+     a. **目标槽零活跃租约（`TARGET_SLOT_LEASE_ACTIVE`）**：目标 `--slot-dir` 本身及其祖先/后代路径（含 `canonical_path` 与 `associated_slot_path`）均无活跃或非法重叠租约（`pid <= 4` 重叠一律阻断）。
+     b. **全部冲突进程均由经核验的不相交兄弟槽租约背书（`CONFLICTING_PROCESS_UNOWNED`）**：背书租约须满足 `pid > 4`、不处于 `dehydrate` 自身及其祖先进程链（`self_lineage`，防止共享父 shell/测试运行器为无租约堂兄弟求解器背书）、同仓库、存活且 `process_start_token` 精确匹配（`"unknown"`/`"win-access-denied"` 与多租约含非法记录的 PID 均取消背书资格）、`canonical_path` 为存在且无重解析点的真实目录；若租约位于 `.tmp/`、系统临时目录或仓库外，必须通过 `alloc-temp --slot-path <DIR>` 绑定至仓库内 `.tmp/` 外且与目标槽不相交的真实槽位目录（`associated_slot_path`）。沿进程父子链向上溯源时遇未知启动令牌、`ppid <= 4`、`self_lineage` 或父进程启动时间晚于子进程立即终止。
    - 严禁为实现波次中途省盘而移除 `--conflict-proc-substr` 冲突检测。
-   - **空间与内存精确核算**：盘点磁盘峰值时并列记录逻辑字节与按 inode 去重后的物理实占并区分 `GiB`/`GB`；诊断宿主机内存占用时拆分进程活跃常驻内存（RSS）与可回收的操作系统文件缓存（`SystemCache`）。
+   - **空间与内存精确核算**：盘点磁盘峰值时并列记录逻辑字节与按 inode 去重后的物理实占并区分 `GiB`/`GB`（卸载硬链接目标时仅对 `st_nlink <= 1` 计入 `reclaimed_bytes`，并单独记录 `logical_unlinked_bytes`）；诊断宿主机内存占用时拆分进程活跃常驻内存（RSS）与可回收的操作系统文件缓存（`SystemCache`）。
 3. **Gate 3（保留证据与参数完备）**：所有 `--preserve` 文件与 `--parameters-ref` 存在、非符号链接、字节数严格大于 0，且与 `--target` 集合零交集。
 4. **Gate 4（前置重建证明通过）**：`--proof-ref` 为合法 JSON 对象，且顶层字段 `"status"` 严格等于 `"VERIFIED"`。
 5. **Gate 5（收据目录洁净）**：`--receipt-dir` 中不存在既有的 `DEHYDRATION-RECEIPT.json` 或 `SHA256SUMS`，防止覆盖历史审计记录。
