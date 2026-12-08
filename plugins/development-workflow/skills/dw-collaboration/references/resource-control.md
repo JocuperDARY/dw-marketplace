@@ -72,6 +72,24 @@ Any start, completion, timeout, failure, or cancellation moves the task toward `
 
 Queue state-changing operations are synchronous and non-reentrant. If an authorization callback tries to schedule or mutate the same queue, the nested operation is rejected and cannot produce a second start decision. After every host callback, the queue also rechecks the operation version and task state before publishing a result.
 
+### Cross-platform concurrency admission and host throttling
+
+Prohibit unbounded automatic worker fan-out (such as `pytest -n auto` or unconstrained solver pools) for heavy test suites, numerical solvers, or multi-agent subprocess runs on both Windows and POSIX hosts. Measure single-worker peak memory or OS commit delta (`CommitLimit - CommitTotal` on Windows) first, then size concurrency dynamically with the cross-platform admission formula:
+
+```text
+K = max(1, min(free_licenses, floor((free_mem_or_commit - safety_reserve) / peak_worker_mem)))
+```
+
+Force `K = 1` whenever heterogeneous heavy workloads require mutual exclusion (such as shared-memory or solver contention). Pin native math and threading pools (`OMP_NUM_THREADS`, `MKL_NUM_THREADS`, and equivalent runtime variables) to avoid thread oversubscription across concurrent workers, coordinate multi-agent host load through a global host semaphore (plus OS job or commit limits where available), pass `-p no:cacheprovider` on heavy test runs when cache contention occurs, and never terminate unverified external processes (`unknown_hold_no_kill`).
+
+### Pre-staged cloud queues, numerically equivalent spillover, and dead-man shutdown
+
+When running multi-stage workloads on contested cloud compute pools, overlap local preparation (coding, validation, and artifact staging) for stage `N+1` while remote compute executes stage `N`, feeding an atomic claim-based ready queue so acquired GPUs transition to the next unit within seconds without releasing capacity back into contested queues.
+
+- **Official CLI/SDK 3-layer `HTTP 503` diagnosis**: On repeated capacity denials, diagnose strictly via official CLI/SDK status commands across three redacted layers—(1) session validity, (2) account quota or entitlement eligibility, and (3) official endpoint reachability. Never send undocumented XSRF or private-API probes.
+- **Numerically equivalent multi-VRAM and multi-cloud spillover**: Never hard-bind scheduling to a single high-VRAM tier (for example, 80 GiB GPU tiers). Spill eligible jobs onto available lower-VRAM tiers (for example, 40 GiB GPU tiers) or other authorized cloud pools strictly through numerically equivalent techniques—activation checkpointing, tensor/pipeline sharding, gradient accumulation, or non-timed parameter offloading. Never apply unapproved precision downgrades or quantization without explicit user approval and controlled ablation.
+- **Elastic scaling, dead-man fuse, and spend caps**: Scale active GPU counts dynamically with queue depth and verify billing drops to zero (`0.00/hr`) upon drain. Equip every remote compute instance with an in-instance dead-man auto-shutdown fuse (idle self-termination) plus explicit maximum GPU-count and spend caps so local restarts or network disconnects cannot cause runaway billing.
+
 ### GPU measurements
 
 The schedulable VRAM pool is physical VRAM minus driver use, desktop use, external tasks, foreground reserve, and the host safety reserve. Report task use as a fraction of that pool, not as a fraction of physical VRAM.
@@ -81,6 +99,10 @@ Measure useful GPU compute separately. Allocated memory does not prove useful co
 When useful queued or already-running GPU work exists, the workload can run in parallel, host policy allows it, and foreground and external work remain protected, schedulable VRAM occupancy and useful GPU compute utilization of at least 85% are a good operating target over that window. This target is not an admission rule or a completion test.
 
 The target is not applicable to short samples, low-parallelism work, I/O or memory bottlenecks, data-loading limits, or compute-bound work that naturally uses little VRAM. Never create filler allocations, duplicate work, or idle GPU jobs to raise a number. Hard limits, out-of-memory risk, throttling, useful throughput, failures, and foreground response always take priority.
+
+For throughput-oriented GPU workloads observed across a valid sampling window (for example, 2-second cadence over 3 to 120 samples), treat sustained GPU compute utilization below `50%` as an underutilization diagnostic trigger. First inspect and remove redundant CPU offload hooks or avoidable host synchronization stalls on single-device runs; then scale safe concurrency within the worst-case long-sequence KV-cache peak VRAM bound (preserving the host safety reserve and foreground headroom) toward the `>=85%` schedulable-pool operating target.
+
+Whenever measuring wall-clock latency, throughput speedup, power (`W`), or energy (`Wh`) for comparative A/B benchmarks—on either local or cloud GPUs—enforce strict single-GPU exclusivity for the entire benchmark run. Never co-locate other inference, training, or evaluation workloads on the benchmarked device.
 
 ## Choose work level without weakening cleanup
 
