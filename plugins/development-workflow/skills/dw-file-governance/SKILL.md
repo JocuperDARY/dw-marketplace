@@ -12,7 +12,7 @@ description: Use when 规范项目目录分类、分配或回收临时工作区�
 - 需要新建脚本、文档、缓存、实验输出或外部存储路径，先确认落点合法性。
 - 需要为长跑任务、构建或批处理分配临时目录，并在任务结束后安全回收。
 - 仓库根目录出现临时/大文件堆积、需要按真实物理占用盘点磁盘空间。
-- 需要把可复算重型二进制产物（如 `.mph`、`.pt`、`.ckpt`、`.npz`、大型网格/缓存）无损脱水为轻量重建清单，或对历史批次执行只读冷归档。
+- 需要把可复算重型二进制产物（如 `.vtk`、`.hdf5`、`.bin`、`.pt`、`.ckpt`、`.npz`、大型网格/缓存）无损脱水为轻量重建清单，或对历史批次执行只读冷归档。
 
 ## 四项硬原则
 
@@ -26,10 +26,10 @@ description: Use when 规范项目目录分类、分配或回收临时工作区�
 | 维度 | 执行机制 | 负责范围与判据 |
 |------|----------|----------------|
 | 1. 路径合法性 | `workspace_governance.py check-path` | 越界、保留设备名、控制字符、根目录杂物、越界重解析点、临时区白名单 |
-| 2. 临时区租约 | `workspace_governance.py alloc-temp` | `--tier repo` 强制 `.tmp/` 已被 Git 忽略（否则 `exit 2`），原子写入 `.dw-temp-lease.json` |
+| 2. 临时区租约 | `workspace_governance.py alloc-temp` | `--tier repo` 强制 `.tmp/` 已被 Git 忽略（否则 `exit 2`），原子写入 `.dw-temp-lease.json`（支持 `--slot-path` 绑定槽位） |
 | 3. 临时区回收 | `workspace_governance.py reclaim-temp` | 跨平台 PID 存活与启动时间防复用、`HOLD_ACTIVE` 保护、Junction 断路器不穿透目标 |
 | 4. 空间与健康审计 | `workspace_governance.py audit` | 动态 `ProtectedSet`、`(st_dev, st_ino)` 物理去重统计、`--check` 退出码门控 |
-| 5. 六道门无损脱水 | `workspace_governance.py dehydrate` | 6 项 fail-closed 门控（任一失败 `exit 2` 零删除），先写清单并回读校验再删除目标 |
+| 5. 六道门无损脱水 | `workspace_governance.py dehydrate` | 6 项 fail-closed 门控（任一失败 `exit 2` 零删除）；校验目标零打开句柄与全命令行冲突进程；显式传入 `--leases-dir` 时执行槽位级租约与自/祖先 PID 隔离 |
 | 6. 脱水包全量核验 | `workspace_governance.py verify-bundles` | 兼容 `dw-dehydrated-bundle.json` 与 `mph-dehydrated-bundle.json`，1 字节篡改即 `exit 1` |
 | 7. 冷归档封存核验 | `workspace_governance.py archive-index` | 不可覆盖封存 `ARCHIVE-MANIFEST.json` + `SHA256SUMS`，`--verify` 检出篡改与额外文件 |
 | 语义与业务判断 | 工程师 / Agent 评审 | 判断产物业务价值、选择 `deterministic_recompute` 或 `verified_tolerance_recompute`、确定归档批次边界与用户授权范围 |
@@ -38,7 +38,7 @@ description: Use when 规范项目目录分类、分配或回收临时工作区�
 
 | 类别 | 典型路径 | Git 策略 | 生命周期与治理规则 |
 |------|----------|----------|-------------------|
-| 1. 根目录声明 | `README.md`, `pyproject.toml`, `.gitignore` | 跟踪 | 保持精简，禁止写入 `*.tmp`/`*.log`/`*.mph`/`*.pt` 等杂物 |
+| 1. 根目录声明 | `README.md`, `pyproject.toml`, `.gitignore` | 跟踪 | 保持精简，禁止写入 `*.tmp`/`*.log`/`*.vtk`/`*.hdf5`/`*.bin`/`*.pt` 等杂物 |
 | 2. 核心源码 | `src/`, `lib/`, `packages/` | 跟踪 | 仅放可维护源码，变更走标准测试闸门 |
 | 3. 自动化测试 | `tests/`, `test/` | 跟踪 | 临时夹具使用测试框架 `tmp_path` 或 `alloc-temp`，结束后自动回收 |
 | 4. 工具与脚本 | `tools/`, `scripts/` | 跟踪 | 确定性 CLI 工具，支持 `--dry-run` 与 `--json` |
@@ -46,6 +46,12 @@ description: Use when 规范项目目录分类、分配或回收临时工作区�
 | 6. 文档与决策 | `docs/` | 跟踪 | 仅维护有持续价值的规范、架构与验证记录 |
 | 7. 临时运行区 | `<os_tempdir>/<scoped>/` 或 `.tmp/<run_id>/` | 忽略 | 必须经 `alloc-temp` 签发租约；`.tmp/` 未忽略时 `exit 2` 阻断 |
 | 8. 产物与归档 | `artifacts/`, `artifacts/archive/` | 按策略忽略或外部存储 | 受 `SHA256SUMS` 保护；重型可复算产物走 `dehydrate`，冷批次走 `archive-index` |
+
+## 三类产物生命周期与清理前置
+
+1. **不可变历史证据（Immutable Evidence）**（已验证批次目录、`SHA256SUMS`、封存归档回执）：保持严格只读，新运行或新容差写入新版本目录，单位勘误以追加方式记录（`ERRATA`）。
+2. **常驻权威交付物（Canonical Living Deliverables）**（主报告、主页面、持续更新的主计划）：默认原地更新并由 Git 追踪差异；仅遇系统文件锁（`PermissionError`/`EBUSY`）时写入 `_revN` 回退副本并在回复首行回报最新路径、字节数与 SHA-256，解锁后回写主文件并删除 `_revN`，绝不强杀未知外部进程（`unknown_hold_no_kill`）。
+3. **临时草稿与外部参考清理（Scratch Previews）**：跨多目录清理前确认范围；清理过期预览草稿前核实零活跃内嵌批注侧车文件或文档批注元数据及零交接引用并修复存活文档断链；删除外部参考目录前核实全仓零运行时导入且核心测试无条件通过（禁止以 `pytest.skip` 存在性跳过掩盖退化）。
 
 ## 五步治理闭环（Governance Loop）
 

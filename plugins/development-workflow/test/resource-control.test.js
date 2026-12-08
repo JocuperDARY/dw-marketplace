@@ -1041,8 +1041,8 @@ test('documents resource control and loop exit in plain operational language', (
   assert.match(control, /schedulable VRAM|可调度显存/);
   assert.match(control, /useful GPU compute|有效 GPU 计算/);
   assert.match(control, /85%/);
-  assert.match(control, /开始.*进度.*失败.*结束/s);
-  assert.match(control, /付费模型.*不.*5\.2\.0|5\.2\.0.*不.*付费模型/s);
+  assert.match(control, /Start.*Progress.*Failure.*Completion|开始.*进度.*失败.*结束/is);
+  assert.match(control, /5\.2\.0[\s\S]*does not include paid-model|paid-model[\s\S]*not[\s\S]*5\.2\.0|付费模型.*不.*5\.2\.0|5\.2\.0.*不.*付费模型/is);
 
   const openFence = (line) => {
     const match = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);

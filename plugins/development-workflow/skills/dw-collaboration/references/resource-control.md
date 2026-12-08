@@ -72,6 +72,27 @@ Any start, completion, timeout, failure, or cancellation moves the task toward `
 
 Queue state-changing operations are synchronous and non-reentrant. If an authorization callback tries to schedule or mutate the same queue, the nested operation is rejected and cannot produce a second start decision. After every host callback, the queue also rechecks the operation version and task state before publishing a result.
 
+### Cross-platform concurrency admission and host throttling
+
+Prohibit unbounded automatic worker fan-out (such as `pytest -n auto` or unconstrained solver pools) for heavy test suites, numerical solvers, or multi-agent subprocess runs on both Windows and POSIX hosts. Measure single-worker peak memory or OS commit delta (`peak_worker_mem = single-worker ΔCommitTotal / PeakPagefileUsage` on Windows, or peak RSS on POSIX) against available host commit headroom (`free_mem_or_commit = CommitLimit - CommitTotal` on Windows, or available RAM on POSIX), then size concurrency dynamically with the fail-closed admission formula:
+
+```text
+raw_K = min(free_licenses, floor((free_mem_or_commit - safety_reserve) / peak_worker_mem))
+K = 0 (HOLD / blocked in queue)  if free_licenses < 1 or raw_K < 1
+K = 1                            if raw_K >= 1 and heterogeneous_heavy_mutex is active
+K = raw_K                        otherwise
+```
+
+Never force `K = 1` when `free_licenses < 1` or `raw_K < 1`; queue admission must fail closed (`K = 0` / `blocked` / `HOLD`) until sufficient licenses and memory/commit headroom are observed. Admit `K = 1` under `heterogeneous_heavy_mutex` (such as shared-memory or solver contention) only when `raw_K >= 1`. Prohibit `ThreadPoolExecutor` (or multi-threaded in-process pools) around non-thread-safe C/C++/Fortran/FFI extensions, native solvers, or runtime bindings to prevent silent deadlocks or memory corruption; use `ProcessPoolExecutor` bounded by `K` or serial execution instead. Pin native math and threading pools (`OMP_NUM_THREADS`, `MKL_NUM_THREADS`, and equivalent runtime variables) to avoid thread oversubscription across concurrent workers, coordinate multi-agent host load through a global host semaphore (plus OS job or commit limits where available), pass `-p no:cacheprovider` on heavy test runs when cache contention occurs, and never terminate unverified external processes (`unknown_hold_no_kill`).
+
+### Pre-staged cloud queues, numerically equivalent spillover, and dead-man shutdown
+
+When running multi-stage workloads on contested cloud compute pools, overlap local preparation (coding, validation, and artifact staging) for stage `N+1` while remote compute executes stage `N`, feeding an atomic claim-based ready queue so acquired GPUs transition to the next unit within seconds without releasing capacity back into contested queues.
+
+- **Official CLI/SDK 3-layer `HTTP 503` diagnosis**: On repeated capacity denials, diagnose strictly via official CLI/SDK status commands across three redacted layers—(1) session validity, (2) account quota or entitlement eligibility, and (3) official endpoint reachability. Never send undocumented XSRF or private-API probes.
+- **Numerically equivalent multi-VRAM and multi-cloud spillover**: Never hard-bind scheduling to a single high-VRAM tier (for example, 80 GiB GPU tiers). Spill eligible jobs onto available lower-VRAM tiers (for example, 40 GiB GPU tiers) or other authorized cloud pools strictly through numerically equivalent techniques—activation checkpointing, tensor/pipeline sharding, gradient accumulation, or non-timed parameter offloading. Never apply unapproved precision downgrades or quantization without explicit user approval and controlled ablation.
+- **Elastic scaling, dead-man fuse, and spend caps**: Scale active GPU counts dynamically with queue depth and verify billing drops to zero (`0.00/hr`) upon drain. Equip every remote compute instance with an in-instance dead-man auto-shutdown fuse (idle self-termination) plus explicit maximum GPU-count and spend caps so local restarts or network disconnects cannot cause runaway billing.
+
 ### GPU measurements
 
 The schedulable VRAM pool is physical VRAM minus driver use, desktop use, external tasks, foreground reserve, and the host safety reserve. Report task use as a fraction of that pool, not as a fraction of physical VRAM.
@@ -81,6 +102,10 @@ Measure useful GPU compute separately. Allocated memory does not prove useful co
 When useful queued or already-running GPU work exists, the workload can run in parallel, host policy allows it, and foreground and external work remain protected, schedulable VRAM occupancy and useful GPU compute utilization of at least 85% are a good operating target over that window. This target is not an admission rule or a completion test.
 
 The target is not applicable to short samples, low-parallelism work, I/O or memory bottlenecks, data-loading limits, or compute-bound work that naturally uses little VRAM. Never create filler allocations, duplicate work, or idle GPU jobs to raise a number. Hard limits, out-of-memory risk, throttling, useful throughput, failures, and foreground response always take priority.
+
+For throughput-oriented GPU workloads observed across a valid sampling window (for example, 2-second cadence over 3 to 30 samples spanning 6–60 s, staying within the 1–60 s v1 executable window, or 0.5-second cadence up to 120 samples), treat sustained GPU compute utilization below `50%` as an underutilization diagnostic trigger. First inspect and remove redundant CPU offload hooks or avoidable host synchronization stalls on single-device runs; then scale safe concurrency within the worst-case long-sequence KV-cache peak VRAM bound (preserving the host safety reserve and foreground headroom) toward the `>=85%` schedulable-pool operating target.
+
+Whenever measuring wall-clock latency, throughput speedup, power (`W`), or energy (`Wh`) for comparative A/B benchmarks—on either local or cloud GPUs—enforce strict single-GPU exclusivity for the entire benchmark run. Never co-locate other inference, training, or evaluation workloads on the benchmarked device.
 
 ## Choose work level without weakening cleanup
 
@@ -96,11 +121,11 @@ All three levels require exact process identity and safe temporary-path checks. 
 
 Use four short reports:
 
-1. 开始：说明任务范围、资源画像、并发上限、为前台或外部工作保留的资源，以及停止条件。
-2. 进度：说明完成、失败和待处理数量，实际吞吐，资源时间窗，最新产物，队列状态和下一检查点。不要只报百分比。
-3. 失败：说明错误分类，已用和剩余预算，真正新增的证据，所选退出方法，以及是否需要用户授权。
-4. 结束：说明结果和验证，哪些资源已确认释放，哪些仍无法确认，剩余进程、目录、端口或句柄，以及恢复或人工处理办法。
+1. Start: state task scope, resource profile, concurrency cap, capacity reserved for foreground or external work, and stop conditions.
+2. Progress: report completed, failed, and pending counts, observed throughput, resource sampling window, latest artifacts, queue state, and next checkpoint. Do not report percentages alone.
+3. Failure: state failure classification, consumed and remaining budget, newly observed evidence, selected exit method, and whether user authorization is required.
+4. Completion: report outcomes and verification evidence, which resources are confirmed released versus still unconfirmed, any remaining processes, directories, ports, or handles, and recovery or manual remediation steps.
 
 ## Compatibility boundary retained from 5.2.0
 
-兼容层不包含付费模型询问、供应商 API 适配、密钥登记表或远程模型列表刷新。这些仍是未来可选方案。实施时需要先明确目标、凭据用途、调用与费用上限；已有授权在约定范围和有效期内持续适用。只有扩大范围、突破上限、改变凭据用途或缺少必要决定时才重新确认，不把每次调用都变成重复审批。
+The compatibility layer does not include paid-model consultation, provider API adapters, credential registries, or remote model-list refresh. Those remain optional future extensions. Implementing them requires clarifying the objective, credential purpose, and call/spend limits upfront; existing authorization continues to apply within its agreed scope and validity period. Re-confirm only when expanding scope, exceeding limits, changing credential purpose, or missing a required decision, rather than turning every call into repeated approval.

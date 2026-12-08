@@ -144,6 +144,41 @@ const cases = [
     assert(result.runtimeSources.includes(source));
     assert(result.issues.some(issue => issue.code === 'ASSET_NOT_PACKAGED' && issue.file === source));
   }],
+  ['validates cross-file, same-file, CJK, and duplicate markdown #anchor fragments', ({ put, options }) => {
+    put(
+      'skills/dw-writing/references/guide.md',
+      [
+        '# Guide Title',
+        '',
+        '## 正式书面语、零基础铺垫与风格类比边界',
+        '',
+        '## Repeated Section',
+        '',
+        '## Repeated Section',
+        '',
+        '[self-ok](#repeated-section-1)',
+        '[self-bad](#does-not-exist)',
+      ].join('\n') + '\n',
+    );
+    put(
+      'skills/dw-writing/SKILL.md',
+      [
+        '---',
+        'name: dw-writing',
+        'description: Use when writing.',
+        '---',
+        '[Hub](../development-workflow/SKILL.md)',
+        '[cjk-ok](references/guide.md#正式书面语零基础铺垫与风格类比边界)',
+        '[dup-ok](references/guide.md#repeated-section-1)',
+        '[cross-bad](references/guide.md#missing-anchor)',
+      ].join('\n') + '\n',
+    );
+    const issues = checkSkillStructure(options).issues;
+    const anchorIssues = issues.filter(issue => issue.code === 'LINK_ANCHOR_MISSING');
+    assert.strictEqual(anchorIssues.length, 2, JSON.stringify(anchorIssues));
+    assert(anchorIssues.some(issue => issue.file === 'skills/dw-writing/SKILL.md' && issue.detail === 'references/guide.md#missing-anchor'));
+    assert(anchorIssues.some(issue => issue.file === 'skills/dw-writing/references/guide.md' && issue.detail === '#does-not-exist'));
+  }],
 ];
 
 for (const [name, run] of cases) {

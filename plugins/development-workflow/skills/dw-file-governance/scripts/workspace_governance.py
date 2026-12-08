@@ -266,6 +266,27 @@ def is_reparse_or_link(path: Path | str) -> bool:
     return False
 
 
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+def _detect_any_reparse_component(path: Path) -> Path | None:
+    """Walk every existing prefix of path (inside or outside repo_root); return first reparse/symlink component."""
+    abs_path = Path(os.path.abspath(str(path)))
+    candidates: list[Path] = []
+    cur = abs_path
+    while True:
+        candidates.append(cur)
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    candidates.reverse()
+    for comp in candidates:
+        if is_reparse_or_link(comp):
+            return comp
+    return None
+
+
 def unlink_reparse_only(path: Path) -> None:
     """Remove a symlink or Windows junction without touching its target."""
     if os.name == "nt":
@@ -541,10 +562,12 @@ def inspect_process(pid: int) -> tuple[bool, str | None]:
     except OSError:
         return False, None
 
+    ps_env = {**os.environ, "LC_ALL": "C"}
     proc = subprocess.run(
         ["ps", "-o", "lstart=", "-p", str(pid)],
         capture_output=True,
         text=True,
+        env=ps_env,
         check=False,
     )
     if proc.returncode == 0 and proc.stdout.strip():
@@ -552,83 +575,725 @@ def inspect_process(pid: int) -> tuple[bool, str | None]:
     return True, "unknown"
 
 
-def find_conflicting_processes(substrings: list[str]) -> list[dict[str, Any]]:
-    """Return live OS processes matching any case-insensitive substring (excluding self PID)."""
+def find_conflicting_processes(substrings: list[str]) -> tuple[list[dict[str, Any]], str | None]:
+    """Return (matches, probe_error) for live OS processes matching any case-insensitive substring (excluding self)."""
     needles = [s.lower() for s in substrings if s and s.strip()]
     if not needles:
-        return []
+        return [], None
 
     my_pid = os.getpid()
     matches: list[dict[str, Any]] = []
 
     if os.name == "nt":
-        proc = subprocess.run(
-            ["tasklist", "/FO", "CSV", "/NH"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
+        ps_script = (
+            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
+            "Get-CimInstance Win32_Process | Select-Object ProcessId,Name,CommandLine | ConvertTo-Json -Compress"
         )
-        reader = csv.reader(io.StringIO(proc.stdout))
-        for row in reader:
-            if len(row) < 2:
+        last_err = "no_powershell_available"
+        raw_stdout: str | None = None
+        probe_child_pid: int | None = None
+        for shell_exe in ("powershell.exe", "pwsh"):
+            try:
+                p = subprocess.Popen(
+                    [shell_exe, "-NoProfile", "-NonInteractive", "-Command", ps_script],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+                probe_child_pid = p.pid
+                try:
+                    out, err = p.communicate(timeout=15)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    try:
+                        p.communicate(timeout=5)
+                    except Exception:
+                        pass
+                    last_err = f"{shell_exe}_timeout"
+                    continue
+                if p.returncode != 0:
+                    last_err = f"{shell_exe}_rc_{p.returncode}:{(err or '').strip()[:200]}"
+                    continue
+                if not (out or "").strip():
+                    last_err = f"{shell_exe}_empty_output"
+                    continue
+                raw_stdout = out
+                break
+            except OSError as exc:
+                last_err = f"{shell_exe}_oserror:{exc}"
                 continue
-            name = row[0].strip()
-            pid_str = row[1].strip()
-            pid = int(pid_str) if pid_str.isdigit() else -1
-            if pid == my_pid:
+
+        if raw_stdout is None:
+            return [], f"process_enum_failed:{last_err}"
+
+        try:
+            parsed = json.loads(raw_stdout)
+        except Exception as exc:
+            return [], f"process_enum_failed:json_parse_error:{exc}"
+
+        if isinstance(parsed, dict):
+            rows = [parsed]
+        elif isinstance(parsed, list):
+            rows = parsed
+        else:
+            return [], "process_enum_failed:unexpected_json_type"
+
+        if not rows:
+            return [], "process_enum_failed:empty_process_table"
+
+        valid_rows = 0
+        for row in rows:
+            if not isinstance(row, dict):
                 continue
-            low = name.lower()
+            raw_pid = row.get("ProcessId")
+            if isinstance(raw_pid, bool):
+                continue
+            if isinstance(raw_pid, int):
+                pid = raw_pid
+            elif isinstance(raw_pid, str) and raw_pid.isdigit():
+                pid = int(raw_pid)
+            else:
+                continue
+            valid_rows += 1
+            if pid == my_pid or (probe_child_pid is not None and pid == probe_child_pid):
+                continue
+            name = str(row.get("Name") or "").strip()
+            cmdline = str(row.get("CommandLine") or "").strip()
+            hay = f"{name} {cmdline}".lower()
             for needle in needles:
-                if needle in low:
-                    matches.append({"pid": pid, "name": name, "matched": needle})
+                if needle in hay:
+                    matches.append({"pid": pid, "name": name, "cmdline": cmdline, "matched": needle})
                     break
-        return matches
+        if valid_rows == 0:
+            return [], "process_enum_failed:zero_valid_rows"
+        return matches, None
 
     # Linux /proc
     proc_root = Path("/proc")
     if proc_root.is_dir():
-        for entry in proc_root.iterdir():
+        try:
+            entries = list(proc_root.iterdir())
+        except OSError as exc:
+            return [], f"process_enum_failed:proc_iter_error:{exc}"
+        numeric_other_pids = 0
+        readable_other_pids = 0
+        for entry in entries:
             if not entry.name.isdigit():
                 continue
             pid = int(entry.name)
             if pid == my_pid:
                 continue
+            numeric_other_pids += 1
             try:
                 comm = (entry / "comm").read_text(encoding="utf-8", errors="replace").strip()
                 cmdline = (entry / "cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="replace").strip()
             except OSError:
                 continue
+            readable_other_pids += 1
             hay = f"{comm} {cmdline}".lower()
             for needle in needles:
                 if needle in hay:
                     matches.append({"pid": pid, "name": comm, "cmdline": cmdline, "matched": needle})
                     break
-        return matches
+        if numeric_other_pids > 0 and readable_other_pids == 0:
+            return [], "process_enum_failed:proc_unreadable_zero_rows"
+        return matches, None
 
     # macOS / POSIX ps fallback
-    proc = subprocess.run(
-        ["ps", "-ax", "-o", "pid=,comm=,args="],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
+    ps_env = {**os.environ, "LC_ALL": "C"}
+    try:
+        proc = subprocess.run(
+            ["ps", "-ax", "-o", "pid=,comm=,args="],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=ps_env,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return [], f"process_enum_failed:ps_error:{exc}"
+    if proc.returncode != 0:
+        return [], f"process_enum_failed:ps_rc_{proc.returncode}"
+    parsed_rows = 0
     for line in proc.stdout.splitlines():
         parts = line.strip().split(None, 2)
         if len(parts) < 2 or not parts[0].isdigit():
             continue
+        parsed_rows += 1
         pid = int(parts[0])
         if pid == my_pid:
             continue
         hay = " ".join(parts[1:]).lower()
         for needle in needles:
             if needle in hay:
-                matches.append({"pid": pid, "name": parts[1], "matched": needle})
+                matches.append({"pid": pid, "name": parts[1], "cmdline": parts[2] if len(parts) > 2 else "", "matched": needle})
                 break
-    return matches
+    if parsed_rows == 0:
+        return [], "process_enum_failed:ps_zero_rows"
+    return matches, None
+
+
+def _find_open_target_handles(targets: list[Path]) -> list[dict[str, Any]]:
+    """Non-mutating check for live open file handles on dehydration targets (Windows sharing probe / Linux /proc fd scan)."""
+    if not targets:
+        return []
+    open_hits: list[dict[str, Any]] = []
+    if os.name == "nt":
+        GENERIC_READ = 0x80000000
+        OPEN_EXISTING = 3
+        FILE_ATTRIBUTE_NORMAL = 0x80
+        ERROR_SHARING_VIOLATION = 32
+        INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        CreateFileW = kernel32.CreateFileW
+        CreateFileW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.HANDLE,
+        ]
+        CreateFileW.restype = wintypes.HANDLE
+
+        CloseHandle = kernel32.CloseHandle
+        CloseHandle.argtypes = [wintypes.HANDLE]
+        CloseHandle.restype = wintypes.BOOL
+
+        for tp in targets:
+            handle = CreateFileW(
+                str(tp),
+                GENERIC_READ,
+                0,
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+            if handle == INVALID_HANDLE_VALUE or not handle:
+                err = ctypes.get_last_error()
+                if err == ERROR_SHARING_VIOLATION:
+                    open_hits.append({"path": str(tp), "reason": "win_sharing_violation"})
+            else:
+                CloseHandle(handle)
+        return open_hits
+
+    proc_root = Path("/proc")
+    if proc_root.is_dir():
+        my_pid = os.getpid()
+        target_inodes: dict[tuple[int, int], Path] = {}
+        target_reals: dict[str, Path] = {}
+        for tp in targets:
+            try:
+                st = os.lstat(tp)
+                target_inodes[(int(st.st_dev), int(st.st_ino))] = tp
+                target_reals[os.path.realpath(str(tp))] = tp
+            except OSError:
+                continue
+        seen_targets: set[str] = set()
+        try:
+            proc_entries = list(proc_root.iterdir())
+        except OSError:
+            return open_hits
+        for entry in proc_entries:
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            if pid == my_pid:
+                continue
+            fd_dir = entry / "fd"
+            try:
+                fd_entries = list(os.scandir(fd_dir))
+            except OSError:
+                continue
+            for fd_entry in fd_entries:
+                fd_path = Path(fd_entry.path)
+                matched_tp: Path | None = None
+                try:
+                    fd_st = os.stat(fd_path)
+                    matched_tp = target_inodes.get((int(fd_st.st_dev), int(fd_st.st_ino)))
+                except OSError:
+                    pass
+                if matched_tp is None:
+                    try:
+                        link_target = os.readlink(fd_path)
+                        matched_tp = target_reals.get(os.path.realpath(link_target))
+                    except OSError:
+                        pass
+                if matched_tp is not None:
+                    key = str(matched_tp)
+                    if key not in seen_targets:
+                        seen_targets.add(key)
+                        open_hits.append({"path": key, "pid": pid, "reason": "linux_proc_fd_open"})
+        return open_hits
+
+    return open_hits
+
+
+def get_process_parent_map() -> dict[int, int]:
+    """Return a best-effort {pid: ppid} snapshot of live OS processes without third-party deps."""
+    parent_map: dict[int, int] = {}
+
+    if os.name == "nt":
+        TH32CS_SNAPPROCESS = 0x00000002
+        INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_size_t),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", wintypes.LONG),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        CreateToolhelp32Snapshot = kernel32.CreateToolhelp32Snapshot
+        CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+
+        Process32FirstW = kernel32.Process32FirstW
+        Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        Process32FirstW.restype = wintypes.BOOL
+
+        Process32NextW = kernel32.Process32NextW
+        Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        Process32NextW.restype = wintypes.BOOL
+
+        CloseHandle = kernel32.CloseHandle
+        CloseHandle.argtypes = [wintypes.HANDLE]
+        CloseHandle.restype = wintypes.BOOL
+
+        handle = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if not handle or handle == INVALID_HANDLE_VALUE:
+            return parent_map
+        try:
+            entry = PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            if Process32FirstW(handle, ctypes.byref(entry)):
+                while True:
+                    parent_map[int(entry.th32ProcessID)] = int(entry.th32ParentProcessID)
+                    if not Process32NextW(handle, ctypes.byref(entry)):
+                        break
+        finally:
+            CloseHandle(handle)
+        return parent_map
+
+    proc_root = Path("/proc")
+    if proc_root.is_dir():
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            try:
+                raw = (entry / "stat").read_text(encoding="utf-8", errors="replace")
+                rparen = raw.rfind(")")
+                if rparen == -1:
+                    continue
+                fields = raw[rparen + 2 :].split()
+                if len(fields) >= 2 and fields[0] != "Z" and fields[1].isdigit():
+                    parent_map[pid] = int(fields[1])
+            except OSError:
+                continue
+        return parent_map
+
+    ps_env = {**os.environ, "LC_ALL": "C"}
+    proc = subprocess.run(
+        ["ps", "-ax", "-o", "pid=,ppid="],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=ps_env,
+        check=False,
+    )
+    for line in proc.stdout.splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+            parent_map[int(parts[0])] = int(parts[1])
+    return parent_map
+
+
+def _parse_start_token_order(token: str | None) -> tuple[str, int] | None:
+    if not token or token in ("unknown", "win-access-denied"):
+        return None
+    if token.startswith("win-ft:"):
+        val = token[7:]
+        return ("win-ft", int(val)) if val.isdigit() else None
+    if token.startswith("linux-st:"):
+        val = token[9:]
+        return ("linux-st", int(val)) if val.isdigit() else None
+    if token.startswith("ps-lstart:"):
+        val = token[10:].strip()
+        try:
+            dt = datetime.strptime(val, "%a %b %d %H:%M:%S %Y")
+            return ("ps-lstart", int(dt.timestamp()))
+        except ValueError:
+            return None
+    return None
+
+
+def _collect_raw_lineage(start_pid: int, parent_map: dict[int, int], max_depth: int = 128) -> set[int]:
+    """Collect start_pid and all ancestor PIDs in parent_map regardless of start-token visibility."""
+    lineage: set[int] = {start_pid}
+    cur = start_pid
+    for _ in range(max_depth):
+        ppid = parent_map.get(cur)
+        if ppid is None or ppid <= 0 or ppid in lineage:
+            break
+        lineage.add(ppid)
+        cur = ppid
+    return lineage
+
+
+def get_verified_ancestor_pids(
+    pid: int,
+    parent_map: dict[int, int],
+    max_depth: int = 64,
+    stop_pids: set[int] | None = None,
+) -> list[int]:
+    """Return [pid, ppid, ...] stopping on dead/unverified links, system/stop PIDs, or PID-reuse inversion."""
+    chain: list[int] = [pid]
+    seen: set[int] = {pid}
+    if pid <= 4:
+        return chain
+    cur_alive, cur_token = inspect_process(pid)
+    if not cur_alive:
+        return chain
+    cur_order = _parse_start_token_order(cur_token)
+    if cur_order is None:
+        return chain
+    cur_pid = pid
+    for _ in range(max_depth):
+        ppid = parent_map.get(cur_pid)
+        if ppid is None or ppid <= 4 or ppid in seen or (stop_pids and ppid in stop_pids):
+            break
+        p_alive, p_token = inspect_process(ppid)
+        if not p_alive:
+            break
+        p_order = _parse_start_token_order(p_token)
+        if p_order is None:
+            break
+        if cur_order[0] == p_order[0] and p_order[1] > cur_order[1]:
+            # Parent creation time is strictly newer than child -> parent PID was reused; stop fail-closed.
+            break
+        chain.append(ppid)
+        seen.add(ppid)
+        cur_pid = ppid
+        cur_order = p_order
+    return chain
+
+
+def _paths_overlap(a: Path, b: Path) -> bool:
+    """Return True if paths a and b are identical or in an ancestor/descendant relationship."""
+    a_abs = Path(os.path.abspath(str(a)))
+    b_abs = Path(os.path.abspath(str(b)))
+    if is_subpath_lexical(a_abs, b_abs) or is_subpath_lexical(b_abs, a_abs):
+        return True
+    try:
+        a_real = Path(os.path.realpath(str(a_abs)))
+        b_real = Path(os.path.realpath(str(b_abs)))
+        return is_subpath_lexical(a_real, b_real) or is_subpath_lexical(b_real, a_real)
+    except OSError:
+        return True
+
+
+def _discover_gate2_lease_files(
+    leases_dir: Path,
+    slot_dir: Path,
+    repo_root: Path,
+) -> tuple[list[Path], list[dict[str, str]]]:
+    """Discover .dw-temp-lease.json files fail-closed under leases_dir, slot_dir, and slot_dir ancestors up to repo_root."""
+    found: list[Path] = []
+    discovery_errors: list[dict[str, str]] = []
+    seen_keys: set[str] = set()
+
+    def record_if_file(lf: Path) -> None:
+        if is_reparse_or_link(lf):
+            key = norm_key(os.path.abspath(str(lf)))
+            if key not in seen_keys:
+                seen_keys.add(key)
+                found.append(lf)
+            return
+        try:
+            st = os.lstat(lf)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            discovery_errors.append({"path": str(lf), "reason": f"lstat_error:{exc}"})
+            return
+        if not stat.S_ISREG(st.st_mode):
+            discovery_errors.append({"path": str(lf), "reason": "lease_path_not_regular_file"})
+            return
+        key = norm_key(os.path.abspath(str(lf)))
+        if key not in seen_keys:
+            seen_keys.add(key)
+            found.append(lf)
+
+    # Check direct ancestors of slot_dir up to repo_root so an ancestor lease is never missed.
+    cur = slot_dir.parent
+    while is_subpath_lexical(cur, repo_root):
+        record_if_file(cur / TEMP_LEASE_FILENAME)
+        if cur == repo_root or cur.parent == cur:
+            break
+        cur = cur.parent
+
+    # Walk leases_dir and slot_dir recursively; fail-closed on OSError or any reparse/link child.
+    walk_roots: list[Path] = []
+    for root in (leases_dir, slot_dir):
+        if root.is_dir() and not is_reparse_or_link(root):
+            walk_roots.append(root)
+        else:
+            discovery_errors.append({"path": str(root), "reason": "walk_root_invalid_or_reparse"})
+
+    visited_dirs: set[str] = set()
+    stack: list[Path] = list(walk_roots)
+    while stack:
+        d = stack.pop()
+        dkey = norm_key(os.path.realpath(str(d)))
+        if dkey in visited_dirs:
+            continue
+        visited_dirs.add(dkey)
+        try:
+            with os.scandir(d) as it:
+                entries = list(it)
+        except OSError as exc:
+            discovery_errors.append({"path": str(d), "reason": f"scandir_error:{exc}"})
+            continue
+        for entry in entries:
+            p = Path(entry.path)
+            if entry.name == TEMP_LEASE_FILENAME:
+                record_if_file(p)
+                continue
+            if is_reparse_or_link(p):
+                discovery_errors.append({"path": str(p), "reason": "reparse_or_link_child"})
+                continue
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError as exc:
+                discovery_errors.append({"path": str(p), "reason": f"stat_error:{exc}"})
+                continue
+            if stat.S_ISDIR(st.st_mode) and entry.name not in SKIP_WALK_DIRS:
+                stack.append(p)
+
+    found.sort(key=lambda p: str(p))
+    return found, discovery_errors
+
+
+def _inspect_gate2_lease(lease_file: Path, slot_dir: Path, repo_root: Path) -> dict[str, Any]:
+    """Validate a TempLease1 file for Gate 2 target-overlap and sibling-PID vouching."""
+    lease_dir = lease_file.parent
+    base_overlap = _paths_overlap(lease_dir, slot_dir)
+    if is_reparse_or_link(lease_file) or _detect_any_reparse_component(lease_file) is not None:
+        return {
+            "valid": False,
+            "lease_file": str(lease_file),
+            "overlaps_target": base_overlap,
+            "target_blocking": base_overlap,
+            "can_vouch_sibling": False,
+            "reason": "lease_file_is_reparse",
+        }
+    try:
+        doc = json.loads(lease_file.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return {
+            "valid": False,
+            "lease_file": str(lease_file),
+            "overlaps_target": base_overlap,
+            "target_blocking": base_overlap,
+            "can_vouch_sibling": False,
+            "reason": f"json_parse_error:{exc}",
+        }
+    if not isinstance(doc, dict) or doc.get("schema") != TEMP_LEASE_SCHEMA or doc.get("schema_version") != 1:
+        return {
+            "valid": False,
+            "lease_file": str(lease_file),
+            "overlaps_target": base_overlap,
+            "target_blocking": base_overlap,
+            "can_vouch_sibling": False,
+            "reason": "invalid_lease_schema",
+        }
+
+    leased_paths: list[Path] = [lease_dir]
+
+    canonical_str = doc.get("canonical_path")
+    if not isinstance(canonical_str, str) or not canonical_str.strip() or _has_control_chars(canonical_str):
+        return {
+            "valid": False,
+            "lease_file": str(lease_file),
+            "overlaps_target": base_overlap,
+            "target_blocking": True,
+            "can_vouch_sibling": False,
+            "reason": "invalid_canonical_path",
+        }
+    if not Path(canonical_str).is_absolute():
+        rel_overlap = (
+            base_overlap
+            or _paths_overlap(repo_root / canonical_str, slot_dir)
+            or _paths_overlap(lease_dir / canonical_str, slot_dir)
+        )
+        return {
+            "valid": False,
+            "lease_file": str(lease_file),
+            "overlaps_target": rel_overlap,
+            "target_blocking": True,
+            "can_vouch_sibling": False,
+            "reason": "non_absolute_canonical_path",
+        }
+    canon_path = Path(os.path.abspath(canonical_str))
+    leased_paths.append(canon_path)
+
+    assoc_slot_path: Path | None = None
+    if "associated_slot_path" in doc and doc.get("associated_slot_path") is not None:
+        assoc_slot_str = doc.get("associated_slot_path")
+        if not isinstance(assoc_slot_str, str) or not assoc_slot_str.strip() or _has_control_chars(assoc_slot_str):
+            cur_overlap = any(_paths_overlap(lp, slot_dir) for lp in leased_paths)
+            return {
+                "valid": False,
+                "lease_file": str(lease_file),
+                "overlaps_target": cur_overlap,
+                "target_blocking": True,
+                "can_vouch_sibling": False,
+                "reason": "invalid_associated_slot_path",
+            }
+        if not Path(assoc_slot_str).is_absolute():
+            rel_overlap = (
+                any(_paths_overlap(lp, slot_dir) for lp in leased_paths)
+                or _paths_overlap(repo_root / assoc_slot_str, slot_dir)
+                or _paths_overlap(lease_dir / assoc_slot_str, slot_dir)
+            )
+            return {
+                "valid": False,
+                "lease_file": str(lease_file),
+                "overlaps_target": rel_overlap,
+                "target_blocking": True,
+                "can_vouch_sibling": False,
+                "reason": "non_absolute_associated_slot_path",
+            }
+        assoc_slot_path = Path(os.path.abspath(assoc_slot_str))
+        leased_paths.append(assoc_slot_path)
+
+    overlaps_target = any(_paths_overlap(lp, slot_dir) for lp in leased_paths)
+
+    expected_sha = doc.get("lease_sha256")
+    recomputed = compute_canonical_sha256(doc, "lease_sha256")
+    if expected_sha != recomputed:
+        return {
+            "valid": False,
+            "lease_file": str(lease_file),
+            "overlaps_target": overlaps_target,
+            "target_blocking": overlaps_target,
+            "can_vouch_sibling": False,
+            "reason": "lease_sha256_mismatch",
+        }
+
+    pid = doc.get("pid")
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid < 1:
+        return {
+            "valid": False,
+            "lease_file": str(lease_file),
+            "overlaps_target": overlaps_target,
+            "target_blocking": overlaps_target,
+            "can_vouch_sibling": False,
+            "reason": "invalid_lease_fields",
+        }
+
+    lease_repo = doc.get("repo_root")
+    same_repo = (
+        isinstance(lease_repo, str)
+        and bool(lease_repo.strip())
+        and not _has_control_chars(lease_repo)
+        and Path(lease_repo).is_absolute()
+        and (norm_key(os.path.realpath(lease_repo)) == norm_key(str(repo_root)))
+    )
+
+    expected_token = str(doc.get("process_start_token") or "")
+    alive, current_token = inspect_process(pid)
+    concrete_expected = expected_token not in ("", "unknown", "win-access-denied")
+    concrete_current = current_token not in (None, "", "unknown", "win-access-denied")
+    token_verified = alive and concrete_expected and concrete_current and (expected_token == current_token)
+    token_proven_mismatch = alive and concrete_expected and concrete_current and (expected_token != current_token)
+
+    repo_tmp_root = repo_root / ".tmp"
+    os_temp_root = Path(os.path.realpath(tempfile.gettempdir()))
+
+    def _is_valid_repo_slot_dir(p: Path) -> bool:
+        return (
+            p.is_dir()
+            and not is_reparse_or_link(p)
+            and _detect_any_reparse_component(p) is None
+            and is_subpath_lexical(p, repo_root)
+            and is_subpath_real(p, repo_root)
+            and not is_subpath_lexical(p, repo_tmp_root)
+            and not is_subpath_real(p, repo_tmp_root)
+        )
+
+    def _is_in_temp_tier(p: Path) -> bool:
+        if is_subpath_lexical(p, repo_tmp_root) or is_subpath_real(p, repo_tmp_root):
+            return True
+        if is_subpath_lexical(p, repo_root) or is_subpath_real(p, repo_root):
+            return False
+        return is_subpath_lexical(p, os_temp_root) or is_subpath_real(p, os_temp_root)
+
+    canon_dir_ok = (
+        canon_path.is_dir()
+        and not is_reparse_or_link(canon_path)
+        and _detect_any_reparse_component(canon_path) is None
+    )
+    in_temp_or_external = (
+        _is_in_temp_tier(lease_dir)
+        or _is_in_temp_tier(canon_path)
+        or not _is_valid_repo_slot_dir(lease_dir)
+        or not _is_valid_repo_slot_dir(canon_path)
+    )
+    if assoc_slot_path is not None:
+        slot_binding_ok = _is_valid_repo_slot_dir(assoc_slot_path) and (not _paths_overlap(assoc_slot_path, slot_dir))
+    else:
+        slot_binding_ok = not in_temp_or_external
+
+    # Fail-closed in both directions:
+    # - Overlapping target slot: active unless proven dead or proven PID-reused (and pid <= 4 always blocks if overlapping).
+    # - Sibling vouching: accepted ONLY when pid > 4, disjoint, same repo, concrete start-token verified,
+    #   canon_path is an existing non-reparse dir, and temp/external leases carry a valid disjoint associated_slot_path.
+    if pid <= 4:
+        target_blocking = overlaps_target
+        can_vouch_sibling = False
+    else:
+        target_blocking = overlaps_target and alive and (not token_proven_mismatch)
+        can_vouch_sibling = (
+            (not overlaps_target)
+            and same_repo
+            and token_verified
+            and canon_dir_ok
+            and slot_binding_ok
+        )
+
+    return {
+        "valid": True,
+        "lease_file": str(lease_file),
+        "canonical_path": canonical_str,
+        "associated_slot_path": str(assoc_slot_path) if assoc_slot_path is not None else None,
+        "pid": pid,
+        "owner": str(doc.get("owner") or ""),
+        "task": str(doc.get("task") or ""),
+        "alive": alive,
+        "token_verified": token_verified,
+        "token_proven_mismatch": token_proven_mismatch,
+        "overlaps_target": overlaps_target,
+        "target_blocking": target_blocking,
+        "can_vouch_sibling": can_vouch_sibling,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1240,6 +1905,42 @@ def cmd_alloc_temp(args: argparse.Namespace) -> int:
     project = sanitize_slug(args.project or repo_root.name, fallback="project")
     task = sanitize_slug(task_raw, fallback="task")
 
+    associated_slot_path: str | None = None
+    if getattr(args, "slot_path", None) is not None:
+        raw_slot = args.slot_path
+        if not raw_slot or not raw_slot.strip() or _has_control_chars(raw_slot):
+            emit_output(
+                {
+                    "ok": False,
+                    "code": "INVALID_SLOT_PATH",
+                    "detail": f"Invalid --slot-path value: {raw_slot!r}",
+                },
+                as_json=args.json,
+            )
+            return 2
+        slot_p = _resolve_cli_dir(raw_slot, repo_root)
+        repo_tmp_root = repo_root / ".tmp"
+        if (
+            not slot_p.exists()
+            or not slot_p.is_dir()
+            or is_reparse_or_link(slot_p)
+            or _detect_any_reparse_component(slot_p) is not None
+            or not is_subpath_lexical(slot_p, repo_root)
+            or not is_subpath_real(slot_p, repo_root)
+            or is_subpath_lexical(slot_p, repo_tmp_root)
+            or is_subpath_real(slot_p, repo_tmp_root)
+        ):
+            emit_output(
+                {
+                    "ok": False,
+                    "code": "INVALID_SLOT_PATH",
+                    "detail": f"--slot-path must be an existing non-reparse directory inside repo_root outside .tmp/: {slot_p}",
+                },
+                as_json=args.json,
+            )
+            return 2
+        associated_slot_path = str(Path(os.path.realpath(str(slot_p))))
+
     if tier == "repo":
         if not is_repo_tmp_gitignored(repo_root):
             payload = {
@@ -1285,6 +1986,8 @@ def cmd_alloc_temp(args: argparse.Namespace) -> int:
         "ttl_sec": ttl_sec,
         "canonical_path": canonical_path,
     }
+    if associated_slot_path is not None:
+        lease_doc["associated_slot_path"] = associated_slot_path
     lease_doc["lease_sha256"] = compute_canonical_sha256(lease_doc, "lease_sha256")
     lease_path = lease_dir / TEMP_LEASE_FILENAME
     atomic_write_json(lease_path, lease_doc)
@@ -1660,17 +2363,163 @@ def cmd_dehydrate(args: argparse.Namespace) -> int:
         resolved_targets.append(tp)
         target_keys.add(tkey)
 
-    # Gate 2: Conflicting processes
-    conflicts = find_conflicting_processes(args.conflict_proc_substr or [])
-    if conflicts:
+    # Gate 2: Open target handles + conflicting processes (global by default; slot-scoped when --leases-dir is supplied)
+    open_target_handles = _find_open_target_handles(resolved_targets)
+    if open_target_handles:
         failed_gates.append(
             {
                 "gate": 2,
-                "code": "GATE2_CONFLICT_PROCESS",
-                "detail": f"Found {len(conflicts)} conflicting live process(es)",
-                "processes": conflicts,
+                "code": "TARGET_FILE_HANDLE_OPEN",
+                "detail": f"Found {len(open_target_handles)} target file(s) with active open file handle(s)",
+                "targets": open_target_handles,
             }
         )
+
+    gate2_excused_conflicts: list[dict[str, Any]] = []
+    if args.leases_dir:
+        leases_dir = _resolve_cli_dir(args.leases_dir, repo_root)
+        leases_dir_invalid = (
+            not leases_dir.is_dir()
+            or is_reparse_or_link(leases_dir)
+            or _detect_any_reparse_component(leases_dir) is not None
+        )
+        if leases_dir_invalid:
+            failed_gates.append(
+                {
+                    "gate": 2,
+                    "code": "GATE2_INVALID_LEASES_DIR",
+                    "detail": f"Invalid or reparse leases_dir: {leases_dir}",
+                }
+            )
+        else:
+            lease_files, discovery_errors = _discover_gate2_lease_files(leases_dir, slot_dir, repo_root)
+            inspected_leases = [_inspect_gate2_lease(lf, slot_dir, repo_root) for lf in lease_files]
+
+            invalid_leases = [item for item in inspected_leases if not item.get("valid")]
+            if discovery_errors or invalid_leases:
+                failed_gates.append(
+                    {
+                        "gate": 2,
+                        "code": "GATE2_INVALID_OR_UNREADABLE_LEASE",
+                        "detail": (
+                            f"Fail-closed: {len(discovery_errors)} lease discovery error(s) and "
+                            f"{len(invalid_leases)} invalid/unreadable lease(s)"
+                        ),
+                        "discovery_errors": discovery_errors,
+                        "invalid_leases": [
+                            {
+                                "lease_file": it["lease_file"],
+                                "reason": it.get("reason", "invalid_lease"),
+                            }
+                            for it in invalid_leases
+                        ],
+                    }
+                )
+
+            target_active = [item for item in inspected_leases if item.get("target_blocking")]
+            if target_active:
+                failed_gates.append(
+                    {
+                        "gate": 2,
+                        "code": "TARGET_SLOT_LEASE_ACTIVE",
+                        "detail": f"Target slot {slot_dir} has {len(target_active)} active or invalid overlapping lease(s)",
+                        "leases": [
+                            {
+                                "lease_file": it["lease_file"],
+                                "pid": it.get("pid"),
+                                "owner": it.get("owner"),
+                                "reason": it.get("reason", "active_target_slot_lease"),
+                            }
+                            for it in target_active
+                        ],
+                    }
+                )
+
+            conflicts, proc_probe_err = find_conflicting_processes(args.conflict_proc_substr or [])
+            if proc_probe_err:
+                failed_gates.append(
+                    {
+                        "gate": 2,
+                        "code": "GATE2_PROCESS_TABLE_UNREADABLE",
+                        "detail": f"Fail-closed: process enumeration failed ({proc_probe_err})",
+                    }
+                )
+            elif conflicts:
+                parent_map = get_process_parent_map()
+                self_lineage = _collect_raw_lineage(os.getpid(), parent_map)
+                vouching_by_pid: dict[int, list[dict[str, Any]]] = {}
+                disqualified_pids: set[int] = set(self_lineage)
+                mismatch_pids: set[int] = set()
+                overlapping_live_pids: set[int] = set()
+                for item in inspected_leases:
+                    lpid = item.get("pid")
+                    if not isinstance(lpid, int):
+                        continue
+                    if lpid in self_lineage or not item.get("can_vouch_sibling"):
+                        disqualified_pids.add(lpid)
+                    else:
+                        vouching_by_pid.setdefault(lpid, []).append(item)
+                    if item.get("token_proven_mismatch"):
+                        mismatch_pids.add(lpid)
+                    if item.get("overlaps_target") and item.get("alive"):
+                        overlapping_live_pids.add(lpid)
+                for dpid in disqualified_pids:
+                    vouching_by_pid.pop(dpid, None)
+
+                unowned_conflicts: list[dict[str, Any]] = []
+                for proc in conflicts:
+                    cpid = proc["pid"]
+                    ancestors = get_verified_ancestor_pids(cpid, parent_map, stop_pids=self_lineage)
+                    if any(ap in overlapping_live_pids for ap in ancestors):
+                        unowned_conflicts.append({**proc, "ancestors": ancestors, "reason": "conflict_process_overlaps_target_slot"})
+                        continue
+                    matched_lease: dict[str, Any] | None = None
+                    for ap in ancestors:
+                        if ap in vouching_by_pid:
+                            matched_lease = vouching_by_pid[ap][0]
+                            break
+                    if matched_lease is None:
+                        reason = "start_token_mismatch" if any(ap in mismatch_pids for ap in ancestors) else "unowned_conflict_process"
+                        unowned_conflicts.append({**proc, "ancestors": ancestors, "reason": reason})
+                    else:
+                        gate2_excused_conflicts.append(
+                            {
+                                "pid": cpid,
+                                "name": proc.get("name"),
+                                "leased_pid": matched_lease["pid"],
+                                "lease_file": matched_lease["lease_file"],
+                                "canonical_path": matched_lease["canonical_path"],
+                            }
+                        )
+
+                if unowned_conflicts:
+                    failed_gates.append(
+                        {
+                            "gate": 2,
+                            "code": "CONFLICTING_PROCESS_UNOWNED",
+                            "detail": f"Found {len(unowned_conflicts)} conflicting live process(es) without verified disjoint sibling lease",
+                            "processes": unowned_conflicts,
+                        }
+                    )
+    else:
+        conflicts, proc_probe_err = find_conflicting_processes(args.conflict_proc_substr or [])
+        if proc_probe_err:
+            failed_gates.append(
+                {
+                    "gate": 2,
+                    "code": "GATE2_PROCESS_TABLE_UNREADABLE",
+                    "detail": f"Fail-closed: process enumeration failed ({proc_probe_err})",
+                }
+            )
+        elif conflicts:
+            failed_gates.append(
+                {
+                    "gate": 2,
+                    "code": "GATE2_CONFLICT_PROCESS",
+                    "detail": f"Found {len(conflicts)} conflicting live process(es)",
+                    "processes": conflicts,
+                }
+            )
 
     # Gate 3: Preserved artifacts + parameters_ref + engine metadata valid & non-overlapping
     if not (args.command_template or "").strip() or not (args.engine_version or "").strip():
@@ -1790,6 +2639,7 @@ def cmd_dehydrate(args: argparse.Namespace) -> int:
             "preserved": [to_rel_posix(p, repo_root) or str(p) for p in resolved_preserved],
             "reclaimable_bytes": target_bytes,
             "gates_passed": 6,
+            "gate2_leased_conflicts": gate2_excused_conflicts,
         }
         emit_output(payload, as_json=args.json, human_ok=f"DEHYDRATE DRY-RUN OK: {len(resolved_targets)} targets ({target_bytes}B)")
         return 0
@@ -1871,11 +2721,16 @@ def cmd_dehydrate(args: argparse.Namespace) -> int:
 
     # 4. Unlink targets safely
     reclaimed_bytes = 0
+    logical_unlinked_bytes = 0
     for tp in resolved_targets:
         if is_reparse_or_link(tp):
             emit_output({"ok": False, "code": "TARGET_BECAME_REPARSE", "detail": str(tp)}, as_json=args.json)
             return 2
-        reclaimed_bytes += int(os.lstat(tp).st_size)
+        st = os.lstat(tp)
+        sz = int(st.st_size)
+        logical_unlinked_bytes += sz
+        if int(st.st_nlink) <= 1:
+            reclaimed_bytes += sz
         os.unlink(tp)
 
     # 5. Write receipt & SHA256SUMS
@@ -1891,6 +2746,7 @@ def cmd_dehydrate(args: argparse.Namespace) -> int:
         "bundle_file_bytes": bundle_file_bytes,
         "bundle_sha256": bundle_doc["bundle_sha256"],
         "reclaimed_bytes": reclaimed_bytes,
+        "logical_unlinked_bytes": logical_unlinked_bytes,
         "dehydrated_targets": target_records,
         "preserved_artifacts": preserved_records,
     }
@@ -1910,8 +2766,10 @@ def cmd_dehydrate(args: argparse.Namespace) -> int:
         "receipt_path": str(receipt_json_path),
         "sha256sums_path": str(receipt_sha_path),
         "reclaimed_bytes": reclaimed_bytes,
+        "logical_unlinked_bytes": logical_unlinked_bytes,
         "targets_removed": len(resolved_targets),
         "preserved_verified": len(preserved_records),
+        "gate2_leased_conflicts": gate2_excused_conflicts,
     }
     emit_output(result, as_json=args.json, human_ok=f"DEHYDRATED: {len(resolved_targets)} targets ({reclaimed_bytes}B)")
     return 0
@@ -2465,6 +3323,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_at.add_argument("--pid", type=int, default=os.getpid())
     p_at.add_argument("--ttl-sec", type=int, default=14400)
     p_at.add_argument("--project", default=None)
+    p_at.add_argument(
+        "--slot-path",
+        default=None,
+        help="Optional existing repo slot directory (outside .tmp/) bound to this TempLease1 for Gate 2 sibling vouching.",
+    )
     p_at.add_argument("--json", action="store_true")
     p_at.set_defaults(func=cmd_alloc_temp)
 
@@ -2508,6 +3371,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_dh.add_argument("--proof-ref", required=True)
     p_dh.add_argument("--conflict-proc-substr", action="append", default=[])
+    p_dh.add_argument(
+        "--leases-dir",
+        default=None,
+        help="Optional directory of TempLease1 (.dw-temp-lease.json) leases enabling slot-scoped live dehydration.",
+    )
     p_dh.add_argument("--receipt-dir", required=True)
     p_dh.add_argument("--dry-run", action="store_true")
     p_dh.add_argument("--execute", action="store_true")
