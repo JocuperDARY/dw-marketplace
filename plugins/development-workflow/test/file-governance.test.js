@@ -843,6 +843,96 @@ class FileGovernanceTests(unittest.TestCase):
         self.assertEqual(ver_a.returncode, 1)
         self.assertIn("ESCAPING_ARCHIVE_PATH", {f["code"] for f in parse_json_stdout(ver_a)["failures"]})
 
+    def _spawn_named_worker(
+        self,
+        tag: str,
+        code: str = "import time; time.sleep(30)",
+    ) -> subprocess.Popen[str]:
+        env = os.environ.copy()
+        if os.name == "nt":
+            base_py = Path(sys.base_prefix) / "python.exe"
+            src_exe = base_py if base_py.is_file() else Path(sys.executable)
+            bin_dir = self._tmp_root / "worker_bins"
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            worker_exe = bin_dir / f"{tag}.exe"
+            if not worker_exe.exists():
+                shutil.copy2(src_exe, worker_exe)
+            env["PATH"] = os.pathsep.join(
+                [str(src_exe.parent), str(Path(sys.executable).parent), sys.base_prefix, env.get("PATH", "")]
+            )
+            cmd = [str(worker_exe), "-B", "-c", code]
+        else:
+            cmd = [sys.executable, "-B", "-c", code, f"--dw-worker-tag={tag}"]
+        return subprocess.Popen(
+            cmd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+    def _write_slot_lease(
+        self,
+        repo: Path,
+        lease_dir: Path,
+        pid: int,
+        *,
+        canonical_target: Path | None = None,
+        owner: str = "worker-sibling",
+        task: str = "slot-run",
+        override_start_token: str | None = None,
+    ) -> Path:
+        lease_dir.mkdir(parents=True, exist_ok=True)
+        # Obtain an authentic start token via alloc-temp in a throwaway dir or directly from alloc-temp
+        probe = run_cli(
+            "alloc-temp",
+            "--repo-root", str(repo),
+            "--tier", "repo",
+            "--task", "token-probe",
+            "--owner", owner,
+            "--pid", str(pid),
+            "--json",
+        )
+        self.assertEqual(probe.returncode, 0, probe.stdout + probe.stderr)
+        probe_data = parse_json_stdout(probe)
+        probe_dir = Path(probe_data["canonical_path"])
+        lease = dict(probe_data["lease"])
+        safe_cleanup_tree(probe_dir)
+
+        target_canon = Path(os.path.realpath(str(canonical_target or lease_dir)))
+        lease["canonical_path"] = str(target_canon)
+        lease["owner"] = owner
+        lease["task"] = task
+        if override_start_token is not None:
+            lease["process_start_token"] = override_start_token
+        lease_no_hash = {k: v for k, v in lease.items() if k != "lease_sha256"}
+        canonical = json.dumps(lease_no_hash, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        lease["lease_sha256"] = sha256_bytes(canonical)
+        lease_file = lease_dir / ".dw-temp-lease.json"
+        lease_file.write_text(json.dumps(lease, indent=2) + "\n", encoding="utf-8")
+        return lease_file
+
+    def _terminate_proc(self, proc: subprocess.Popen[Any] | None) -> None:
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+        except Exception:
+            pass
+        finally:
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+
     def test_25_archive_index_refuses_repo_root_as_archive_dir(self) -> None:
         repo = self._tmp_root / "root_archive_repo"
         init_git_repo(repo, [".tmp/"])
@@ -854,6 +944,224 @@ class FileGovernanceTests(unittest.TestCase):
         )
         self.assertEqual(res.returncode, 2)
         self.assertEqual(parse_json_stdout(res)["code"], "INVALID_ARCHIVE_DIR")
+
+    # 26-29: Gate 2 slot-scoped live dehydration (--leases-dir)
+    def test_26_dehydrate_gate2_leased_sibling_disjoint_slot_succeeds(self) -> None:
+        fx = self._setup_dehydrate_fixture()
+        sibling_slot = fx["repo"] / "artifacts" / "runs" / "slot_02"
+        sibling_slot.mkdir(parents=True)
+        leases_dir = fx["repo"] / "artifacts" / "runs"
+        tag = f"dw_fg_sib_{os.getpid()}_{int(time.time() * 1000) % 100000}"
+
+        worker = self._spawn_named_worker(tag)
+        try:
+            self._write_slot_lease(fx["repo"], sibling_slot, worker.pid, owner="worker-slot02", task="solve-02")
+
+            # Without --leases-dir, global Gate 2 still blocks (backward compatibility).
+            blocked = run_cli(
+                "dehydrate", "--repo-root", str(fx["repo"]), "--slot-dir", str(fx["slot"]),
+                "--target", "heavy_mesh.bin", "--preserve", "metrics.csv",
+                "--command-template", "solver --params params.json", "--engine-version", "v1.0",
+                "--parameters-ref", str(fx["params"]), "--reproducibility-tier", "deterministic_recompute",
+                "--proof-ref", str(fx["proof"]), "--conflict-proc-substr", tag,
+                "--receipt-dir", str(fx["receipt_dir"]), "--execute", "--json",
+            )
+            self.assertEqual(blocked.returncode, 2, blocked.stdout + blocked.stderr)
+            self.assertTrue(fx["target"].is_file())
+            self.assertIn("GATE2_CONFLICT_PROCESS", {g["code"] for g in parse_json_stdout(blocked)["failed_gates"]})
+
+            # With --leases-dir, live sibling lease on disjoint slot_02 permits dehydrating slot_01.
+            ok = run_cli(
+                "dehydrate", "--repo-root", str(fx["repo"]), "--slot-dir", str(fx["slot"]),
+                "--target", "heavy_mesh.bin", "--preserve", "metrics.csv",
+                "--command-template", "solver --params params.json", "--engine-version", "v1.0",
+                "--parameters-ref", str(fx["params"]), "--reproducibility-tier", "deterministic_recompute",
+                "--proof-ref", str(fx["proof"]), "--conflict-proc-substr", tag,
+                "--leases-dir", str(leases_dir),
+                "--receipt-dir", str(fx["receipt_dir"]), "--execute", "--json",
+            )
+            self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+            self.assertTrue(parse_json_stdout(ok)["ok"])
+            self.assertFalse(fx["target"].exists())
+            self.assertTrue((fx["slot"] / "dw-dehydrated-bundle.json").is_file())
+        finally:
+            self._terminate_proc(worker)
+
+    def test_27_dehydrate_gate2_child_of_leased_sibling_succeeds_and_unowned_fails(self) -> None:
+        fx = self._setup_dehydrate_fixture()
+        sibling_slot = fx["repo"] / "artifacts" / "runs" / "slot_02"
+        sibling_slot.mkdir(parents=True)
+        leases_dir = fx["repo"] / "artifacts" / "runs"
+        tag = f"dw_fg_chd_{os.getpid()}_{int(time.time() * 1000) % 100000}"
+
+        # Prepare child binary path if Windows
+        if os.name == "nt":
+            base_py = Path(sys.base_prefix) / "python.exe"
+            src_exe = base_py if base_py.is_file() else Path(sys.executable)
+            bin_dir = self._tmp_root / "worker_bins"
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            child_exe = bin_dir / f"{tag}.exe"
+            if not child_exe.exists():
+                shutil.copy2(src_exe, child_exe)
+            child_cmd = [str(child_exe), "-B", "-c", "import time; time.sleep(30)"]
+        else:
+            child_cmd = [sys.executable, "-B", "-c", "import time; time.sleep(30)", f"--dw-worker-tag={tag}"]
+
+        # Parent worker holds the lease and spawns child solver matching tag.
+        parent_code = (
+            "import json, subprocess, sys, time\n"
+            f"cmd = {json.dumps(child_cmd)}\n"
+            "p = subprocess.Popen(cmd)\n"
+            "print(p.pid, flush=True)\n"
+            "try:\n"
+            "    time.sleep(30)\n"
+            "finally:\n"
+            "    p.terminate()\n"
+            "    try:\n"
+            "        p.wait(timeout=5)\n"
+            "    except Exception:\n"
+            "        p.kill()\n"
+        )
+        parent_env = os.environ.copy()
+        if os.name == "nt":
+            parent_env["PATH"] = os.pathsep.join(
+                [str(Path(sys.executable).parent), sys.base_prefix, parent_env.get("PATH", "")]
+            )
+        parent = subprocess.Popen(
+            [sys.executable, "-B", "-c", parent_code],
+            env=parent_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        unowned: subprocess.Popen[str] | None = None
+        child_pid = -1
+        try:
+            assert parent.stdout is not None
+            child_line = parent.stdout.readline().strip()
+            self.assertTrue(child_line.isdigit(), f"Failed to spawn child solver: {child_line!r}")
+            child_pid = int(child_line)
+
+            self._write_slot_lease(fx["repo"], sibling_slot, parent.pid, owner="parent-worker", task="solve-parent")
+
+            # First verify with an extra unowned conflict process -> MUST fail closed exit 2.
+            unowned = self._spawn_named_worker(tag)
+            fail_unowned = run_cli(
+                "dehydrate", "--repo-root", str(fx["repo"]), "--slot-dir", str(fx["slot"]),
+                "--target", "heavy_mesh.bin", "--preserve", "metrics.csv",
+                "--command-template", "solver --params params.json", "--engine-version", "v1.0",
+                "--parameters-ref", str(fx["params"]), "--reproducibility-tier", "deterministic_recompute",
+                "--proof-ref", str(fx["proof"]), "--conflict-proc-substr", tag,
+                "--leases-dir", str(leases_dir),
+                "--receipt-dir", str(fx["receipt_dir"]), "--execute", "--json",
+            )
+            self.assertEqual(fail_unowned.returncode, 2, fail_unowned.stdout + fail_unowned.stderr)
+            self.assertTrue(fx["target"].is_file())
+            fail_codes = {g["code"] for g in parse_json_stdout(fail_unowned)["failed_gates"]}
+            self.assertIn("CONFLICTING_PROCESS_UNOWNED", fail_codes)
+
+            # Stop the unowned solver; now ONLY the child of the leased parent remains -> MUST succeed!
+            self._terminate_proc(unowned)
+            unowned = None
+
+            ok_child = run_cli(
+                "dehydrate", "--repo-root", str(fx["repo"]), "--slot-dir", str(fx["slot"]),
+                "--target", "heavy_mesh.bin", "--preserve", "metrics.csv",
+                "--command-template", "solver --params params.json", "--engine-version", "v1.0",
+                "--parameters-ref", str(fx["params"]), "--reproducibility-tier", "deterministic_recompute",
+                "--proof-ref", str(fx["proof"]), "--conflict-proc-substr", tag,
+                "--leases-dir", str(leases_dir),
+                "--receipt-dir", str(fx["receipt_dir"]), "--execute", "--json",
+            )
+            self.assertEqual(ok_child.returncode, 0, ok_child.stdout + ok_child.stderr)
+            self.assertTrue(parse_json_stdout(ok_child)["ok"])
+            self.assertFalse(fx["target"].exists())
+        finally:
+            self._terminate_proc(unowned)
+            self._terminate_proc(parent)
+            if child_pid > 0:
+                try:
+                    if os.name == "nt":
+                        subprocess.run(["taskkill", "/F", "/PID", str(child_pid)], capture_output=True, check=False)
+                    else:
+                        os.kill(child_pid, 9)
+                except Exception:
+                    pass
+
+    def test_28_dehydrate_gate2_active_lease_on_target_slot_fails_closed(self) -> None:
+        fx = self._setup_dehydrate_fixture()
+        leases_dir = fx["repo"] / "artifacts" / "runs"
+        tag = f"dw_fg_tgt_{os.getpid()}_{int(time.time() * 1000) % 100000}"
+
+        worker = self._spawn_named_worker(tag)
+        try:
+            # Active lease directly on target slot_01 itself -> MUST fail closed with TARGET_SLOT_LEASE_ACTIVE.
+            direct_lease = self._write_slot_lease(fx["repo"], fx["slot"], worker.pid, owner="target-worker", task="active-target")
+            res_direct = run_cli(
+                "dehydrate", "--repo-root", str(fx["repo"]), "--slot-dir", str(fx["slot"]),
+                "--target", "heavy_mesh.bin", "--preserve", "metrics.csv",
+                "--command-template", "solver --params params.json", "--engine-version", "v1.0",
+                "--parameters-ref", str(fx["params"]), "--reproducibility-tier", "deterministic_recompute",
+                "--proof-ref", str(fx["proof"]), "--conflict-proc-substr", tag,
+                "--leases-dir", str(leases_dir),
+                "--receipt-dir", str(fx["receipt_dir"]), "--execute", "--json",
+            )
+            self.assertEqual(res_direct.returncode, 2, res_direct.stdout + res_direct.stderr)
+            self.assertTrue(fx["target"].is_file())
+            self.assertIn("TARGET_SLOT_LEASE_ACTIVE", {g["code"] for g in parse_json_stdout(res_direct)["failed_gates"]})
+            direct_lease.unlink()
+
+            # Active lease on a descendant subdirectory inside target slot_01 -> ALSO overlaps & fails closed.
+            desc_dir = fx["slot"] / "nested_work"
+            self._write_slot_lease(fx["repo"], desc_dir, worker.pid, owner="desc-worker", task="nested-active")
+            res_desc = run_cli(
+                "dehydrate", "--repo-root", str(fx["repo"]), "--slot-dir", str(fx["slot"]),
+                "--target", "heavy_mesh.bin", "--preserve", "metrics.csv",
+                "--command-template", "solver --params params.json", "--engine-version", "v1.0",
+                "--parameters-ref", str(fx["params"]), "--reproducibility-tier", "deterministic_recompute",
+                "--proof-ref", str(fx["proof"]), "--conflict-proc-substr", tag,
+                "--leases-dir", str(leases_dir),
+                "--receipt-dir", str(fx["receipt_dir"]), "--execute", "--json",
+            )
+            self.assertEqual(res_desc.returncode, 2, res_desc.stdout + res_desc.stderr)
+            self.assertTrue(fx["target"].is_file())
+            self.assertIn("TARGET_SLOT_LEASE_ACTIVE", {g["code"] for g in parse_json_stdout(res_desc)["failed_gates"]})
+        finally:
+            self._terminate_proc(worker)
+
+    def test_29_dehydrate_gate2_mismatched_start_token_fails_closed(self) -> None:
+        fx = self._setup_dehydrate_fixture()
+        sibling_slot = fx["repo"] / "artifacts" / "runs" / "slot_02"
+        sibling_slot.mkdir(parents=True)
+        leases_dir = fx["repo"] / "artifacts" / "runs"
+        tag = f"dw_fg_tok_{os.getpid()}_{int(time.time() * 1000) % 100000}"
+
+        worker = self._spawn_named_worker(tag)
+        try:
+            bad_token = "win-ft:1" if os.name == "nt" else "linux-st:1"
+            self._write_slot_lease(
+                fx["repo"],
+                sibling_slot,
+                worker.pid,
+                owner="reused-pid-worker",
+                task="stale-lease",
+                override_start_token=bad_token,
+            )
+            res = run_cli(
+                "dehydrate", "--repo-root", str(fx["repo"]), "--slot-dir", str(fx["slot"]),
+                "--target", "heavy_mesh.bin", "--preserve", "metrics.csv",
+                "--command-template", "solver --params params.json", "--engine-version", "v1.0",
+                "--parameters-ref", str(fx["params"]), "--reproducibility-tier", "deterministic_recompute",
+                "--proof-ref", str(fx["proof"]), "--conflict-proc-substr", tag,
+                "--leases-dir", str(leases_dir),
+                "--receipt-dir", str(fx["receipt_dir"]), "--execute", "--json",
+            )
+            self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+            self.assertTrue(fx["target"].is_file())
+            failed = parse_json_stdout(res)["failed_gates"]
+            self.assertIn("CONFLICTING_PROCESS_UNOWNED", {g["code"] for g in failed})
+        finally:
+            self._terminate_proc(worker)
 
 
 if __name__ == "__main__":
@@ -903,7 +1211,7 @@ function main() {
     if (proc.stdout) process.stdout.write(proc.stdout);
     if (proc.stderr) process.stderr.write(proc.stderr);
     assert.strictEqual(proc.status, 0, `Python file-governance suite exited with ${proc.status}`);
-    console.log('ok - 25/25 dw-file-governance CLI & contract tests passed');
+    console.log('ok - 29/29 dw-file-governance CLI & contract tests passed');
   } finally {
     const relative = path.relative(path.resolve(os.tmpdir()), path.resolve(workRoot));
     assert(relative && !relative.startsWith('..') && !path.isAbsolute(relative));

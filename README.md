@@ -6,9 +6,11 @@ Development Workflow 工具集 —— AI 编程助手的开发方法、GPT 桥�
 
 | 插件 | 版本 | 说明 |
 |------|------|------|
-| [development-workflow](./plugins/development-workflow/) | 5.13.2 | 按任务风险调整计划、实现、验证与协作，含四层技能架构、文件治理与无损归档、分层 TODO 计划管理、泛化团队选模、红蓝紫对抗编组、人机配合、方案质询、自动化覆盖清单、Windows 命令资源适配与测试进程回收、16个 Skill（1个总纲 + 15个子 Skill）、2 个 hooks 和 8 组规则 |
+| [development-workflow](./plugins/development-workflow/) | 5.14.0 | 按任务风险调整计划、实现、验证与协作，含四层技能架构、文件治理与槽位级租约脱水、分层 TODO 计划管理、泛化团队选模、红蓝紫对抗编组、人机配合、方案质询、自动化覆盖清单、Windows 命令资源适配与测试进程回收、16个 Skill（1个总纲 + 15个子 Skill）、2 个 hooks 和 8 组规则 |
 | [gpt-bridge](./plugins/gpt-bridge/) | 4.0.0 | MCP Server：基于 `codex app-server` 的持续 GPT 子智能体与 Swarm 写域隔离桥接 |
 | [deepseek-harness-bridge](./plugins/deepseek-harness-bridge/) | 4.0.0 | Codex MCP：持续子智能体、持久约束与运行中通信 |
+
+**development-workflow 5.14.0**：升级 [dw-file-governance](./plugins/development-workflow/skills/dw-file-governance/SKILL.md) 中 `workspace_governance.py dehydrate` 的 Gate 2，在默认全局冲突阻断保持完全向后兼容的基础上，新增可选 `--leases-dir` 支持基于 `TempLease1` 启动令牌与进程父子链校验的槽位级隔离实时脱水（目标槽存在活跃租约、存在无归属冲突进程或启动令牌不匹配均 fail-closed 返回 `exit 2`），配套新增 4 项单元回归测试；同步将方法论总纲（[development-workflow](./plugins/development-workflow/skills/development-workflow/SKILL.md) v3.16）及常驻规则补齐人机验证无条件 `BLOCKED` 停步与官方凭据边界、净/脏工作树破坏性 Git 命令禁令与影响范围备份、官方 CLI 联网核验与明文执行优先、以及全格式容器元数据 `PII=0` 与公开仓库脱敏关口，并同步加固 [dw-handoff](./plugins/development-workflow/skills/dw-handoff/SKILL.md)、[dw-wrapup](./plugins/development-workflow/skills/dw-wrapup/SKILL.md)、[dw-tooling](./plugins/development-workflow/skills/dw-tooling/SKILL.md) 及[只读监控台规范](./plugins/development-workflow/skills/dw-tooling/references/readonly-dashboard.md)。技能 ID 与路由完全兼容，真实宿主激活验证继续暂缓。
 
 **development-workflow 5.13.2**：在 [dw-collaboration](./plugins/development-workflow/skills/dw-collaboration/SKILL.md) 与[普通协作](./plugins/development-workflow/skills/dw-collaboration/references/ordinary-collaboration.md)中补齐厂商中立的红蓝紫三方对抗拓扑（Red-Blue-Purple Adversarial Topology）与五项对抗硬约束（方案/代码双门控介入、首轮双盲信道隔离、最小复现 PoC 优先于多数表决、反作弊纵深加固门控、双次同源熔断与先合入验证后销毁隔离副本），与 [dw-file-governance](./plugins/development-workflow/skills/dw-file-governance/SKILL.md) 一次性沙盒租约及 [dw-verification](./plugins/development-workflow/skills/dw-verification/SKILL.md) 三 C 核验衔接，并补充双语契约回归断言。技能 ID、路由与脚本契约完全兼容，真实宿主激活验证继续暂缓。
 

@@ -10,6 +10,7 @@
 |----------|----------|----------|
 | 可由确定性命令 + 锁定参数 + 固定引擎版本精确或容差内复算的重型产物（如求解器 `.mph`、大型缓存网格、中间张量） | **无损脱水（`dehydrate`）** | 全部结果表/指标/几何/日志证据 + `dw-dehydrated-bundle.json` + 重建参数与验证证明 |
 | 不可复算的原始采集数据、最终认证模型权重、里程碑交付包 | **只读冷归档（`archive-index`）** | 完整原始文件 + `ARCHIVE-MANIFEST.json` + `SHA256SUMS` |
+| 纯可重建中间缓存与过期草稿 | **安全清理（`reclaim-temp` / 零引用清理）** | 仅保留回收收据；遵循三类产物生命周期（见 [temp-and-directory-governance.md](temp-and-directory-governance.md)） |
 | 受 `ProtectedSet`（已跟踪文件、`SHA256SUMS` 锚定文件、`templates/**`）保护的基线资产 | **保持原位** | 禁止脱水或自动删除；若确需变更须先按仓库规则解除锚定并获明确授权 |
 
 ## 2. 六道 Fail-Closed 脱水门控（`dehydrate`）
@@ -17,7 +18,13 @@
 执行 `dehydrate` 时（无论 `--dry-run` 或 `--execute`），脚本先串行校验 6 道门控；任一门控失败即以退出码 `2` 终止，保证目标文件零删除：
 
 1. **Gate 1（目标合法且未受保护）**：所有 `--target` 位于 `--slot-dir` 内、为常规非链接文件，且不在动态 `ProtectedSet` 中。
-2. **Gate 2（零冲突进程）**：当前系统活跃进程中无匹配 `--conflict-proc-substr` 的运行实例（自动排除脚本自身 PID），避免对正在读写的求解器或训练任务脱水。
+2. **Gate 2（零冲突进程与可选槽位级租约隔离）**：
+   - **默认全局模式（未传入 `--leases-dir`）**：当前系统活跃进程中存在任一匹配 `--conflict-proc-substr` 的运行实例（自动排除脚本自身 PID）即以 `GATE2_CONFLICT_PROCESS`（`exit 2`）全局阻断，确保向后兼容。
+   - **槽位级实时脱水模式（显式传入 `--leases-dir <DIR>`）**：扫描 `<DIR>`、`--slot-dir` 及其向上至 `--repo-root` 的 `.dw-temp-lease.json`（`TempLease1`）租约，仅当以下两项同时成立时才允许对已完工目标槽执行实时脱水，任一违例均 fail-closed 返回 `exit 2`：
+     a. **目标槽零活跃租约**：目标 `--slot-dir` 本身及其祖先/后代路径均无活跃或损坏租约（否则返回 `TARGET_SLOT_LEASE_ACTIVE`）。
+     b. **全部冲突进程均由不相交兄弟槽租约背书**：对每一个匹配 `--conflict-proc-substr` 的活跃 PID（包含沿进程父子链向上溯源经启动时间单调性校验的祖先 PID，确保租约工作进程拉起的子求解器进程可被识别），均能绑定到同仓库、存活、`process_start_token` 精确匹配（防 PID 复用）且租约路径与目标槽严格不相交的兄弟租约；只要存在任一无归属进程、启动令牌不匹配进程或路径重叠进程，即以 `CONFLICTING_PROCESS_UNOWNED` 阻断。
+   - 严禁为实现波次中途省盘而移除 `--conflict-proc-substr` 冲突检测。
+   - **空间与内存精确核算**：盘点磁盘峰值时并列记录逻辑字节与按 inode 去重后的物理实占并区分 `GiB`/`GB`；诊断宿主机内存占用时拆分进程活跃常驻内存（RSS）与可回收的操作系统文件缓存（`SystemCache`）。
 3. **Gate 3（保留证据与参数完备）**：所有 `--preserve` 文件与 `--parameters-ref` 存在、非符号链接、字节数严格大于 0，且与 `--target` 集合零交集。
 4. **Gate 4（前置重建证明通过）**：`--proof-ref` 为合法 JSON 对象，且顶层字段 `"status"` 严格等于 `"VERIFIED"`。
 5. **Gate 5（收据目录洁净）**：`--receipt-dir` 中不存在既有的 `DEHYDRATION-RECEIPT.json` 或 `SHA256SUMS`，防止覆盖历史审计记录。
@@ -49,6 +56,7 @@ python -B scripts/workspace_governance.py dehydrate \
   --reproducibility-tier verified_tolerance_recompute \
   --proof-ref artifacts/proofs/slot_01_recompute_proof.json \
   --conflict-proc-substr solver \
+  [--leases-dir artifacts/runs] \
   --receipt-dir artifacts/receipts/dehydrate-20261125 \
   --execute --json
 ```

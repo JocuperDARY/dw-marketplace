@@ -73,6 +73,16 @@ python -B scripts/workspace_governance.py audit \
 ```
 
 - **动态 `ProtectedSet`**：自动汇总非临时区 `SHA256SUMS`/`*.sha256`/`*.sha256.txt` 清单及其引用文件（支持两列、`*` 二进制前缀与三列 `sha256 size path`）、`git ls-files` 已跟踪文件、`templates/**`、`--protected-glob` 匹配文件，以及有效脱水包中的保留证据文件。
-- **双口径空间统计**：同时报告 `logical_bytes` 与按 `(st_dev, st_ino)` 去重的 `physical_bytes` 及硬链接去重节省字节数，避免硬链接副本导致的体积误判。
+- **双口径空间统计与内存归因**：同时报告 `logical_bytes` 与按 `(st_dev, st_ino)` 去重的 `physical_bytes` 及硬链接去重节省字节数，单位严格区分二进制（`GiB`/`MiB`）与十进制（`GB`/`MB`）；排查宿主机高内存占用时，将进程活跃常驻物理内存（RSS）与可由操作系统随时回收的文件页缓存（`SystemCache`）拆分统计，避免将系统缓存误判为进程泄漏。
 - **已脱水目标豁免**：当某历史 `SHA256SUMS` 引用的大文件已登记在有效 `dw-dehydrated-bundle.json` 或 `mph-dehydrated-bundle.json` 的脱水目标列表中时，不计入 `broken_integrity_refs`。
 - **`--check` 退出码**：当且仅当 `root_clutter`、`broken_integrity_refs`、`unignored_large_untracked` 均为 0 且（若 `.tmp/` 存在）`.tmp/` 已被 Git 忽略时返回 `0`，否则返回 `1`。
+
+## 5. 过期预览草稿、外部参考目录清理与三类产物生命周期
+
+- **三类互斥产物生命周期**：
+  1. **不可变历史证据**（已验证批次目录、`SHA256SUMS`、归档回执）：保持只读，新运行写入新版本目录；发现旧指标单位错误时追加勘误记录，不改写原始文件。
+  2. **常驻权威交付物**（唯一主报告、主网页、主演示文稿、常驻主计划）：默认原地更新并由 Git 记录差异；仅在捕获系统文件写入锁（`PermissionError` 或 `EBUSY`）时生成 `_revN` 回退副本并在回复首行回报路径、字节数与 SHA-256，解锁后回写主文件并删除 `_revN`，严守 `unknown_hold_no_kill`（绝不强杀未知外部进程）。
+  3. **临时草稿与过期预览**：按以下零引用前置条件及时清理。
+- **过期预览草稿清理前置**：跨多目录清理先向用户确认清理范围；删除过期预览 HTML 或草稿文件前，逐项核实无活跃内嵌批注（如 `.pbtxt` 批注记录）且无活跃交接清单引用，删除后同步修复存活文档中的失效链接。
+- **外部参考目录移除前置**：建议移除外部参考代码目录前，全仓检索确认零运行时导入且已采纳逻辑完全内化，配套测试无条件通过；严禁保留 `if not os.path.isdir(...): pytest.skip(...)` 一类存在性跳过语句掩盖删除后的退化。
+- **全路径重解析点拦截**：任何目录扫描、备份或清理路径均先执行 `os.lstat` 与 Windows `FILE_ATTRIBUTE_REPARSE_POINT (0x400)` 非遍历检查，禁止穿越联接点或符号链接删除外部目标。

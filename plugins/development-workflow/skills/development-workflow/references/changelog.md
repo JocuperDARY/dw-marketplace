@@ -27,3 +27,4 @@
 | 3.13 | 2026-11-17 | [整合] 有边界的方案追问、反例测试与技术审查方法；区分规则、校验库、执行入口及真实宿主验证，维护全部生产源码的约束与测试登记 |
 | 3.14 | 2026-11-25 | **[新增]** `dw-file-governance` 子模块：统一工作区路径边界、八类目录分类、轻量双层临时区租约、六门控无损脱水与不可变冷归档，并与 `dw-wrapup`、`dw-collaboration` 明确职责分层 |
 | 3.15 | 2026-11-26 | **[架构优化]** 将总纲子技能导航重组为四层架构（L0–L4）与四组相邻边界速辨；确立按模型擅长领域分工的中英双语策略（正式状态机/进程协议/Schema 保持英文锚点，方法论/沟通/写作采用中文加英文术语锚点）；将跨阶段 `method-integration.md` 迁入 `dw-reference`，并按渐进式披露精简 `dw-planning`、`dw-optimization`、`dw-debugging` 入口页 |
+| 3.16 | 2026-12-08 | **[安全与生命周期加固]** 在总纲与常驻规则补齐人机验证/反爬无条件 `BLOCKED` 停步与官方凭据来源边界、净/脏工作树破坏性 Git 命令无条件禁令与影响范围备份（含 `--allow-external-prefix`）、官方 CLI/API 联网核验与明文执行优先、以及全格式容器元数据 `PII=0` 与公开仓库脱敏去关联关口；升级 `workspace_governance.py dehydrate` Gate 2 支持可选 `--leases-dir` 槽位级租约与进程树隔离，并同步完善 `dw-file-governance`、`dw-handoff`、`dw-wrapup` 与 `dw-tooling` |
