@@ -122,12 +122,18 @@ with open(output_csv, 'a', buffering=1024 * 1024) as f:
 
 ### 跨平台并发准入公式与防死锁约定
 
-1. **实测峰值再定并发**：禁用 `pytest -n auto` 等无上限并发；先测量单工作进程峰值常驻内存（RSS）或 Windows 虚拟内存提交增量（`CommitLimit - CommitTotal`），按公式动态准入：
+1. **实测峰值再定并发（Fail-Closed）**：禁用 `pytest -n auto` 等无上限并发；先测量单工作进程峰值内存（`peak_worker_mem`：POSIX 为峰值 RSS，Windows 为单进程 `ΔCommitTotal` / `PeakPagefileUsage`）与宿主机可用提交余量（`free_mem_or_commit`：Windows 为 `CommitLimit - CommitTotal`，POSIX 为可用 RAM），按 Fail-Closed 公式动态准入：
    ```python
-   # K = max(1, min(free_licenses, floor((free_mem_or_commit - safety_reserve) / peak_worker_mem)))
-   admitted = max(1, min(free_licenses, (free_mem_or_commit - safety_reserve) // peak_worker_mem))
-   if heterogeneous_heavy_mutex:
-       admitted = 1
+   # free_mem_or_commit = CommitLimit - CommitTotal (Windows host headroom) or available RAM (POSIX)
+   # peak_worker_mem    = single-worker ΔCommitTotal / PeakPagefileUsage (Windows) or peak RSS (POSIX)
+   mem_slots = (free_mem_or_commit - safety_reserve) // peak_worker_mem
+   raw_k = min(free_licenses, mem_slots)
+   if free_licenses < 1 or raw_k < 1:
+       admitted = 0  # Fail-Closed: HOLD / queue wait until capacity is available
+   elif heterogeneous_heavy_mutex:
+       admitted = 1  # Only when raw_k >= 1
+   else:
+       admitted = raw_k
    ```
 2. **底层线程与全局信号量**：多代理或重型进程并行调用 BLAS/OpenMP 原生库时固定 `OMP_NUM_THREADS`、`MKL_NUM_THREADS`，设全局宿主机信号量与作业提交限额；重型测试附 `-p no:cacheprovider`，全程遵守 `unknown_hold_no_kill`。
 3. **非线程安全原生库禁多线程池**：底层含全局状态的原生求解库（如部分 C++ 混合整数规划求解器）在 `ThreadPoolExecutor` 下可能发生 0 字节静默死锁，须改用受上述准入上限约束的 `ProcessPoolExecutor` 或串行执行。
@@ -150,9 +156,10 @@ with concurrent.futures.ProcessPoolExecutor(max_workers=admitted) as pool:
 ### 本地与云端 GPU 利用率、溢出与熔断规范
 
 - **预置原子就绪队列与流水线重叠**：远端执行第 `N` 阶段时，本地同步完成第 `N+1` 阶段的编码、校验与上传至原子抢占式就绪队列，使已获卡实例完工数秒内自动衔接下一作业，避免退卡重排。
+- **官方 CLI/SDK `HTTP 503` 三层脱敏诊断**：遇连续 `HTTP 503` 无卡或容量拒绝时，仅使用官方 CLI/SDK 状态命令按脱敏三层排查：（1）会话有效性；（2）账户额度与算力资格；（3）官方接口可达性；严禁发送未公开 XSRF 或私密接口探测请求。
 - **数值等价多显存/多云溢出**：面对紧缺大显存卡型，优先通过激活检查点、分片、梯度累积或非计时卸载等**数值等价**手段适配较小显存卡及其他授权算力池；严禁未经明确批准与独立消融擅自改用低精度或量化。
 - **实例级自动关机保险（Dead-Man Fuse）**：为每个云端实例预装进程内空闲自动关机定时器并设最大卡数与消费上限，队列清空后核验计费速率降为 `0.00/小时`。
-- **可调度显存池利用率治理**：按短采样窗（如每 2 秒采样）观测算力与显存；吞吐任务持续 `<50%` 可调度显存池时触发欠载诊断（优先移除多余 CPU 卸载钩子），确认最坏长序列 KV 缓存峰值不超安全上限后安全提升并发向 `>=85%` 目标靠拢。
+- **持续计算利用率治理与采样窗对齐**：在有效 `<= 60 s` 采样窗（例如 `2 s × 3–30` 样本，详见 [GPU measurements](../../dw-collaboration/references/resource-control.md#gpu-measurements)）内观测算力与显存；对吞吐型负载，**持续 GPU 计算利用率 `<50%`** 触发欠载诊断（保留计算密集但天然低显存占用的豁免，优先移除多余 CPU 卸载钩子与同步阻塞），确认最坏长序列 KV 缓存峰值不超安全上限后安全提升并发向可调度池 `>=85%` 目标靠拢。
 - **性能与能耗评测严格独占单卡**：凡涉及墙钟延迟、吞吐加速比、功率（`W`）或能耗（`Wh`）的 A/B 基准，本地与云端均须全程独占整张显卡，禁止与其他作业混跑。
 
 ```python

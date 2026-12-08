@@ -35,7 +35,7 @@ description: Use when 程序行为异常、测试失败、管道未激活、信�
 
 ## 中间态信号检查（Intermediate Signal Tracing）
 
-中间态信号是管道内第一响应者，最终指标是滞后的——只盯最终指标会掩盖管道未激活或中间量失效。需区分：未执行（`enabled=0`）、未赋值/诊断遗漏、传参错误与契约允许的合法零值（详见 [信号演进与逐级闭环案例](references/signal-and-lifecycle-walkthrough.md)）。
+中间态信号是管道内第一响应者，最终指标是滞后的，只盯最终指标会掩盖管道未激活或中间量失效。需区分：未执行（`enabled=0`）、未赋值/诊断遗漏、传参错误与契约允许的合法零值（详见 [信号演进与逐级闭环案例](references/signal-and-lifecycle-walkthrough.md)）。
 
 ```
 □ 管道是否被调用？（入口日志/计数确认）
@@ -70,9 +70,9 @@ description: Use when 程序行为异常、测试失败、管道未激活、信�
    类型正确?   提取量达标?  合并率正常?  过滤率合理?  输出符合预期? 下游可见?
 ```
 
-1. **捕获点服务于假设**——在关键状态转换和边界插桩，避免无差别打印每一层。
-2. **可观测性匹配风险**——长期审计信号进入正式遥测，一次性诊断只在复现期内保留。
-3. **不因一次异常否定方案**——逐级排查案例见 [逐级闭环排查案例](references/signal-and-lifecycle-walkthrough.md#二逐级闭环排查案例输出全零案例)。
+1. **捕获点服务于假设**：在关键状态转换和边界插桩，避免无差别打印每一层。
+2. **可观测性匹配风险**：长期审计信号进入正式遥测，一次性诊断只在复现期内保留。
+3. **不因一次异常否定方案**：逐级排查案例见 [逐级闭环排查案例](references/signal-and-lifecycle-walkthrough.md#二逐级闭环排查案例输出全零案例)。
 
 ---
 
@@ -90,13 +90,13 @@ description: Use when 程序行为异常、测试失败、管道未激活、信�
 | 诊断遗漏 | 功能运行但诊断字段未赋值 | 搜索诊断输出字段的每个写入点 |
 | 路径/配置错误 | 路径拼接、配置键名拼写 | 运行前打印配置解析结果 |
 
-怀疑某段代码“未被执行”时，依次核对：**入口条件（guard/开关）→ 调用点存在性 → 参数逐层传递 → 返回值消费 → 诊断完整写入**，然后再评价方案效果。每次关键尝试的假设、改动与判决按需登记（示例见 [实验登记表格式](references/signal-and-lifecycle-walkthrough.md#三实验登记表格式示例)）。
+怀疑某段代码“未被执行”时，依次核对：**入口条件（guard/开关）→ 调用点存在性 → 参数逐层传递 → 返回值消费 → 诊断完整写入**，然后再评价方案效果。每次关键尝试的假设、改动与判决按需登记（示例见 [实验登记表格式](references/signal-and-lifecycle-walkthrough.md#三单变量实验登记表格式示例)）。
 
 ---
 
 ## 安全回退与相关子Skill
 
-回退失败改动前，检查工作树与暂存区（禁自动执行 `git reset --hard` 或未核对的 `checkout --` 覆盖用户改动），优先使用 `git revert` 并在现有授权内复测回归；版本保留与恢复细则统一见 [总纲 B6 恢复规则](../development-workflow/SKILL.md#重要修改的记录与恢复) 与 [dw-wrapup](../dw-wrapup/SKILL.md#版本保留)。
+回退失败改动前，检查工作树与暂存区（禁自动执行 `git reset --hard` 或未核对的 `checkout --` 覆盖用户改动），优先使用 `git revert` 并在现有授权内复测回归；版本保留与恢复细则统一见 [总纲 B6 恢复规则](../development-workflow/SKILL.md#重要修改的记录与恢复) 与 [dw-wrapup](../dw-wrapup/SKILL.md#版本保留与三类产物生命周期)。
 
 - [dw-diagnosis](../dw-diagnosis/SKILL.md) — 宏观原因分类、优先级排序与会话诊断
 - [dw-verification](../dw-verification/SKILL.md) — 三 C 验证与实测驱动调试
