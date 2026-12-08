@@ -1,6 +1,6 @@
 ---
 name: dw-debugging
-description: Use when 程序行为异常、测试失败、管道未激活、信号或中间状态不符合预期，且需要定位可复现根因而非直接试错修复 (reproducible bug localization, minimal isolation, intermediate signal tracing, and closed-loop pipeline debugging).
+description: Use when 程序行为异常、测试失败、管道未激活、信号或中间状态不符合预期，且需要定位可复现根因、避免直接试错修复 (reproducible bug localization, minimal isolation, intermediate signal tracing, and closed-loop pipeline debugging).
 ---
 
 # 诊断与调试方法论（Signal & Pipeline Debugging）
@@ -28,6 +28,8 @@ description: Use when 程序行为异常、测试失败、管道未激活、信�
 2. **对照条件明确**：每次尽量只改变一个待检验变量，保持其他输入、配置和环境可比；无法控制的差异单独记录。
 3. **结论跟随证据**：按观察→假设→验证推进。未能区分候选原因时记录“未确定”，再选择有价值的下一项观察。
 4. **修复可追溯**：保留复现条件、关键输出、候选解释、修改与回归结果的对应关系；具体反查例子见 [调试的因果链](../dw-reference/references/method-integration.md#调试的因果链)。
+5. **单变量有效性归因与三栏诚实记录**：多模块迭代调试前先预登记每个模块的单变量对照记录（含直接基线、配对统计检查、算力归一化收益与最终定性）；阶段汇总按**切实有效（正向）/ 无明确效果（中性）/ 明确负提升（负向）**三类如实留档，明确区分格式或死循环修复带来的恢复与真实能力上限提升，区分离线回放估计与在线实测验证。
+6. **离群异常回放至精确根因**：面对极端异常误差或离群样本，直接回放至具体样本索引、输入边界条件与矩阵条件数（或数值病态指标），定位可复现根因，避免笼统归因。
 
 ---
 
@@ -37,7 +39,7 @@ description: Use when 程序行为异常、测试失败、管道未激活、信�
 
 ```
 □ 管道是否被调用？（入口日志/计数确认）
-□ 输入是否正确？（检查输入内容与范围，而非仅看 shape/type）
+□ 输入是否正确？（检查输入内容与范围，不能只看 shape/type）
 □ 中间量是否合理？（范围、分布、趋势）
 □ 输出是否被正确写回？（下游是否读取了预期字段）
 □ 最终指标是否变化？

@@ -117,28 +117,43 @@ with open(output_csv, 'a', buffering=1024 * 1024) as f:
 | 场景 | 模型 | 库 |
 |------|------|----|
 | IO 密集型（文件读写/网络请求） | 协程/线程 | `ThreadPoolExecutor` / `asyncio` |
-| CPU 密集型（数值计算/循环） | 先比较原生库、线程和多进程 | `ProcessPoolExecutor` 或会释放 GIL 的库 |
+| CPU 密集型（数值计算/循环） | 先比较原生库、线程和多进程 | `ProcessPoolExecutor` 或释放 GIL 且线程安全的库 |
+| 非线程安全原生 C/C++/Fortran/FFI 求解器 | 严禁 `ThreadPoolExecutor` | 受控 `ProcessPoolExecutor` 或串行执行 |
 
-**注意事项**：选择模型前测量 GIL 行为、IPC/序列化成本、容器 CPU 配额和依赖线程池。GPU 资源不自动安全共享；并发上限由实测吞吐、内存和外部服务配额决定。
+### 跨平台并发准入公式与防死锁约定
+
+1. **实测峰值再定并发**：禁用 `pytest -n auto` 等无上限并发；先测量单工作进程峰值常驻内存（RSS）或 Windows 虚拟内存提交增量（`CommitLimit - CommitTotal`），按公式动态准入：
+   ```python
+   # K = max(1, min(free_licenses, floor((free_mem_or_commit - safety_reserve) / peak_worker_mem)))
+   admitted = max(1, min(free_licenses, (free_mem_or_commit - safety_reserve) // peak_worker_mem))
+   if heterogeneous_heavy_mutex:
+       admitted = 1
+   ```
+2. **底层线程与全局信号量**：多代理或重型进程并行调用 BLAS/OpenMP 原生库时固定 `OMP_NUM_THREADS`、`MKL_NUM_THREADS`，设全局宿主机信号量与作业提交限额；重型测试附 `-p no:cacheprovider`，全程遵守 `unknown_hold_no_kill`。
+3. **非线程安全原生库禁多线程池**：底层含全局状态的原生求解库（如部分 C++ 混合整数规划求解器）在 `ThreadPoolExecutor` 下可能发生 0 字节静默死锁，须改用受上述准入上限约束的 `ProcessPoolExecutor` 或串行执行。
 
 ```python
 # 多进程并行评估；Windows 调用方放在 if __name__ == "__main__" 下
-with concurrent.futures.ProcessPoolExecutor(max_workers=measured_workers) as pool:
-    all_results = list(pool.map(process_video, all_tasks))
+with concurrent.futures.ProcessPoolExecutor(max_workers=admitted) as pool:
+    all_results = list(pool.map(run_solver_task, all_tasks))
 ```
 
 **检查清单**：
-- [ ] 多个任务的评估是否存在交叉依赖？
-- [ ] IO 操作是否可以异步/后台执行而不阻塞主流程？
-- [ ] 并发数是否合理（不过度竞争 CPU/IO 资源）？
-- [ ] 是否避免了多进程中共享 GPU 资源导致 OOM？
+- [ ] 多个任务的评估是否存在交叉依赖或异构重负载互斥？
+- [ ] 是否已实测单进程内存/提交峰值并套用准入公式，避免无上限 `-n auto`？
+- [ ] 是否已核验原生 C/C++/FFI 求解库线程安全性，确认未用 `ThreadPoolExecutor` 包装非线程安全库？
+- [ ] 是否已锁定 `OMP_NUM_THREADS` / `MKL_NUM_THREADS` 与全局信号量？
 - [ ] 异常、取消和超时路径是否关闭 executor、回收子进程并释放端口/文件句柄？
 
-## 6. GPU 优化（GPU Offload & Batching）
+## 6. GPU 优化、多云数值等价调度与基准汇报模板
 
-将适合并行计算的任务卸载到 GPU，释放 CPU 资源。
+### 本地与云端 GPU 利用率、溢出与熔断规范
 
-**典型场景**：大规模矩阵运算、批量 LK 光流（CUDA 后端）、YOLO 推理、批量 IoU 矩阵计算。
+- **预置原子就绪队列与流水线重叠**：远端执行第 `N` 阶段时，本地同步完成第 `N+1` 阶段的编码、校验与上传至原子抢占式就绪队列，使已获卡实例完工数秒内自动衔接下一作业，避免退卡重排。
+- **数值等价多显存/多云溢出**：面对紧缺大显存卡型，优先通过激活检查点、分片、梯度累积或非计时卸载等**数值等价**手段适配较小显存卡及其他授权算力池；严禁未经明确批准与独立消融擅自改用低精度或量化。
+- **实例级自动关机保险（Dead-Man Fuse）**：为每个云端实例预装进程内空闲自动关机定时器并设最大卡数与消费上限，队列清空后核验计费速率降为 `0.00/小时`。
+- **可调度显存池利用率治理**：按短采样窗（如每 2 秒采样）观测算力与显存；吞吐任务持续 `<50%` 可调度显存池时触发欠载诊断（优先移除多余 CPU 卸载钩子），确认最坏长序列 KV 缓存峰值不超安全上限后安全提升并发向 `>=85%` 目标靠拢。
+- **性能与能耗评测严格独占单卡**：凡涉及墙钟延迟、吞吐加速比、功率（`W`）或能耗（`Wh`）的 A/B 基准，本地与云端均须全程独占整张显卡，禁止与其他作业混跑。
 
 ```python
 # 优化前：3 次 GPU API 调用；实际内核数量由 profiler 确认
@@ -152,10 +167,27 @@ all_flow = lk_cuda(all_kpts)
 main_flow, anchor_flow, buffer_flow = split(all_flow, splits)
 ```
 
-**注意事项**：GPU 显存有限——注意 batch size 控制；CPU-GPU 数据传输是瓶颈——减少 `cpu() ↔ cuda()` 来回拷贝；GPU 不适合逻辑密集或分支密集的运算。
-
 **检查清单**：
-- [ ] 是否有连续多次 GPU 调用可合并为一次？
-- [ ] CPU↔GPU 数据传输是否必要？可否减少？
-- [ ] 推理 batch 大小是否合适（太大会 OOM，太小浪费 GPU）？
-- [ ] 是否有仅在 CPU 上运行的逻辑可以卸载到 GPU？
+- [ ] 是否有连续多次 GPU 调用可合并，或存在可移除的多余 CPU 卸载钩子？
+- [ ] CPU↔GPU 数据传输是否必要？最坏长序列 KV 缓存峰值是否留在安全显存上限内？
+- [ ] 多卡/多云溢出是否严格保持数值等价，且已安装进程内自动关机保险与预算硬上限？
+- [ ] 延迟、吞吐、功率与能耗对照基准是否严格独占单卡运行？
+
+## 7. 三段耗时拆分与 `SOTA` 参数适用范围表模板
+
+### 三段耗时与规模缩放汇报格式
+
+| 问题规模 | 一次性预热 | 单样本预处理/特征提取（占比） | 单样本纯模型推理（占比） | 端到端中位数 / P95 | 端到端加速比 vs 纯推理加速比 |
+|---|---|---|---|---|---|
+| 小规模实例 | `t_warm` | `t_pre` (`p%`) | `t_inf` (`q%`) | `t_e2e` / `t_p95` | `S_e2e×` / `S_inf×` |
+| 大规模实例 | `t_warm` | `t_pre` (`p%`) | `t_inf` (`q%`) | `t_e2e` / `t_p95` | `S_e2e×` / `S_inf×` |
+
+### `SOTA` / 最优结论参数适用范围表
+
+| 维度 | 必须披露的内容 |
+|---|---|
+| 支持变化的参数区间 | 列出训练与验证覆盖的精确参数范围及单位 |
+| 固定未参与训练的参数 | 列出保持常数、变更后可能失效的模型或环境参数 |
+| 覆盖与缺失的下游输出 | 明确已支持的下游物理量/业务指标与尚未覆盖的输出项 |
+| 版本与联调区分 | 明确区分实测峰值版与受管默认版、单模块指标与端到端联调指标 |
+| 泛化分级与回退条件 | 给出分布内、跨规模与跨因子留出误差分级及超界预警回退策略 |
