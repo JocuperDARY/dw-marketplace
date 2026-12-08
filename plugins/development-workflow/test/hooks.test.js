@@ -989,6 +989,29 @@ test('collaboration guidance defines vendor-neutral model tiers and team isolati
   assert.match(collabSkill, /without editing business files/i);
   assert.match(collabSkill, /two consecutive identical failure signatures/i);
   assert.match(collabSkill, /merge plus verify/i);
+  assert.match(collabSkill, /Red-Blue-Purple adversarial topology/);
+  assert.match(collabSkill, /Blue Team/);
+  assert.match(collabSkill, /Red Team/);
+  assert.match(collabSkill, /Purple \/ Independent Verifier/);
+  assert.match(collabSkill, /double-blind first pass/i);
+  assert.match(collabSkill, /reproducible counterexample/i);
+  assert.match(collabSkill, /weakening assertions or tolerances/i);
+  assert(collabSkill.includes('references/ordinary-collaboration.md#红蓝对抗与独立裁决编组'));
+
+  assert.match(ordinary, /^## 红蓝对抗与独立裁决编组$/m);
+  assert.match(ordinary, /^### 对抗执行五项硬约束$/m);
+  for (const constraint of [
+    '双门控介入',
+    '首轮双盲与信道隔离',
+    '复现证据优先于多数表决',
+    '反作弊修复门控',
+    '有界轮次、双次同源熔断与先合入后销毁',
+    '../../dw-file-governance/SKILL.md',
+    '../../dw-debugging/SKILL.md',
+    '../../dw-verification/SKILL.md',
+  ]) {
+    assert(ordinary.includes(constraint), `ordinary-collaboration.md missing adversarial requirement: ${constraint}`);
+  }
 
   for (const [label, text] of [['dw-collaboration/SKILL.md', collabSkill], ['ordinary-collaboration.md', ordinary]]) {
     assert.doesNotMatch(

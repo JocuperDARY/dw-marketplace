@@ -31,6 +31,14 @@ When assembling a multi-agent team for complex multi-module work, keep the root 
 
 For incremental work, use the [work-package guidance](../dw-reference/references/method-integration.md#增量工作包): share exact interface decisions and evidence locations, then verify the returned change against its acceptance criteria. Related failures may share a cause; establish independence before splitting them. A narrower fix review checks the original findings and new risks in the fix, with review depth determined by the remaining uncertainty.
 
+For high-risk, security-sensitive, concurrency-critical, or irreversible multi-module changes, scale ordinary review into a **Red-Blue-Purple adversarial topology** under the root coordinator's sole acceptance authority:
+
+- **Blue Team (Builders & Hardeners)**: design defensive contracts (shared read-only view) and implement or harden changes via TDD inside isolated working copies, branches, or worktrees on disjoint write domains.
+- **Red Team (Orthogonal Challengers & Sandbox Probe)**: stress-test specifications before coding and attack frozen candidate snapshots after coding across orthogonal failure surfaces (architecture/concurrency/rollback, security/trust boundaries/resource exhaustion, and data invariants/sentinel confusion/tautological tests). Analytical Red challengers remain strictly read-only on production files (shared read-only view); executable counterexample probes run exclusively inside disposable isolated copies or governed temporary leases ([dw-file-governance](../dw-file-governance/SKILL.md)) that are never merged.
+- **Purple / Independent Verifier**: independently triage Red findings against reproducible evidence (`Confirmed P0–P3`, `Disproved`, or `UNVERIFIED`/`BLOCKED`) and run [3C verification](../dw-verification/SKILL.md) without editing business files.
+
+Enforce a double-blind first pass among Red challengers (using separate channels or independent initial packets), prioritize a single reproducible counterexample over majority opinion, prohibit Blue fixes from weakening assertions or tolerances to pass, trip the two-strike identical-failure circuit breaker to escalate deadlocks to root, and merge plus verify accepted Blue branches in root before destroying isolated workspaces; see [ordinary collaboration](references/ordinary-collaboration.md#红蓝对抗与独立裁决编组).
+
 ## Optional managed resource protocol
 
 For a Windows stdio MCP server or session-owned command, the opt-in [process supervisor](references/process-supervisor.md) supplies atomic Job Object ownership, transport/parent exit handling and bounded teardown. Its managed command backend also powers the [Windows command adapter](references/windows-command-adapter.md) and the test runner. Choose the direct backend for ordinary bounded commands and the manager adapter for tasks needing persisted resource records. Build explicitly; keep quiet connected stdio sessions alive and use the command's declared deadline. Neither path adopts pre-existing processes.
@@ -78,7 +86,7 @@ Read only the reference needed:
 - Windows command execution, trust and limits: [windows-command-adapter.md](references/windows-command-adapter.md)
 - Prepared commands, queue dispatch and verified capacity release: [resource-command-dispatcher.md](references/resource-command-dispatcher.md)
 - Opt-in POSIX process-group execution: [posix-command-backend.md](references/posix-command-backend.md)
-- Ordinary roles, layered model tiers, isolation discipline and capability mapping: [ordinary-collaboration.md](references/ordinary-collaboration.md)
+- Ordinary roles, layered model tiers, adversarial topologies, isolation discipline and capability mapping: [ordinary-collaboration.md](references/ordinary-collaboration.md)
 - Run/child/resource transitions: [state-machines.md](references/state-machines.md)
 - Process, storage, progress, retry: [resource-lifecycle.md](references/resource-lifecycle.md)
 - Task tracker, loop exit, queue, work levels: [resource-control.md](references/resource-control.md)

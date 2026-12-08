@@ -43,7 +43,7 @@ description: Use when 任务横跨诊断、规划、实现、验证、收尾中�
 |------|-------|----------|-------------------|
 | 💬 人机配合 | [dw-interaction](../dw-interaction/SKILL.md) | 目标对齐、证据优先追问、授权续接、连续推进与交付验收 | 人机协作、反复确认澄清、目标偏移对齐 |
 | ✍️ 表述 | [dw-writing](../dw-writing/SKILL.md) | 阅读框架、结果与证据强度表达、任务命名/代号与交互流程图 | 进度汇报、技术说明润色、说人话、clear writing |
-| 🤝 协作 | [dw-collaboration](../dw-collaboration/SKILL.md) | 角色写域隔离、厂商中立三层选模、`TaskResourceManager` 与进程状态机 | 子 agent、Agent Teams、model tiering、managed resources |
+| 🤝 协作 | [dw-collaboration](../dw-collaboration/SKILL.md) | 角色写域隔离、厂商中立三层选模、红蓝紫对抗编组、`TaskResourceManager` 与进程状态机 | 子 agent、Agent Teams、红蓝对抗、model tiering、managed resources |
 | 📤 交接 | [dw-handoff](../dw-handoff/SKILL.md) | 复审五问、TODO 对账、参考盘点、防篡改归档与续接提示词 | 交接、接手文档、session handoff、TODO reconciliation |
 
 ### L4 工作区、工具与环境治理（Workspace, Tooling & Environment Governance）
