@@ -990,27 +990,39 @@ test('collaboration guidance defines vendor-neutral model tiers and team isolati
   assert.match(collabSkill, /two consecutive identical failure signatures/i);
   assert.match(collabSkill, /merge plus verify/i);
   assert.match(collabSkill, /Red-Blue-Purple adversarial topology/);
-  assert.match(collabSkill, /Blue Team/);
-  assert.match(collabSkill, /Red Team/);
-  assert.match(collabSkill, /Purple \/ Independent Verifier/);
-  assert.match(collabSkill, /double-blind first pass/i);
-  assert.match(collabSkill, /reproducible counterexample/i);
-  assert.match(collabSkill, /weakening assertions or tolerances/i);
-  assert(collabSkill.includes('references/ordinary-collaboration.md#红蓝对抗与独立裁决编组'));
+  assert.match(collabSkill, /Blue Team[\s\S]*disjoint write domains/);
+  assert.match(collabSkill, /Red Team[\s\S]*OS-enforced or least-privilege execution sandbox[\s\S]*UNVERIFIED`\/`BLOCKED/);
+  assert.match(collabSkill, /Destroy the disposable probe sandbox immediately once its PoC evidence is captured/i);
+  assert.match(collabSkill, /Purple \/ Independent Verifier[\s\S]*Confirmed P0–P3[\s\S]*without editing business files/);
+  assert.match(collabSkill, /double-blind first pass[\s\S]*immutable identified candidate snapshots/i);
+  assert.match(collabSkill, /reproducible counterexample[\s\S]*weakening assertions or tolerances/i);
+  assert.match(collabSkill, /one unresolved post-review deadlock on a technical fact and escalate to root/i);
+  assert.match(collabSkill, /explicit accept\/defer\/follow-up disposition of every confirmed `P2`\/`P3` finding/i);
+  assert(collabSkill.includes('[dw-file-governance](../dw-file-governance/SKILL.md)'));
+  assert(collabSkill.includes('[3C verification](../dw-verification/SKILL.md)'));
+  assert(collabSkill.includes('[ordinary collaboration](references/ordinary-collaboration.md#红蓝对抗与独立裁决编组)'));
 
   assert.match(ordinary, /^## 红蓝对抗与独立裁决编组$/m);
   assert.match(ordinary, /^### 对抗执行五项硬约束$/m);
-  for (const constraint of [
-    '双门控介入',
-    '首轮双盲与信道隔离',
-    '复现证据优先于多数表决',
-    '反作弊修复门控',
-    '有界轮次、双次同源熔断与先合入后销毁',
-    '../../dw-file-governance/SKILL.md',
-    '../../dw-debugging/SKILL.md',
-    '../../dw-verification/SKILL.md',
+  for (const operativeClause of [
+    /严禁修改任何业务源码或正式测试文件/,
+    /操作系统强制沙箱或最小权限隔离环境中[\s\S]*采证完成后即销毁爆破副本，绝不合入生产分支/,
+    /严禁直接代改业务文件/,
+    /双门控介入[\s\S]*仅在已获提交授权时使用隔离 commit，否则使用可明确标识的只读工作区快照\/patch/,
+    /首轮双盲与信道隔离[\s\S]*针对同一固定受测快照独立输出攻击向量/,
+    /复现证据优先与统一分级[\s\S]*设计阶段缺陷引用精确规范条款或设计决策[\s\S]*P0[\s\S]*P1[\s\S]*P2[\s\S]*P3/,
+    /反作弊修复门控[\s\S]*严禁通过放宽误差阈值、删改合理断言/,
+    /有界轮次、熔断停机与独立清理[\s\S]*P2.*P3.*fixed[\s\S]*accepted[\s\S]*deferred[\s\S]*follow-up[\s\S]*一次复核仍未解的死锁[\s\S]*红队一次性爆破沙盒在采集并保存所需证据后即可独立销毁[\s\S]*合入通过核验的蓝队分支/,
   ]) {
-    assert(ordinary.includes(constraint), `ordinary-collaboration.md missing adversarial requirement: ${constraint}`);
+    assert.match(ordinary, operativeClause, `ordinary-collaboration.md missing operative adversarial clause: ${operativeClause}`);
+  }
+  for (const mdLink of [
+    '[方案压力测试](../../dw-reference/references/method-integration.md#方案压力测试)',
+    '[dw-debugging](../../dw-debugging/SKILL.md)',
+    '[dw-file-governance](../../dw-file-governance/SKILL.md)',
+    '[dw-verification](../../dw-verification/SKILL.md)',
+  ]) {
+    assert(ordinary.includes(mdLink), `ordinary-collaboration.md missing Markdown link: ${mdLink}`);
   }
 
   for (const [label, text] of [['dw-collaboration/SKILL.md', collabSkill], ['ordinary-collaboration.md', ordinary]]) {
