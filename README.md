@@ -6,9 +6,14 @@ Development Workflow 工具集 —— AI 编程助手的开发方法、GPT 桥�
 
 | 插件 | 版本 | 说明 |
 |------|------|------|
-| [development-workflow](./plugins/development-workflow/) | 5.14.0 | 按任务风险调整计划、实现、验证与协作，含四层技能架构、文件治理与槽位级租约脱水、分层 TODO 计划管理、泛化团队选模、红蓝紫对抗编组、人机配合、方案质询、自动化覆盖清单、Windows 命令资源适配与测试进程回收、16个 Skill（1个总纲 + 15个子 Skill）、2 个 hooks 和 8 组规则 |
+| [development-workflow](./plugins/development-workflow/) | 5.15.0 | 按任务风险调整计划、实现、验证与协作，含四层技能架构、文件治理与槽位级租约脱水、分层 TODO 计划管理、泛化团队选模、红蓝紫对抗编组、人机配合、方案质询、自动化覆盖清单、Windows 命令资源适配与测试进程回收、16个 Skill（1个总纲 + 15个子 Skill）、2 个 hooks 和 8 组规则 |
 | [gpt-bridge](./plugins/gpt-bridge/) | 4.0.0 | MCP Server：基于 `codex app-server` 的持续 GPT 子智能体与 Swarm 写域隔离桥接 |
 | [deepseek-harness-bridge](./plugins/deepseek-harness-bridge/) | 4.0.0 | Codex MCP：持续子智能体、持久约束与运行中通信 |
+
+**development-workflow 5.15.0**（方法论总纲 [development-workflow](./plugins/development-workflow/skills/development-workflow/SKILL.md) v3.17）：
+- **内存态 I/O 正交选型、溢出租约绑定与验证盲区门禁**：在 [dw-optimization](./plugins/development-workflow/skills/dw-optimization/SKILL.md)、[dw-verification](./plugins/development-workflow/skills/dw-verification/SKILL.md) 与 [dw-file-governance](./plugins/development-workflow/skills/dw-file-governance/SKILL.md) 明确透明猴子补丁单测替身（`pyfakefs`）与显式内存目录树/零拷贝缓冲（`morefs.DictFS`、`fsspec`、`PyArrow Buffer`、`io.BytesIO.getbuffer()`）的职责正交边界，规范未知大小流通过 `SpooledTemporaryFile` 绑定受管临时租约目录，并要求原生 C/C++/Rust 扩展、嵌入式数据库、重解析点与字节范围锁路径保留真实文件系统验证。
+- **`spawn` 进程反模式拦截、有状态池复用与结构化并发**：在 [dw-optimization](./plugins/development-workflow/skills/dw-optimization/SKILL.md) 及[优化模式参考](./plugins/development-workflow/skills/dw-optimization/references/optimization-patterns-and-examples.md)补齐 `spawn` 平台三项反模式（循环内 `start()` 后同步 `Pipe.recv()`/`join()`、顶层无条件重型导入、大数组默认 `pickle` 传参）、释放 GIL 原生多线程与跨平台 `SharedMemory` 句柄有序清理、常驻并发池（`keep_alive=True` / `loky`）与常驻 `:memory:` 分析连接复用以及 `asyncio.TaskGroup` 结构化异步并发门禁。
+- **双层协作边界与发布稳定性校准**：在总纲、[dw-collaboration](./plugins/development-workflow/skills/dw-collaboration/SKILL.md)、[普通协作](./plugins/development-workflow/skills/dw-collaboration/references/ordinary-collaboration.md)与 [dw-handoff](./plugins/development-workflow/skills/dw-handoff/SKILL.md) 确立“同任务树内实时双向编排 vs 跨独立顶层会话异步状态交接”双层边界（严禁假设跨顶层会话存在直接实时写注入、共享锁或隐式授权通道），在 `hooks.test.js` 校准嵌套打包自测超时余量至 `840000 ms` 并扩展契约与脱敏回归守卫。技能 ID、路由与脚本契约完全兼容，真实宿主激活验证继续暂缓。
 
 **development-workflow 5.14.0**（方法论总纲 [development-workflow](./plugins/development-workflow/skills/development-workflow/SKILL.md) v3.16，覆盖 Waves A–D 全链路加固）：
 - **人机协作与算力调度（Wave A）**：在 [dw-interaction](./plugins/development-workflow/skills/dw-interaction/SKILL.md) 与 [dw-collaboration](./plugins/development-workflow/skills/dw-collaboration/SKILL.md) 确立四级执行优先级、崩溃四态恢复与短期凭证隔离、反爬全局 `BLOCKED` 传播、并发准入 fail-closed 门控（`K=0` 阻塞，区分宿主机提交余量与单 worker 峰值）、60 s 窗口 GPU 算力采样对齐及非线程安全 FFI 进程隔离。

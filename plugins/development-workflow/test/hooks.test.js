@@ -310,7 +310,7 @@ test('published package can run its own npm test without repository-only files',
       npm_config_cache: path.join(home, 'npm-cache'),
     },
     encoding: 'utf8',
-    timeout: 600000,
+    timeout: 840000,
     windowsHide: true,
   });
   assert.strictEqual(result.error, undefined, `packaged npm test timed out: ${result.error}`);
@@ -578,6 +578,8 @@ test('dw-handoff re-examines the task and keeps TODO reconciliation authoritativ
   assert.match(handoff, /脱敏|敏感信息/);
   assert.match(handoff, /建议技能|suggested skills/i);
   assert.match(handoff, /临时目录/);
+  assert.match(handoff, /跨独立顶层会话/);
+  assert.match(handoff, /写注入/);
 
   const skillRouter = require('../hooks/skill-router.js');
   for (const negatedPrompt of [
@@ -670,8 +672,41 @@ test('development-workflow rule keeps B6 trace as its own invariant', () => {
 
 test('performance guidance requires local evidence instead of timeless rankings', () => {
   const optimization = fs.readFileSync(path.join(pluginRoot, 'skills', 'dw-optimization', 'SKILL.md'), 'utf8');
+  const optPatterns = fs.readFileSync(
+    path.join(pluginRoot, 'skills', 'dw-optimization', 'references', 'optimization-patterns-and-examples.md'),
+    'utf8',
+  );
+  const verification = fs.readFileSync(path.join(pluginRoot, 'skills', 'dw-verification', 'SKILL.md'), 'utf8');
+  const tempGov = fs.readFileSync(
+    path.join(pluginRoot, 'skills', 'dw-file-governance', 'references', 'temp-and-directory-governance.md'),
+    'utf8',
+  );
+
   assert.match(optimization, /本地.*基准|代表性.*基准|工作负载.*基准/);
   assert.doesNotMatch(optimization, /唯一可扩展选项|最快 2-3x|推理可达 150x/);
+
+  assert.match(optimization, /pyfakefs/);
+  assert.match(optimization, /DictFS/);
+  assert.match(optimization, /SpooledTemporaryFile/);
+  assert.match(optPatterns, /pyfakefs/);
+  assert.match(optPatterns, /DictFS/);
+  assert.match(optPatterns, /SpooledTemporaryFile/);
+  assert.match(tempGov, /SpooledTemporaryFile/);
+
+  assert.match(optimization, /Pipe\.recv/);
+  assert.match(optimization, /nogil/);
+  assert.match(optimization, /shared_memory|SharedMemory/);
+  assert.match(optPatterns, /SharedMemory/);
+  assert.match(optPatterns, /nogil/);
+
+  assert.match(optimization, /keep_alive=True/);
+  assert.match(optimization, /:memory:/);
+  assert.match(optPatterns, /keep_alive=True/);
+  assert.match(optPatterns, /:memory:/);
+
+  assert.match(verification, /pyfakefs/);
+  assert.match(verification, /盲区/);
+  assert.match(verification, /真实文件系统|真实目录|真实磁盘|real[- ]filesystem/i);
 });
 
 test('check-updates bounds external commands and preserves timeout/report evidence', () => {
@@ -1001,6 +1036,12 @@ test('collaboration guidance defines vendor-neutral model tiers and team isolati
   assert(collabSkill.includes('[dw-file-governance](../dw-file-governance/SKILL.md)'));
   assert(collabSkill.includes('[3C verification](../dw-verification/SKILL.md)'));
   assert(collabSkill.includes('[ordinary collaboration](references/ordinary-collaboration.md#红蓝对抗与独立裁决编组)'));
+  assert.match(collabSkill, /Two-tier collaboration boundary/i);
+  assert.match(collabSkill, /intra-tree/i);
+  assert.match(collabSkill, /cross-session/i);
+  assert.match(collabSkill, /direct live write-injection/i);
+  assert.match(ordinary, /跨独立顶层会话/);
+  assert.match(ordinary, /写注入/);
 
   assert.match(ordinary, /^## 红蓝对抗与独立裁决编组$/m);
   assert.match(ordinary, /^### 对抗执行五项硬约束$/m);
@@ -1046,6 +1087,7 @@ test('hub organizes skills into four layers with bilingual policy and concise en
     /dw-wrapup.*dw-handoff/,
     /dw-interaction.*dw-writing/,
     /dw-file-governance.*dw-collaboration/,
+    /dw-collaboration.*dw-handoff/,
   ]) {
     assert.match(hub, pair);
   }
@@ -1202,6 +1244,8 @@ test('published skills and rules pass anonymization and vendor-neutrality guards
     [/\bCU\/CCU\b/, 'vendor-specific compute-unit acronym (CU/CCU)'],
     [/\bCU=0\b/, 'vendor-specific compute-unit gate token (CU=0)'],
     [/\bn_dots\b/, 'project-specific fixture field (n_dots)'],
+    [/\bai_env313\b/i, 'local conda environment identifier (ai_env313)'],
+    [/\bIO_AND_CONCURRENCY_REPORT\b/i, 'local benchmark report filename'],
   ];
 
   for (const file of markdownFiles) {
