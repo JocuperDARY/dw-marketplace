@@ -111,8 +111,8 @@ with open(output_csv, 'a', buffering=1024 * 1024) as f:
 | 方案 | 适用场景 | 关键约束与反模式拦截 |
 |------|----------|----------------------|
 | `io.BytesIO.getbuffer()` / `PyArrow Buffer` | 有界单对象二进制/列式数据的零拷贝传递与序列化 | 避免重复 `.getvalue()` 整块复制；仅用于大小可预估且处于内存预算内的载荷 |
-| `tempfile.SpooledTemporaryFile(max_size=..., dir=<leased_dir>)` | 未知大小单流数据的内存优先读写与硬阈值防溢出 | 必须显式设置 `max_size` 并将 `dir` 绑定至 [dw-file-governance](../../dw-file-governance/SKILL.md) `alloc-temp` 签发的租约子目录，超阈值自动平稳落盘且避免触发 `BARE_TEMP_PATH` |
-| `pyfakefs`（透明猴子补丁 VFS） | **仅限**不改业务源码的小规模纯解释器单元测试隔离 | **严禁用于 I/O 性能加速**：存在 C/C++/Rust 扩展、`sqlite3` 与 OS 原生锁拦截盲区；百 MiB 级文本因路径/权限模拟与 UTF-8 编解码产生 `>3×` 峰值内存放大，海量小文件读写枚举吞吐慢于物理 NVMe/SSD |
+| `tempfile.SpooledTemporaryFile(max_size=..., dir=<leased_dir>)` | 未知大小单流数据的内存优先读写与硬阈值防溢出 | 必须显式设置 `max_size` 并将 `dir` 绑定至 [dw-file-governance](../../dw-file-governance/SKILL.md) `alloc-temp` 签发的租约子目录，超阈值自动平稳落盘且避免触发 `BARE_TEMP_PATH`；多进程 Worker 写入溢出文件时，必须将该溢出目录租约绑定至**对应 Worker 自身 PID**（`alloc-temp --pid <worker_pid>`），或确保持有租约的父进程一直存活至全部 Worker 关闭缓冲流后再回收（因 `reclaim-temp` 按租约记录的 PID 判定存活性，父进程先退出会导致活跃 Worker 未关闭的溢出目录被误删） |
+| `pyfakefs`（透明猴子补丁 VFS） | **仅限**不改业务源码的小规模纯解释器单元测试隔离 | **严禁用于 I/O 性能加速**：存在 C/C++/Rust 扩展、`sqlite3` 与 OS 原生锁拦截盲区；例如在 Windows 11 + Python 3.13 代表性本地基准示例中，百 MiB 级 UTF-8 文本因路径/权限模拟与编解码可达 `>3×` 峰值内存放大，海量小文件读写枚举吞吐亦可慢于物理 NVMe/SSD（具体开销须按同机基准实测确认） |
 | `morefs.DictFS` / `fsspec` 内存文件系统 | 数据流水线免落盘的多文件显式内存目录树与分层缓存 | 走显式文件系统协议而非全局猴子补丁，避免解释器层拦截与权限仿真开销 |
 | 常驻 `DuckDB :memory:` + 零拷贝注册 Arrow/列式表 | 高频内存聚合分析查询 | 在生命周期内**复用常驻连接**并零拷贝注册 Arrow/列式内存表，严禁在内层循环反复 `connect(":memory:")` 重建缓冲池；多线程并发只读查询时，为每个工作线程派生独立 `conn.cursor()` |
 
@@ -160,7 +160,7 @@ with concurrent.futures.ProcessPoolExecutor(max_workers=admitted) as pool:
 
 ### `spawn` 平台延迟导入、零拷贝 IPC、无 GIL 计算与有状态池/结构化异步门禁
 
-1. **Worker 作用域延迟导入与有状态进程池常驻复用**：在 Windows 等 `spawn` 平台上，禁止在多进程入口脚本顶层（`if __name__ == "__main__":` 之前）无条件导入深度学习或编译等重型原生框架（每个子进程都会重放顶层导入，叠加数秒冷启动与数百 MiB 提交内存税并挤占准入额度 `K`），也禁止在循环内 `Process.start()` 后立刻同步 `Pipe.recv()` 或 `Process.join()`（退化为串行加逐轮 `spawn`，实测慢逾 `20×`）。多轮 `.map()` 复用须在上下文管理器内显式开启常驻进程池（如 `mpire.WorkerPool` 必须显式传 `keep_alive=True`，默认 `keep_alive=False` 每轮重建全池实测慢逾 `50×`），或采用 `loky` / 常驻 `ProcessPoolExecutor`：
+1. **Worker 作用域延迟导入与有状态进程池常驻复用**：在 Windows 等 `spawn` 平台上，禁止在多进程入口脚本顶层（`if __name__ == "__main__":` 之前）无条件导入深度学习或编译等重型原生框架（每个子进程都会重放顶层导入，叠加数秒冷启动与数百 MiB 提交内存税并挤占准入额度 `K`），也禁止在循环内 `Process.start()` 后立刻同步 `Pipe.recv()` 或 `Process.join()`（退化为串行加逐轮 `spawn`；示例：Windows `spawn` + Python 3.13 代表性本地基准中可达 `>20×` 退化，具体幅度以同机实测为准）。多轮 `.map()` 复用须在上下文管理器内显式开启常驻进程池（如 `mpire.WorkerPool` 必须显式传 `keep_alive=True`；示例：Windows `spawn` + Python 3.13 代表性本地基准下默认 `keep_alive=False` 每轮重建全池可见 `>50×` 级吞吐退化，应按同机代表性工作负载实测确认），或采用 `loky` / 常驻 `ProcessPoolExecutor`：
    ```python
    def _worker_step(shared_state, task):
        # 仅在 Worker 初始化或函数作用域按需导入重型原生依赖
@@ -174,8 +174,8 @@ with concurrent.futures.ProcessPoolExecutor(max_workers=admitted) as pool:
                results = pool.map(_worker_step, batch)
    ```
 2. **无 GIL 原生多线程优先与 `SharedMemory` 跨平台句柄释放顺序**：数十 MiB 以上数值数组/张量热点**首选**同进程释放 GIL 原生多线程与循环融合（如 `Numba @njit(nogil=True, parallel=True, cache=True)` 或 C++/Rust 扩展；若需从外层 `ThreadPoolExecutor` 并发调用，须将 Numba 默认非可重入的 `workqueue` 线程层切换为 `tbb`/`omp` 或改用 `parallel=False`），避免 IPC 拷贝与 `pickle` 序列化开销。确需多进程隔离时，改用 `multiprocessing.shared_memory.SharedMemory`（或命名 `mmap`），管道内仅传递块名、偏移、形状与数据类型元数据，并严格遵守跨平台句柄生命周期顺序：
-   - 父进程创建并始终持有 `shm` 句柄，直至所有 Worker 完成 `shm.close()`（Python 3.13+ 上 Worker 通过 `SharedMemory(name=..., create=False, track=False)` 附着，避免 `resource_tracker` 重复取消注册/误 unlink）；
-   - 所有 Worker 退出并关闭句柄后，父进程再在 `finally:` 块内依次执行 `shm.close()` 与 `shm.unlink()`——既防止 Windows 下最后一个句柄过早关闭导致共享内存提前销毁，也杜绝 POSIX `/dev/shm` 孤儿块泄漏。
+   - 父进程创建并始终持有 `shm` 句柄，直至所有 Worker 退出并完成 `shm.close()`（Python 3.13+ 上 Worker 通过 `SharedMemory(name=..., create=False, track=False)` 附着，避免 `resource_tracker` 重复取消注册/误 unlink）；**Worker 与父进程在调用 `shm.close()` 之前，均须先显式 `del`/释放所有基于该 `SharedMemory` 导出的 NumPy 数组、切片与 `memoryview` 对象**（否则触发 `BufferError: cannot close exported pointers exist`）；
+   - 所有 Worker 退出并关闭句柄后，父进程须用**嵌套 `try ... finally`** 执行清理（先 `del` 视图，再 `try: shm.close() finally: shm.unlink()`），确保即便 `shm.close()` 抛出异常（如残留未释放视图触发 `BufferError`），`shm.unlink()` 仍在 `finally:` 中必然执行——既防止 Windows 下最后一个句柄过早关闭导致共享内存提前销毁，也杜绝 POSIX `/dev/shm` 孤儿块泄漏。
 3. **细粒度微任务调度开销与百级并发 I/O 结构化异步**：单任务耗时 `<50 ms` 的细粒度微任务应避开本地 `dask.delayed` 多进程图构建与调度开销，改用向量化、Numba 批处理或粗粒度分块。面向 `100+` 并发 I/O 等待场景，优先选用 `asyncio.TaskGroup` 或 `AnyIO` 等显式结构化并发（任一子任务异常时自动取消兄弟任务，避免孤儿协程泄漏），而非隐式猴子补丁协程（如 `gevent`：漏调或晚调 `patch_all()` 会静默退化为串行，且与 C++ 原生线程/锁混用存在死锁风险）。
 4. **运行时 GIL 版本边界声明**：上述 `GIL=True` 下禁止用 `ThreadPoolExecutor` 加速纯 Python 字节码循环的限制适用于标准启用 GIL 的解释器运行时；若未来目标环境显式采用无 GIL（free-threaded）构建且所有关键原生扩展均通过 ABI 与线程安全验证，须基于本地代表性工作负载重新实测多线程扩展性后再做选型，不得直接外推。
 
@@ -186,7 +186,7 @@ with concurrent.futures.ProcessPoolExecutor(max_workers=admitted) as pool:
 - [ ] 是否已锁定 `OMP_NUM_THREADS` / `MKL_NUM_THREADS` 与全局信号量？
 - [ ] 异常、取消和超时路径是否关闭 executor、回收子进程并释放端口/文件句柄？
 - [ ] 在 `spawn` 平台上是否已禁止同循环 `start()+recv()/join()`、将重型原生框架导入延迟至 Worker 作用域，并对多轮进程池显式开启常驻复用（如 `mpire.WorkerPool(..., keep_alive=True)` 或 `loky`）？
-- [ ] 数十 MiB 以上数组/张量热点是否优先采用释放 GIL 原生多线程（如 `Numba @njit(nogil=True, parallel=True, cache=True)`），确需多进程时改用 `SharedMemory`（父进程持有句柄至全部 Worker `close()` 后再在 `finally:` 依次 `close()` 与 `unlink()`，Python 3.13+ Worker 附加 `track=False`）？
+- [ ] 数十 MiB 以上数组/张量热点是否优先采用释放 GIL 原生多线程（如 `Numba @njit(nogil=True, parallel=True, cache=True)`），确需多进程时改用 `SharedMemory`（Worker 与父进程均在 `shm.close()` 前先 `del`/释放所有衍生数组、切片与 `memoryview` 以防 `BufferError`，父进程持有句柄至全部 Worker 退出后以嵌套 `try: shm.close() finally: shm.unlink()` 确保 `unlink()` 必然执行，Python 3.13+ Worker 附加 `track=False`）？
 - [ ] 细粒度微任务（`<50 ms`）是否已避开本地 `dask.delayed` 调度开销，且百级并发 I/O 等待优先采用 `asyncio.TaskGroup` / `AnyIO` 结构化并发而非隐式猴子补丁协程（`gevent`）？
 
 ## 6. GPU 优化、多云数值等价调度与基准汇报模板
