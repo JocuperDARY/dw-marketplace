@@ -5,7 +5,7 @@ description: Use when 任务横跨诊断、规划、实现、验证、收尾中�
 
 # 开发工作准则与操作流程（总纲 / Development Workflow Hub）
 
-**方法论版本**: 3.16 | **适用范围**: 通用（不限于本项目）
+**方法论版本**: 3.17 | **适用范围**: 通用（不限于本项目）
 
 > 本 skill 已组织为 **1 个总纲 + 15 个子模块（共 16 个 Skill，L0–L4 四层架构）**，按对话领域自动选择对应子 skill。总纲定义铁律体系、风险门控与中英双语分工原则——所有子 skill 共享的上下文。
 
@@ -62,6 +62,7 @@ description: Use when 任务横跨诊断、规划、实现、验证、收尾中�
 | `dw-wrapup` vs `dw-handoff` | `dw-wrapup` 面向当前任务圆满收尾：同步文档、清理本任务资源、整理提交与基线记录；`dw-handoff` 面向未完结或需跨对话/跨智能体移交：五问重审、TODO 对账、参考失效清单与恢复提示词。 |
 | `dw-interaction` vs `dw-writing` | `dw-interaction` 管协作流程决策：何时提问、如何应用授权与纠正、何时暂停/推进；`dw-writing` 管文字与可视化呈现：阅读框架、证据强度措辞、术语符号一致性与图表规范。 |
 | `dw-file-governance` vs `dw-collaboration` | `dw-file-governance` 管工作区与磁盘资产：路径白名单、目录分类、轻量临时目录租约（`TempLease1`）、六门控脱水与冷归档；`dw-collaboration` 管多智能体调度与受管后台进程/端口/配额生命周期（`TaskResourceManager`）。 |
+| `dw-collaboration` vs `dw-handoff` | `dw-collaboration` 管同任务编排树内的实时双向唤醒（父子点对点消息、共享留言板集群、并发写域隔离与受管资源）；`dw-handoff` 管跨独立顶层会话的异步状态移交（会话元数据发现、只读历史日志核查与结构化校验交接包/知识沉淀，不假设跨顶层会话存在直接实时写注入通道）。 |
 
 ## 概述
 
@@ -264,6 +265,7 @@ description: Use when 任务横跨诊断、规划、实现、验证、收尾中�
 | 3.14 | 2026-11-25 | **[新增]** `dw-file-governance` 子模块：统一工作区路径边界、八类目录分类、轻量双层临时区租约、六门控无损脱水与不可变冷归档，并与 `dw-wrapup`、`dw-collaboration` 明确职责分层 |
 | 3.15 | 2026-11-26 | **[架构优化]** 将子技能导航重组为四层架构（L0–L4）与四组相邻边界速辨；确立按模型擅长领域分工的中英双语策略；将 `method-integration.md` 迁入 `dw-reference`，并按渐进式披露精简 `dw-planning`、`dw-optimization`、`dw-debugging` 入口 |
 | 3.16 | 2026-12-08 | **[全链路安全、实证与表达加固（Waves A–D）]** ① **人机交互与协作调度**：补齐四级执行优先级、崩溃四态恢复与凭证隔离、全局反爬 `BLOCKED` 传播、故障闭环并发准入（`K=0` fail-closed）与非线程安全 FFI 进程隔离；② **规划、验证与优化严谨度**：新增 `closure-and-constraint-gates.md` 与 `experimental-and-fidelity-audit.md`（单变量消融预注册、反混淆对照、模型升级源码回溯、预沙箱 AST 门禁与 3 层 503 诊断）；③ **技术写作与离线可视化**：新增 `academic-and-scientific-papers.md`、`diagram-and-chart-geometry.md` 与严格离线 CSP/XSS `interactive-html.md`；④ **核心安全与槽位级租约脱水**：升级 `workspace_governance.py dehydrate` Gate 2 支持 `--leases-dir` / `alloc-temp --slot-path` 槽位级隔离、自/祖先 PID 剥离、fail-closed 租约与命令行进程探测、打开文件句柄拦截及硬链接物理回收去重，升级 `check-skill-structure.js` 校验 GFM `#anchor`，扩充脱敏与厂商中立回归门禁，并将 B6 不可恢复备份统一迁至 `artifacts/archive/backups/<backup_run_id>/` |
+| 3.17 | 2026-12-09 | **[I/O 并发实证防线与双层协同边界]** ① **VFS 正交选型、拦截盲区与租约绑定防溢出**：在 `dw-optimization`、`dw-verification` 与 `dw-file-governance` 区分透明猴子补丁单测替身（`pyfakefs`）与显式内存目录树/零拷贝缓冲（`morefs.DictFS`、`fsspec`、`PyArrow Buffer`），补齐 `SpooledTemporaryFile` 受管租约溢出绑定与 C 扩展/原生锁/重解析点真实文件系统验证门禁；② **Windows `spawn` 三项反模式与无 GIL/零拷贝分流**：拦截循环内 `start()` 后同步 `Pipe.recv()`/`join()`、顶层无条件重型导入与大数组默认 `pickle` 传参，优先释放 GIL 原生多线程或跨平台句柄顺序受控的 `SharedMemory`；③ **有状态并发池与常驻 `:memory:` 连接复用**：明确 `spawn` 平台常驻池（`keep_alive=True` / `loky`）、常驻内存分析连接与结构化并发门禁；④ **双层协作边界与发布校准**：在总纲、`dw-collaboration` 与 `dw-handoff` 确立同树实时编排 vs 跨独立顶层会话异步交接双层边界（禁假设跨顶层实时写注入通道），并校准嵌套打包自测超时余量 |
 
 ---
 

@@ -58,8 +58,8 @@ description: Use when 有可复现的性能、吞吐、延迟、内存、I/O 或
 | 1. 算法优化 | 复杂度降级、预计算 LUT、早期退出 | 优先带来数量级收益，不依赖硬件 |
 | 2. 库与向量化 | 原生高性能库、向量化/批量替代逐元素循环 | 确认语义等价，避免不必要拷贝 |
 | 3. JIT 编译 | 热点数值循环静态化并开启编译缓存 | 同输入同环境对比冷启动、稳态与端到端耗时 |
-| 4. IO 优化 | 批量读写、按需加载、重复内容缓存 | 保持追加、崩溃恢复与内存契约；不可信输入禁 pickle |
-| 5. 并发并行 | IO 密集用协程/线程；CPU 密集用受控多进程或释放 GIL 库 | 按跨平台内存/提交/许可证准入公式限流；非线程安全原生 C/C++/FFI 库禁用 `ThreadPoolExecutor` |
+| 4. IO 优化 | 批量读写、显式内存目录树/零拷贝缓冲（`morefs.DictFS`/`fsspec`/`PyArrow Buffer`/`io.BytesIO.getbuffer()`）、`SpooledTemporaryFile` 溢出保护、复用 `:memory:` 分析连接 | 保持追加、崩溃恢复与内存契约；不可信输入禁 pickle；区分显式内存树与猴子补丁单测 VFS |
+| 5. 并发并行 | IO 密集用协程/线程；CPU 密集用常驻复用进程池（`keep_alive=True`/`loky`）、释放 GIL 原生多线程或 `SharedMemory` 零拷贝 IPC | 按跨平台内存/提交/许可证准入公式限流；`spawn` 下重型原生导入延迟至 Worker 作用域；非线程安全原生 C/C++/FFI 库禁 `ThreadPoolExecutor` |
 | 6. GPU 优化 | 合并内核启动、控制 batch、去多余 CPU 卸载钩子与等价溢出 | 有效窗内持续 GPU 计算利用率 `<50%` 触发欠载诊断（排除计算密集低显存场景），在最坏 KV 缓存上限内逼近 `>=85%` 目标；计时与能耗评测独占单卡 |
 
 ---
@@ -70,6 +70,9 @@ description: Use when 有可复现的性能、吞吐、延迟、内存、I/O 或
   `raw_K = min(free_licenses, floor((free_mem_or_commit - safety_reserve) / peak_worker_mem))`
   当 `free_licenses < 1` 或 `raw_K < 1` 时一律 Fail-Closed 记为 `K = 0`（`HOLD`/排队等待，严禁强行保底 `K = 1`）；仅在 `raw_K >= 1` 且处于异构重负载互斥（`heterogeneous_heavy_mutex`）时收敛为 `K = 1`。并发调用原生数学库时固定 `OMP_NUM_THREADS` / `MKL_NUM_THREADS` 并配置全局宿主机信号量与作业提交限额；重型测试附 `-p no:cacheprovider`，全程遵守 `unknown_hold_no_kill`。
 - **原生非线程安全库禁多线程池**：对非线程安全 C/C++/Fortran/FFI 求解库一律禁止 `ThreadPoolExecutor`（防止静默死锁），改用受准入上限约束的 `ProcessPoolExecutor` 或串行执行。
+- **虚拟文件系统（VFS）职责正交与未知流防溢出**：严格区分**透明猴子补丁拦截型 VFS**（如 `pyfakefs`，仅替换纯解释器层 `open`/`os`/`pathlib`，专用于不改业务源码的小规模纯解释器单测隔离，严禁误作 I/O 加速——例如在 Windows 11 + Python 3.13 代表性本地基准示例中，其路径与权限模拟及 UTF-8 编解码在百 MiB 级文本下可达 `>3×` 峰值内存放大，海量小文件读写枚举吞吐亦可慢于物理 NVMe/SSD，具体开销须以 `§Benchmark 方法论` 同机实测为准）与**显式内存目录树 / 零拷贝缓冲区**（如 `morefs.DictFS`、`fsspec` 内存文件系统、`PyArrow Buffer`、`io.BytesIO.getbuffer()`），数据流水线免落盘加速须选用后者。未知大小的单流数据须使用带硬阈值溢出保护的缓冲流（`tempfile.SpooledTemporaryFile(max_size=..., dir=<leased_temp_dir>)`），超阈值自动落盘至受 [dw-file-governance](../dw-file-governance/SKILL.md) 租约管辖的临时目录。
+- **`spawn` 进程模型三项反模式拦截**：在 Windows 等无 `fork` 写时复制的 `spawn` 进程模型下：(1) 严禁在同一循环内调用 `Process.start()` 后立即同步调用 `Pipe.recv()` 或 `Process.join()`（退化为串行加逐轮 `spawn`；示例：Windows `spawn` + Python 3.13 代表性本地基准中可达 `>20×` 退化，具体幅度以同机实测为准）；(2) 严禁在多进程主脚本顶层（`if __name__ == "__main__":` 之前）无条件导入深度学习/编译等重型原生框架（每个子进程均重新执行模块顶层导入，叠加数秒级冷启动与数百 MiB 虚拟内存提交税，虚增 `peak_worker_mem` 挤占并发额度 `K`），须延迟至编排层或专属 Worker 初始化函数内按需导入；(3) 禁止跨进程管道经默认 `pickle` 传递数十 MiB 以上数组/张量切片（且在 `GIL=True` 运行时下，纯 Python 字节码循环禁止用 `ThreadPoolExecutor`）；数值热点**首选**同进程释放 GIL 原生多线程与循环融合（如 `Numba @njit(nogil=True, parallel=True, cache=True)`、C++/Rust 扩展），确需多进程隔离时**改用** `multiprocessing.shared_memory` 或命名 `mmap`，管道内仅传递块标识、偏移、形状与数据类型元数据；Worker 与父进程在调用 `shm.close()` 前均须先 `del`/释放所有指向该 `SharedMemory` 的数组、切片与 `memoryview`（防止触发 `BufferError`），且父进程清理须采用嵌套 `try ... finally`，确保即使 `shm.close()` 抛出异常，`shm.unlink()` 仍在 `finally:` 中必然执行。
+- **有状态并发池与嵌入式内存分析库生命周期复用门禁**：在 `spawn` 平台上多次调用第三方进程池映射时，须显式开启常驻复用并配合上下文管理器回收——如 `mpire.WorkerPool` 多轮 `.map()` 必须显式传入 `keep_alive=True`（示例：Windows `spawn` + Python 3.13 代表性本地基准下默认 `keep_alive=False` 每轮重 `spawn` 全池可见 `>50×` 级吞吐退化，应按同机代表性工作负载实测确认），或选用 `loky` / 常驻 `ProcessPoolExecutor`；嵌入式内存分析库（如 `DuckDB :memory:`）执行高频聚合查询时，必须在生命周期内**复用常驻连接**并零拷贝注册 Arrow/列式内存表，严禁在高频内层循环中反复调用 `connect(":memory:")` 重建缓冲池。
 - **预置就绪队列、`HTTP 503` 三层排查、数值等价溢出与自动关机保险**：远端执行当前阶段时，本地同步制备并上传下一阶段至原子抢占式就绪队列实现秒级衔接；遇连续 `HTTP 503` 无卡或容量拒绝时，仅通过官方 CLI/SDK 状态命令做脱敏三层排查（会话有效性、账户额度与资格、官方接口可达性），严禁发送未公开 XSRF 探测请求；跨显存档位或授权云池溢出仅使用**数值等价**手段（激活检查点、分片、梯度累积、非计时卸载），严禁未经批准与独立消融擅自降精度或量化；每个远端实例预装进程内自动关机保险（Dead-Man Fuse）及最大卡数/消费上限，队尾核验降为 `0.00/小时`。
 - **持续计算利用率治理与严格独占基准**：在有效采样窗（`<= 60 s`，例如 `2 s × 3–30` 样本，详见 [GPU measurements](../dw-collaboration/references/resource-control.md#gpu-measurements)）内观测算力与显存；对吞吐型负载，**持续 GPU 计算利用率 `<50%`** 触发欠载诊断（保留计算密集但天然低显存占用的豁免，优先移除多余 CPU 卸载钩子与宿主同步阻塞），核算最坏长序列 KV 缓存峰值不超安全上限后，安全提升并发向可调度池 `>=85%` 目标靠拢。凡涉及**墙钟延迟、吞吐加速比、功率（`W`）或能耗（`Wh`）**的对照评测，本地与云端均须严格独占单卡。
 
@@ -122,6 +125,8 @@ description: Use when 有可复现的性能、吞吐、延迟、内存、I/O 或
 | 只测单一规模 | 固定开销、扩展性和边界退化未覆盖 | 选择代表实际风险的规模、边界与冷/热条件 |
 | 无上限并发或用线程池调非安全原生库 | 冲破提交内存致整机崩溃或引发静默死锁 | 按跨平台准入公式限流；非线程安全原生库禁用 `ThreadPoolExecutor` |
 | 混跑测速或擅自降精度迁就小显存 | 污染延迟/能耗基准或破坏数值等价契约 | 性能与能耗评测严格独占单卡；多云溢出仅用数值等价手段并配自动关机保险 |
+| 误将猴子补丁单测 VFS（`pyfakefs`）作 I/O 加速或对未知流无上限内存缓冲 | 百 MiB 级文本可产生显著内存放大（Windows + Python 3.13 本地基准示例中可达 `>3×`）、海量小文件反慢于物理盘，或单流撑爆内存 | 免落盘数据流改用 `morefs.DictFS`/`fsspec`/`PyArrow Buffer`/`BytesIO.getbuffer()`；未知流用 `SpooledTemporaryFile` 绑定受租约临时目录 |
+| `spawn` 同步轮询子进程、顶层导入重框架、大张量 `pickle` 通信、禁复用池或循环重建 `:memory:` 连接 | 逐轮冷启动导致数量级退化（Windows `spawn` + Python 3.13 本地基准示例中可见 `>20×`–`50×`）、虚增 `peak_worker_mem` 或触发 IPC 拷贝瓶颈 | 延迟至 Worker 按需导入；多轮池显式设 `keep_alive=True` 或用 `loky`；大数组优先释放 GIL 原生多线程或 `SharedMemory`；高频查询复用 `:memory:` 连接 |
 
 ---
 

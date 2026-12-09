@@ -53,6 +53,7 @@ python -B scripts/workspace_governance.py alloc-temp \
 1. **`--tier os`（默认推荐）**：在操作系统临时目录（`tempfile.gettempdir()`）下创建 `<project>-<YYYYMMDDTHHMMSSZ>-pid<pid>-<nonce8>-<task>`。适合单元测试、编译缓存、中间转码等无需驻留仓库卷的工作负载。
 2. **`--tier repo`（同卷大 I/O 场景）**：在 `<repo_root>/.tmp/` 下创建同命名格式目录。执行前强制校验 `git check-ignore -q .tmp/probe`（无 `.git` 时回退解析 `.gitignore`）；若 `.tmp/` 未被忽略，脚本立刻以退出码 `2` 失败且零创建。
 3. **可选槽位绑定（`--slot-path <DIR>`）**：当在 `.tmp/` 或系统临时目录中分配的租约需要参与 `dehydrate --leases-dir` 的槽位级兄弟背书时，须通过 `--slot-path` 绑定至仓库内 `.tmp/` 之外的真实、无重解析点槽位目录（写入可选字段 `associated_slot_path`；非法路径返回 `INVALID_SLOT_PATH` 且 `exit 2`）。
+4. **内存缓冲溢出目录绑定（Spooled Spillover Binding）**：对未知大小流使用带硬阈值溢出保护的缓冲文件（如 Python `tempfile.SpooledTemporaryFile(max_size=..., dir=<lease_dir>)`）时，必须将 `dir` 显式指向 `alloc-temp` 签发的 `os` 或 `repo` 租约子目录，避免溢出文件落入系统裸临时根触发 `BARE_TEMP_PATH` 或脱离 `reclaim-temp` 生命周期。当多进程 Worker 写入溢出文件时，必须满足其一：① 将溢出目录租约绑定至**该 Worker 自身的 PID**（`alloc-temp --pid <worker_pid>`）；或 ② 确保持有租约的父进程一直存活，直至所有 Worker 关闭其 `SpooledTemporaryFile` 后再执行回收——因为 `reclaim-temp` 依据租约记录的 PID 判定进程存活性，若父进程先于 Worker 退出，活跃 Worker 仍在使用中的溢出目录可能被判定为死亡进程租约而提前清除。
 
 分配成功后，脚本原子写入 `.dw-temp-lease.json`，结构遵循 [TempLease1.schema.json](schemas/TempLease1.schema.json)：
 
