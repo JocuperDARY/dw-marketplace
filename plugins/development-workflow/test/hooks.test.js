@@ -314,7 +314,8 @@ test('published package can run its own npm test without repository-only files',
     windowsHide: true,
   });
   assert.strictEqual(result.error, undefined, `packaged npm test timed out: ${result.error}`);
-  assert.strictEqual(result.status, 0, result.stderr || result.stdout);
+  const details = [result.stderr, result.stdout && result.stdout.slice(-4000)].filter(Boolean).join('\n--- stdout tail ---\n');
+  assert.strictEqual(result.status, 0, details);
   assert.match(result.stdout, /\d+\/\d+ tests passed/);
 });
 
@@ -1234,6 +1235,10 @@ test('published skills and rules pass anonymization and vendor-neutrality guards
     ...walkMarkdownFiles(path.join(pluginRoot, 'skills')),
     ...walkMarkdownFiles(path.join(pluginRoot, 'rules')),
   ];
+  if (isRepositoryCheckout) {
+    const rootReadme = path.join(repoRoot, 'README.md');
+    if (fs.existsSync(rootReadme)) markdownFiles.push(rootReadme);
+  }
   assert(markdownFiles.length > 0, 'expected shipped skill and rule markdown files');
 
   const vendorLeakPatterns = [
@@ -1244,12 +1249,12 @@ test('published skills and rules pass anonymization and vendor-neutrality guards
     [/\bCU\/CCU\b/, 'vendor-specific compute-unit acronym (CU/CCU)'],
     [/\bCU=0\b/, 'vendor-specific compute-unit gate token (CU=0)'],
     [/\bn_dots\b/, 'project-specific fixture field (n_dots)'],
-    [/\bai_env313\b/i, 'local conda environment identifier (ai_env313)'],
-    [/\bIO_AND_CONCURRENCY_REPORT\b/i, 'local benchmark report filename'],
+    [new RegExp('ai_' + 'env313', 'i'), 'local conda environment identifier'],
+    [new RegExp('IO_AND_' + 'CONCURRENCY_REPORT', 'i'), 'local benchmark report filename'],
   ];
 
   for (const file of markdownFiles) {
-    const rel = path.relative(pluginRoot, file).split(path.sep).join('/');
+    const rel = path.relative(isRepositoryCheckout ? repoRoot : pluginRoot, file).split(path.sep).join('/');
     const text = fs.readFileSync(file, 'utf8');
     for (const [pattern, label] of vendorLeakPatterns) {
       assert.doesNotMatch(text, pattern, `${rel} must remain vendor-neutral and de-correlated: ${label}`);

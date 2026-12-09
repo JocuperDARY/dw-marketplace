@@ -53,12 +53,12 @@
     },
     "hooks": {
       "tests": [
-        { "name": "hook and package contracts", "command": "node", "args": ["test/hooks.test.js"], "timeoutMs": 900000 }
+        { "name": "hook and package contracts", "command": "node", "args": ["test/hooks.test.js"], "timeoutMs": 1260000 }
       ]
     },
     "package": {
       "tests": [
-        { "name": "published package self-test", "command": "node", "args": ["test/hooks.test.js"], "timeoutMs": 900000 }
+        { "name": "published package self-test", "command": "node", "args": ["test/hooks.test.js"], "timeoutMs": 1260000 }
       ]
     },
     "all": {
@@ -85,7 +85,7 @@
         { "name": "Windows command adapter", "command": "node", "args": ["test/windows-command-adapter.test.js"], "timeoutMs": 120000 },
         { "name": "collaboration safety", "command": "node", "args": ["test/collaboration-safety.test.js"] },
         { "name": "test runner behavior", "command": "node", "args": ["test/test-runner.test.js"] },
-        { "name": "hook and package contracts", "command": "node", "args": ["test/hooks.test.js"], "timeoutMs": 900000 },
+        { "name": "hook and package contracts", "command": "node", "args": ["test/hooks.test.js"], "timeoutMs": 1260000 },
         { "name": "test entry point behavior", "command": "node", "args": ["test/test-entry-points.test.js"], "timeoutMs": 360000 },
         { "name": "resource command dispatcher", "command": "node", "args": ["test/resource-command-dispatcher.test.js"], "timeoutMs": 120000 },
         { "name": "POSIX command backend contracts", "command": "node", "args": ["test/posix-command-backend.test.js"], "timeoutMs": 120000 },

@@ -168,11 +168,12 @@ with concurrent.futures.ProcessPoolExecutor(max_workers=admitted) as pool:
        return heavy_native_lib.run(shared_state, task)
 
    if __name__ == "__main__":
-       with mpire.WorkerPool(n_jobs=admitted, keep_alive=True) as pool:
+       # 若每个 Worker 需各自初始化可变状态，改用 use_worker_state=True 配合 worker_init
+       with mpire.WorkerPool(n_jobs=admitted, shared_objects=shared_state, keep_alive=True) as pool:
            for batch in task_batches:
                results = pool.map(_worker_step, batch)
    ```
-2. **无 GIL 原生多线程优先与 `SharedMemory` 跨平台句柄释放顺序**：数十 MiB 以上数值数组/张量热点**首选**同进程释放 GIL 原生多线程与循环融合（如 `Numba @njit(nogil=True, parallel=True, cache=True)` 或 C++/Rust 扩展），避免 IPC 拷贝与 `pickle` 序列化开销。确需多进程隔离时，改用 `multiprocessing.shared_memory.SharedMemory`（或命名 `mmap`），管道内仅传递块名、偏移、形状与数据类型元数据，并严格遵守跨平台句柄生命周期顺序：
+2. **无 GIL 原生多线程优先与 `SharedMemory` 跨平台句柄释放顺序**：数十 MiB 以上数值数组/张量热点**首选**同进程释放 GIL 原生多线程与循环融合（如 `Numba @njit(nogil=True, parallel=True, cache=True)` 或 C++/Rust 扩展；若需从外层 `ThreadPoolExecutor` 并发调用，须将 Numba 默认非可重入的 `workqueue` 线程层切换为 `tbb`/`omp` 或改用 `parallel=False`），避免 IPC 拷贝与 `pickle` 序列化开销。确需多进程隔离时，改用 `multiprocessing.shared_memory.SharedMemory`（或命名 `mmap`），管道内仅传递块名、偏移、形状与数据类型元数据，并严格遵守跨平台句柄生命周期顺序：
    - 父进程创建并始终持有 `shm` 句柄，直至所有 Worker 完成 `shm.close()`（Python 3.13+ 上 Worker 通过 `SharedMemory(name=..., create=False, track=False)` 附着，避免 `resource_tracker` 重复取消注册/误 unlink）；
    - 所有 Worker 退出并关闭句柄后，父进程再在 `finally:` 块内依次执行 `shm.close()` 与 `shm.unlink()`——既防止 Windows 下最后一个句柄过早关闭导致共享内存提前销毁，也杜绝 POSIX `/dev/shm` 孤儿块泄漏。
 3. **细粒度微任务调度开销与百级并发 I/O 结构化异步**：单任务耗时 `<50 ms` 的细粒度微任务应避开本地 `dask.delayed` 多进程图构建与调度开销，改用向量化、Numba 批处理或粗粒度分块。面向 `100+` 并发 I/O 等待场景，优先选用 `asyncio.TaskGroup` 或 `AnyIO` 等显式结构化并发（任一子任务异常时自动取消兄弟任务，避免孤儿协程泄漏），而非隐式猴子补丁协程（如 `gevent`：漏调或晚调 `patch_all()` 会静默退化为串行，且与 C++ 原生线程/锁混用存在死锁风险）。
