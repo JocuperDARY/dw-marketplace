@@ -13,9 +13,45 @@ export const RETIRED_MODEL_IDS = Object.freeze([
   'gpt-6-astra',
 ]);
 
-export const REASONING_EFFORTS = Object.freeze(['none', 'minimal', 'low', 'medium', 'high', 'xhigh']);
+export const REASONING_EFFORTS = Object.freeze([
+  'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent',
+]);
+
+const MODE_ALIASES = Object.freeze({
+  ro: 'ro',
+  'read-only': 'ro',
+  readonly: 'ro',
+  strict: 'ro',
+  rw: 'rw',
+  'workspace-write': 'rw',
+  workspace: 'rw',
+  full: 'full',
+  'danger-full-access': 'full',
+  yolo: 'full',
+});
+
+export const TURN_SANDBOX_POLICY_BY_MODE = Object.freeze({
+  ro: Object.freeze({ type: 'readOnly' }),
+  rw: Object.freeze({ type: 'workspaceWrite' }),
+  full: Object.freeze({ type: 'dangerFullAccess' }),
+});
+
+/**
+ * Normalize sandbox mode names and aliases to canonical `ro` | `rw` | `full`.
+ * @param {string} rawMode
+ * @returns {'ro' | 'rw' | 'full' | null}
+ */
+export function normalizeMode(rawMode) {
+  if (typeof rawMode !== 'string') return null;
+  const key = rawMode.trim();
+  if (Object.hasOwn(MODE_ALIASES, key)) return MODE_ALIASES[key];
+  const lower = key.toLowerCase();
+  return Object.hasOwn(MODE_ALIASES, lower) ? MODE_ALIASES[lower] : null;
+}
 
 const MODEL_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
+const EFFORT_REGEX = /^[A-Za-z][A-Za-z0-9_-]{0,31}$/;
+const THREAD_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/;
 
 /**
  * Return profile presets using environment overrides when configured.
@@ -25,26 +61,74 @@ export function getProfiles(env = process.env) {
   return {
     fast: {
       model: env.GPT_BRIDGE_FAST_MODEL || 'gpt-6.1-terra',
-      reasoningEffort: 'low',
+      reasoningEffort: env.GPT_BRIDGE_FAST_EFFORT || 'low',
       sandbox: 'ro',
       description: `Fast, economical triage & lightweight checks (${env.GPT_BRIDGE_FAST_MODEL || 'gpt-6.1-terra'})`,
     },
     balanced: {
       model: env.GPT_BRIDGE_BALANCED_MODEL || 'gpt-6.2-sol',
-      reasoningEffort: 'medium',
-      sandbox: 'ro',
+      reasoningEffort: env.GPT_BRIDGE_BALANCED_EFFORT || 'medium',
+      sandbox: 'rw',
       description: `Balanced coding, diagnosis & review default (${env.GPT_BRIDGE_BALANCED_MODEL || 'gpt-6.2-sol'})`,
     },
     max: {
       model: env.GPT_BRIDGE_MAX_MODEL || 'gpt-6.2-astra',
-      reasoningEffort: 'high',
-      sandbox: 'ro',
+      reasoningEffort: env.GPT_BRIDGE_MAX_EFFORT || 'high',
+      sandbox: 'rw',
       description: `Deepest reasoning & complex architecture analysis (${env.GPT_BRIDGE_MAX_MODEL || 'gpt-6.2-astra'})`,
     },
   };
 }
 
 export const PROFILES = Object.freeze(getProfiles(process.env));
+
+/**
+ * Validate reasoning effort syntax before I/O.
+ * @param {string} rawEffort
+ * @returns {{ ok: true, effort: string } | { ok: false, errorCode: string, error: string }}
+ */
+export function validateEffortSyntax(rawEffort) {
+  if (typeof rawEffort !== 'string') {
+    return {
+      ok: false,
+      errorCode: 'INVALID_REASONING_EFFORT',
+      error: 'reasoningEffort must be a string.',
+    };
+  }
+  const trimmed = rawEffort.trim();
+  if (!trimmed || rawEffort !== trimmed || !EFFORT_REGEX.test(trimmed)) {
+    return {
+      ok: false,
+      errorCode: 'INVALID_REASONING_EFFORT',
+      error: `Unsupported reasoningEffort "${rawEffort}": expected a non-empty identifier without outer whitespace.`,
+    };
+  }
+  return { ok: true, effort: trimmed.toLowerCase() };
+}
+
+/**
+ * Validate persisted Codex threadId syntax before I/O or CLI invocation.
+ * @param {string} rawThreadId
+ * @returns {{ ok: true, threadId: string } | { ok: false, errorCode: string, error: string }}
+ */
+export function validateThreadId(rawThreadId) {
+  if (typeof rawThreadId !== 'string') {
+    return {
+      ok: false,
+      errorCode: 'INVALID_THREAD_ID',
+      error: 'threadId must be a non-empty string.',
+    };
+  }
+  const trimmed = rawThreadId.trim();
+  if (!trimmed || rawThreadId.includes('\0') || trimmed.startsWith('-') || !THREAD_ID_REGEX.test(trimmed)) {
+    return {
+      ok: false,
+      errorCode: 'INVALID_THREAD_ID',
+      error: `Invalid threadId "${rawThreadId}".`,
+    };
+  }
+  return { ok: true, threadId: trimmed };
+}
 
 /**
  * Validate raw model syntax so CLI flags, whitespace, or control chars fail before I/O.
@@ -115,7 +199,7 @@ function pickBestEffort(desiredEffort, supportedEfforts, fallbackDefault) {
   if (fallbackDefault && supportedEfforts.includes(fallbackDefault)) {
     return fallbackDefault;
   }
-  const preferenceOrder = ['medium', 'low', 'high', 'minimal', 'xhigh', 'none'];
+  const preferenceOrder = ['medium', 'low', 'high', 'xhigh', 'max', 'ultra', 'persistent', 'minimal', 'none'];
   for (const candidate of preferenceOrder) {
     if (supportedEfforts.includes(candidate)) {
       return candidate;
@@ -134,6 +218,7 @@ export function selectModelAndEffort({
   reasoningEffort,
   mode,
   liveModels = null,
+  strictEffortWhenUnverified = true,
   env = process.env,
 } = {}) {
   const profiles = getProfiles(env);
@@ -146,12 +231,14 @@ export function selectModelAndEffort({
   }
 
   const preset = profiles[profile || 'balanced'];
-  const effectiveMode = mode || preset.sandbox || 'ro';
-  if (!SANDBOX_BY_MODE[effectiveMode]) {
+  const effectiveMode = mode !== undefined && mode !== null
+    ? normalizeMode(mode)
+    : (preset.sandbox || 'rw');
+  if (!effectiveMode || !SANDBOX_BY_MODE[effectiveMode]) {
     return {
       ok: false,
       errorCode: 'INVALID_MODE',
-      error: `Unknown mode "${effectiveMode}". Supported modes: ${Object.keys(SANDBOX_BY_MODE).join(', ')}.`,
+      error: `Unknown mode "${mode}". Supported modes: ${Object.keys(SANDBOX_BY_MODE).join(', ')}.`,
     };
   }
 
@@ -206,23 +293,30 @@ export function selectModelAndEffort({
     }
   }
 
-  let chosenEffort = reasoningEffort || preset.reasoningEffort;
+  let chosenEffort = preset.reasoningEffort;
   if (reasoningEffort !== undefined && reasoningEffort !== null) {
-    if (!REASONING_EFFORTS.includes(reasoningEffort)) {
+    const effortSyntax = validateEffortSyntax(reasoningEffort);
+    if (!effortSyntax.ok) {
+      return effortSyntax;
+    }
+    const normalizedEffort = effortSyntax.effort;
+    const supported = getSupportedEfforts(matchedMeta);
+    if (supported.length > 0) {
+      if (!supported.includes(normalizedEffort)) {
+        return {
+          ok: false,
+          errorCode: 'UNSUPPORTED_REASONING_EFFORT',
+          error: `Model "${chosenModel}" does not support reasoningEffort "${normalizedEffort}". Supported values: ${supported.join(', ')}.`,
+        };
+      }
+    } else if (strictEffortWhenUnverified && !REASONING_EFFORTS.includes(normalizedEffort)) {
       return {
         ok: false,
         errorCode: 'INVALID_REASONING_EFFORT',
         error: `Unsupported reasoningEffort "${reasoningEffort}". Supported values: ${REASONING_EFFORTS.join(', ')}.`,
       };
     }
-    const supported = getSupportedEfforts(matchedMeta);
-    if (supported.length > 0 && !supported.includes(reasoningEffort)) {
-      return {
-        ok: false,
-        errorCode: 'UNSUPPORTED_REASONING_EFFORT',
-        error: `Model "${chosenModel}" does not support reasoningEffort "${reasoningEffort}". Supported values: ${supported.join(', ')}.`,
-      };
-    }
+    chosenEffort = normalizedEffort;
   } else if (matchedMeta) {
     const supported = getSupportedEfforts(matchedMeta);
     chosenEffort = pickBestEffort(preset.reasoningEffort, supported, matchedMeta.defaultReasoningEffort);

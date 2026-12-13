@@ -18,7 +18,7 @@ function makeTempDir(prefix) {
 function writeFakeAppServerFixture(dir, stateFile) {
   fs.writeFileSync(
     stateFile,
-    JSON.stringify({ modelCalls: 0, threads: [], turns: [], steered: [], interrupted: [], approvals: [], userAnswers: [] }, null, 2),
+    JSON.stringify({ modelCalls: 0, threads: [], resumed: [], turns: [], steered: [], interrupted: [], approvals: [], userAnswers: [] }, null, 2),
     'utf8',
   );
   const scriptPath = path.join(dir, 'fake-codex-app-server.mjs');
@@ -30,7 +30,7 @@ function loadState() {
   try {
     return JSON.parse(fs.readFileSync(statePath, 'utf8'));
   } catch {
-    return { modelCalls: 0, threads: [], turns: [], steered: [], interrupted: [], approvals: [], userAnswers: [] };
+    return { modelCalls: 0, threads: [], resumed: [], turns: [], steered: [], interrupted: [], approvals: [], userAnswers: [] };
   }
 }
 function saveState(st) {
@@ -132,6 +132,23 @@ function handleMessage(msg) {
               ],
             },
             {
+              id: 'gpt-6.3-astra',
+              model: 'gpt-6.3-astra',
+              displayName: 'gpt-6.3-astra',
+              hidden: false,
+              isDefault: false,
+              defaultReasoningEffort: 'medium',
+              supportedReasoningEfforts: [
+                { reasoningEffort: 'low', description: 'fast' },
+                { reasoningEffort: 'medium', description: 'balanced' },
+                { reasoningEffort: 'high', description: 'deep' },
+                { reasoningEffort: 'xhigh', description: 'extra deep' },
+                { reasoningEffort: 'max', description: 'maximum' },
+                { reasoningEffort: 'ultra', description: 'ultra deep' },
+                { reasoningEffort: 'persistent', description: 'persistent' },
+              ],
+            },
+            {
               id: 'gpt-6.2-astra',
               model: 'gpt-6.2-astra',
               displayName: 'gpt-6.2-astra',
@@ -141,6 +158,9 @@ function handleMessage(msg) {
               supportedReasoningEfforts: [
                 { reasoningEffort: 'medium', description: 'balanced' },
                 { reasoningEffort: 'high', description: 'deep' },
+                { reasoningEffort: 'xhigh', description: 'extra deep' },
+                { reasoningEffort: 'max', description: 'maximum' },
+                { reasoningEffort: 'ultra', description: 'ultra deep' },
               ],
             },
             {
@@ -181,13 +201,21 @@ function handleMessage(msg) {
     }
     case 'thread/start': {
       const st = loadState();
-      const threadId = 'thr_' + (seq++);
-      st.threads.push({ threadId, cwd: msg.params.cwd, model: msg.params.model, sandbox: msg.params.sandbox, approvalPolicy: msg.params.approvalPolicy });
+      const threadId = 'thr_' + (st.threads.length + seq++);
+      st.threads.push({
+        threadId,
+        cwd: msg.params.cwd,
+        model: msg.params.model,
+        sandbox: msg.params.sandbox,
+        approvalPolicy: msg.params.approvalPolicy,
+        ephemeral: Boolean(msg.params.ephemeral),
+        reasoningEffort: 'medium',
+      });
       saveState(st);
       send({
         id: msg.id,
         result: {
-          thread: { id: threadId },
+          thread: { id: threadId, ephemeral: Boolean(msg.params.ephemeral) },
           model: msg.params.model,
           modelProvider: 'openai',
           reasoningEffort: 'medium',
@@ -198,13 +226,63 @@ function handleMessage(msg) {
       });
       break;
     }
+    case 'thread/resume': {
+      const st = loadState();
+      const entry = st.threads.find((t) => t.threadId === msg.params.threadId);
+      if (!entry || entry.ephemeral) {
+        send({
+          id: msg.id,
+          error: { code: -32602, message: 'Thread not found or ephemeral: ' + msg.params.threadId },
+        });
+        break;
+      }
+      if (msg.params.cwd) entry.cwd = msg.params.cwd;
+      if (msg.params.model) entry.model = msg.params.model;
+      if (msg.params.sandbox) entry.sandbox = msg.params.sandbox;
+      st.resumed.push({
+        threadId: entry.threadId,
+        cwd: entry.cwd,
+        model: entry.model,
+        sandbox: entry.sandbox,
+      });
+      saveState(st);
+      const sandboxType = entry.sandbox === 'read-only'
+        ? 'readOnly'
+        : entry.sandbox === 'danger-full-access'
+          ? 'dangerFullAccess'
+          : 'workspaceWrite';
+      send({
+        id: msg.id,
+        result: {
+          thread: { id: entry.threadId, cwd: entry.cwd, model: entry.model, ephemeral: false },
+          cwd: entry.cwd,
+          model: entry.model,
+          modelProvider: 'openai',
+          reasoningEffort: entry.reasoningEffort || 'medium',
+          approvalPolicy: msg.params.approvalPolicy || 'never',
+          sandbox: { type: sandboxType },
+        },
+      });
+      break;
+    }
     case 'turn/start': {
       const st = loadState();
       st.modelCalls += 1;
       const threadId = msg.params.threadId;
-      const turnId = 'turn_' + (seq++);
+      const threadEntry = st.threads.find((t) => t.threadId === threadId);
+      if (threadEntry && msg.params.effort) {
+        threadEntry.reasoningEffort = msg.params.effort;
+      }
+      const turnId = 'turn_' + (st.turns.length + seq++);
       const promptText = (msg.params.input || []).map((i) => i.text || i.path || '').join('\\n');
-      st.turns.push({ threadId, turnId, effort: msg.params.effort, promptText });
+      st.turns.push({
+        threadId,
+        turnId,
+        effort: msg.params.effort,
+        sandboxPolicy: msg.params.sandboxPolicy || null,
+        model: msg.params.model || null,
+        promptText,
+      });
       saveState(st);
       threadPromptMap.set(turnId, promptText);
 
@@ -600,6 +678,14 @@ test('MCP stdio server exposes all 10 tools and runs doctor/spawn/wait/result/cl
       'gpt_wait_agents',
     ]);
 
+    const spawnTool = tools.find((t) => t.name === 'gpt_spawn_agent');
+    const followupTool = tools.find((t) => t.name === 'gpt_followup');
+    assert.equal(spawnTool.inputSchema.properties.reasoningEffort.enum, undefined);
+    assert.equal(spawnTool.inputSchema.properties.ephemeral.default, false);
+    assert.equal(spawnTool.inputSchema.properties.mode.default, 'rw');
+    assert.equal(followupTool.inputSchema.properties.effort.enum, undefined);
+    assert.ok(followupTool.inputSchema.properties.threadId);
+
     const docRes = await client.callTool({ name: 'gpt_doctor', arguments: {} });
     const docJson = JSON.parse(docRes.content[0].text);
     assert.equal(docJson.ok, true);
@@ -633,6 +719,213 @@ test('MCP stdio server exposes all 10 tools and runs doctor/spawn/wait/result/cl
     assert.equal(JSON.parse(closeRes.content[0].text).state, 'closed');
   } finally {
     await client.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('spawnAgent unlocks max/ultra/persistent efforts and defaults to ephemeral=false and mode=rw', async () => {
+  const tmp = makeTempDir('gpt-bridge-ultra-');
+  const dir1 = path.join(tmp, 'work-1');
+  const dir2 = path.join(tmp, 'work-2');
+  fs.mkdirSync(dir1, { recursive: true });
+  fs.mkdirSync(dir2, { recursive: true });
+  const stateFile = path.join(tmp, 'state.json');
+  const fakeBin = writeFakeAppServerFixture(tmp, stateFile);
+  const manager = new GptAgentManager({ env: { ...process.env, CODEX_PATH: fakeBin } });
+
+  try {
+    const ultra = await manager.spawnAgent({
+      role: 'deep-architect',
+      prompt: 'Run ultra analysis',
+      cwd: dir1,
+      model: 'gpt-6.3-astra',
+      reasoningEffort: 'ultra',
+    });
+    assert.equal(ultra.ok, true);
+    assert.equal(ultra.mode, 'rw');
+    assert.equal(ultra.ephemeral, false);
+    assert.equal(ultra.reasoningEffort, 'ultra');
+    await manager.waitAgents({ agentIds: [ultra.agentId], timeoutMs: 3000 });
+
+    const maxFollow = await manager.followupAgent({
+      agentId: ultra.agentId,
+      prompt: 'Switch to max',
+      effort: 'max',
+    });
+    assert.equal(maxFollow.ok, true);
+    assert.equal(maxFollow.reasoningEffort, 'max');
+    await manager.waitAgents({ agentIds: [ultra.agentId], timeoutMs: 3000 });
+
+    const persistentFollow = await manager.followupAgent({
+      agentId: ultra.agentId,
+      prompt: 'Switch to persistent',
+      reasoningEffort: 'persistent',
+    });
+    assert.equal(persistentFollow.ok, true);
+    assert.equal(persistentFollow.reasoningEffort, 'persistent');
+    await manager.waitAgents({ agentIds: [ultra.agentId], timeoutMs: 3000 });
+
+    const eph = await manager.spawnAgent({
+      role: 'scratch',
+      prompt: 'Ephemeral run',
+      cwd: dir2,
+      ephemeral: true,
+    });
+    assert.equal(eph.ok, true);
+    assert.equal(eph.ephemeral, true);
+    await manager.waitAgents({ agentIds: [eph.agentId], timeoutMs: 3000 });
+
+    const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    assert.equal(state.threads[0].ephemeral, false);
+    assert.equal(state.threads[0].sandbox, 'workspace-write');
+    assert.equal(state.threads[1].ephemeral, true);
+    assert.deepEqual(
+      state.turns.slice(0, 3).map((t) => t.effort),
+      ['ultra', 'max', 'persistent'],
+    );
+  } finally {
+    await manager.shutdown();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('persisted threadId resumes across manager restarts via spawnAgent and followupAgent', async () => {
+  const tmp = makeTempDir('gpt-bridge-resume-');
+  const repoDir = path.join(tmp, 'repo');
+  const ephDir = path.join(tmp, 'eph');
+  fs.mkdirSync(repoDir, { recursive: true });
+  fs.mkdirSync(ephDir, { recursive: true });
+  const stateFile = path.join(tmp, 'state.json');
+  const fakeBin = writeFakeAppServerFixture(tmp, stateFile);
+
+  const manager1 = new GptAgentManager({ env: { ...process.env, CODEX_PATH: fakeBin } });
+  let durableThreadId;
+  let ephemeralThreadId;
+  try {
+    const spawned = await manager1.spawnAgent({
+      role: 'long-runner',
+      prompt: 'Phase 1',
+      cwd: repoDir,
+      model: 'gpt-6.3-astra',
+      reasoningEffort: 'ultra',
+    });
+    assert.equal(spawned.ok, true);
+    assert.equal(spawned.ephemeral, false);
+    durableThreadId = spawned.threadId;
+    await manager1.waitAgents({ agentIds: [spawned.agentId], timeoutMs: 3000 });
+
+    const eph = await manager1.spawnAgent({
+      role: 'ephemeral-runner',
+      prompt: 'Disposable',
+      cwd: ephDir,
+      ephemeral: true,
+    });
+    assert.equal(eph.ok, true);
+    ephemeralThreadId = eph.threadId;
+    await manager1.waitAgents({ agentIds: [eph.agentId], timeoutMs: 3000 });
+  } finally {
+    await manager1.shutdown();
+  }
+
+  const manager2 = new GptAgentManager({ env: { ...process.env, CODEX_PATH: fakeBin } });
+  try {
+    const invalid = await manager2.spawnAgent({ threadId: '--bad-flag', prompt: 'Reject' });
+    assert.equal(invalid.ok, false);
+    assert.equal(invalid.errorCode, 'INVALID_THREAD_ID');
+
+    const resumed = await manager2.spawnAgent({
+      threadId: durableThreadId,
+      prompt: 'Phase 2',
+    });
+    assert.equal(resumed.ok, true);
+    assert.equal(resumed.resumed, true);
+    assert.equal(resumed.ephemeral, false);
+    assert.equal(resumed.model, 'gpt-6.3-astra');
+    assert.equal(resumed.cwd, fs.realpathSync(repoDir));
+    const wait2 = await manager2.waitAgents({ agentIds: [resumed.agentId], timeoutMs: 3000 });
+    assert.equal(wait2.agentsSummary[0].state, 'completed');
+  } finally {
+    await manager2.shutdown();
+  }
+
+  const manager3 = new GptAgentManager({ env: { ...process.env, CODEX_PATH: fakeBin } });
+  try {
+    const resumedFollow = await manager3.followupAgent({
+      threadId: durableThreadId,
+      prompt: 'Phase 3',
+      effort: 'max',
+    });
+    assert.equal(resumedFollow.ok, true);
+    assert.equal(resumedFollow.resumed, true);
+    assert.equal(resumedFollow.reasoningEffort, 'max');
+    const wait3 = await manager3.waitAgents({ agentIds: [resumedFollow.agentId], timeoutMs: 3000 });
+    assert.equal(wait3.agentsSummary[0].state, 'completed');
+
+    const ephResume = await manager3.spawnAgent({
+      threadId: ephemeralThreadId,
+      prompt: 'Should fail',
+    });
+    assert.equal(ephResume.ok, false);
+    assert.equal(ephResume.errorCode, 'THREAD_RESUME_FAILED');
+
+    const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    assert.equal(state.resumed.length, 2);
+  } finally {
+    await manager3.shutdown();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('followupAgent supports mid-session mode switch and respects WORKSPACE_BUSY', async () => {
+  const tmp = makeTempDir('gpt-bridge-mode-');
+  const repoDir = path.join(tmp, 'repo');
+  fs.mkdirSync(repoDir, { recursive: true });
+  const stateFile = path.join(tmp, 'state.json');
+  const fakeBin = writeFakeAppServerFixture(tmp, stateFile);
+  const manager = new GptAgentManager({ env: { ...process.env, CODEX_PATH: fakeBin } });
+
+  try {
+    const reader = await manager.spawnAgent({
+      role: 'reviewer',
+      prompt: 'Inspect first',
+      cwd: repoDir,
+      mode: 'ro',
+    });
+    assert.equal(reader.ok, true);
+    await manager.waitAgents({ agentIds: [reader.agentId], timeoutMs: 3000 });
+
+    const activeWriter = await manager.spawnAgent({
+      role: 'active-writer',
+      prompt: '[SLOW_WAIT] write now',
+      cwd: repoDir,
+      mode: 'rw',
+    });
+    assert.equal(activeWriter.ok, true);
+
+    const blockedUpgrade = await manager.followupAgent({
+      agentId: reader.agentId,
+      prompt: 'Now edit files',
+      mode: 'rw',
+    });
+    assert.equal(blockedUpgrade.ok, false);
+    assert.equal(blockedUpgrade.errorCode, 'WORKSPACE_BUSY');
+
+    await manager.closeAgent({ agentId: activeWriter.agentId });
+
+    const upgraded = await manager.followupAgent({
+      agentId: reader.agentId,
+      prompt: 'Now edit files',
+      mode: 'rw',
+    });
+    assert.equal(upgraded.ok, true);
+    assert.equal(upgraded.mode, 'rw');
+    await manager.waitAgents({ agentIds: [reader.agentId], timeoutMs: 3000 });
+
+    const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    const lastTurn = state.turns.at(-1);
+    assert.deepEqual(lastTurn.sandboxPolicy, { type: 'workspaceWrite' });
+  } finally {
+    await manager.shutdown();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

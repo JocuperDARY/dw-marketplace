@@ -3,7 +3,7 @@ name: gpt-subagent
 description: Delegate persistent multi-turn coding, code review, diagnosis, or independent sub-tasks to GPT via gpt-bridge app-server MCP subagents in Antigravity, Claude Code, or Codex.
 ---
 
-# GPT Subagent (`gpt-bridge` 4.0+)
+# GPT Subagent (`gpt-bridge` 4.1+)
 
 Use the `gpt-bridge` MCP server to run persistent, multi-turn GPT subagents backed by official `codex app-server --listen stdio://` threads instead of blocking on one-shot CLI calls.
 
@@ -19,15 +19,17 @@ Use the `gpt-bridge` MCP server to run persistent, multi-turn GPT subagents back
    - Call `gpt_doctor` once per session if availability or available models are uncertain.
    - It verifies local Codex binary resolution, ChatGPT/API auth status (without exposing tokens), and returns the live non-retired `model/list` catalog + resolved `fast`/`balanced`/`max` presets.
 
-2. **Spawn (`gpt_spawn_agent`)**:
+2. **Spawn or Resume (`gpt_spawn_agent`)**:
    - Required/key parameters:
-     - `prompt`: Clear task brief and acceptance criteria.
+     - `prompt`: Clear task brief and acceptance criteria (required for new threads; optional when attaching an existing `threadId`).
      - `cwd`: Target workspace directory (never pass `.codex`, `.ssh`, `.gemini/config`, `.cc-switch`, or `/`).
-     - `mode`: `"ro"` (default `read-only` — safe for parallel reviewers/researchers) or `"rw"` (`workspace-write` — strictly one active writer per overlapping directory).
-     - `profile` / `model` / `reasoningEffort`: Pick `"fast"` (`gpt-6.1-terra`), `"balanced"` (`gpt-6.2-sol`), or `"max"` (`gpt-6.2-astra`), OR specify any non-retired model returned by `gpt_doctor`.
+     - `mode`: `"rw"` (`workspace-write` — default for `balanced`/`max` profiles; strictly one active writer per overlapping directory), `"ro"` (`read-only` — pass explicitly for concurrent parallel reviewers/researchers), or `"full"`.
+     - `profile` / `model` / `reasoningEffort`: Pick `"fast"` (`gpt-6.1-terra`), `"balanced"` (`gpt-6.2-sol`), or `"max"` (`gpt-6.2-astra`), OR specify any non-retired model returned by `gpt_doctor`. `reasoningEffort` dynamically supports `"max"`, `"ultra"`, `"persistent"`, and all levels advertised by the model in `gpt_doctor`.
+     - `ephemeral`: Defaults to `false` so Codex persists thread history to disk; set `true` only for disposable in-memory threads.
+     - `threadId`: Pass a previously returned `threadId` to resume a durable session across MCP/app-server restarts via `thread/resume`.
      - `requestId`: Pass a stable ID when retrying so spawns stay idempotent.
      - `files` / `images`: Always workspace-relative paths inside `cwd` (`outputFile` and `images` outside `cwd` are rejected).
-   - Returns `{ agentId, threadId, turnId, state: "running", cursor }`.
+   - Returns `{ agentId, threadId, turnId, state: "running", ephemeral, cursor }`.
 
 3. **Wait & Monitor (`gpt_wait_agents` + `gpt_result`)**:
    - Do parallel host work first if available, then call `gpt_wait_agents({ agentIds: [...], sinceCursor })` to sleep on events without polling loops.
@@ -37,7 +39,7 @@ Use the `gpt-bridge` MCP server to run persistent, multi-turn GPT subagents back
 
 4. **Guide or Continue (`gpt_steer`, `gpt_followup`, `gpt_interrupt`)**:
    - Mid-turn course correction (while `state === "running"`): call `gpt_steer({ agentId, message })`.
-   - Next turn on the same conversation thread (after `completed` or `interrupted`): call `gpt_followup({ agentId, prompt })`.
+   - Next turn on the same conversation thread (after `completed` or `interrupted`): call `gpt_followup({ agentId, prompt })`, or pass `threadId` directly (`gpt_followup({ threadId, prompt })`) after an MCP server restart. Supports optional `effort`, `mode`, and `model` overrides.
    - Stop a runaway or superseded turn: call `gpt_interrupt({ agentId })`.
 
 5. **Close cleanly (`gpt_close_agent`)**:

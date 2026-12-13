@@ -1,6 +1,8 @@
+import fs from 'node:fs';
 import { resolveAppServerInvocation, spawnCodexProcess, terminateChildTree } from './codex-binary.js';
 
 const DEFAULT_RPC_TIMEOUT_MS = 30_000;
+const PKG_VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 
 /**
  * Bidirectional JSON-RPC 2.0 client over stdio for `codex app-server --listen stdio://`.
@@ -20,7 +22,7 @@ export class AppServerClient {
     this.env = options.env || process.env;
     this.clientName = options.clientName || 'gpt-bridge';
     this.clientTitle = options.clientTitle || 'GPT Bridge';
-    this.clientVersion = options.clientVersion || '4.0.0';
+    this.clientVersion = options.clientVersion || PKG_VERSION;
     this.rpcTimeoutMs = options.rpcTimeoutMs || DEFAULT_RPC_TIMEOUT_MS;
     this.spawnFn = options.spawnFn || spawnCodexProcess;
 
@@ -28,6 +30,7 @@ export class AppServerClient {
     this.invocation = null;
     this.initPromise = null;
     this.initializeResult = null;
+    this.generation = 0;
     this.nextId = 1;
     this.pending = new Map();
     this.stdoutBuffer = '';
@@ -54,6 +57,10 @@ export class AppServerClient {
 
   isRunning() {
     return Boolean(this.child && this.child.exitCode === null && this.child.signalCode === null && !this.closing);
+  }
+
+  getGeneration() {
+    return this.generation;
   }
 
   getDiagnostics() {
@@ -146,6 +153,7 @@ export class AppServerClient {
 
     const result = await Promise.race([initRpc, spawnFailure]);
     this.initializeResult = result;
+    this.generation += 1;
     this._writeJson({ jsonrpc: '2.0', method: 'initialized' });
     return result;
   }
@@ -330,19 +338,18 @@ export class AppServerClient {
   async startThread({
     cwd,
     model,
-    sandbox = 'read-only',
+    sandbox = 'workspace-write',
     approvalPolicy = 'never',
     developerInstructions = null,
-    ephemeral = true,
+    ephemeral = false,
   }) {
     const params = {
       cwd,
       model,
       sandbox,
       approvalPolicy,
-      ephemeral,
+      ephemeral: Boolean(ephemeral),
       experimentalRawEvents: false,
-      persistExtendedHistory: false,
     };
     if (developerInstructions) {
       params.developerInstructions = developerInstructions;
@@ -350,7 +357,28 @@ export class AppServerClient {
     return this.request('thread/start', params);
   }
 
-  async startTurn({ threadId, input, effort = null, outputSchema = null }) {
+  async resumeThread({
+    threadId,
+    cwd = null,
+    model = null,
+    sandbox = null,
+    approvalPolicy = 'never',
+    developerInstructions = null,
+    excludeTurns = true,
+  }) {
+    const params = {
+      threadId,
+      approvalPolicy,
+      excludeTurns: Boolean(excludeTurns),
+    };
+    if (cwd) params.cwd = cwd;
+    if (model) params.model = model;
+    if (sandbox) params.sandbox = sandbox;
+    if (developerInstructions) params.developerInstructions = developerInstructions;
+    return this.request('thread/resume', params);
+  }
+
+  async startTurn({ threadId, input, effort = null, outputSchema = null, sandboxPolicy = null, model = null, cwd = null }) {
     const params = {
       threadId,
       input,
@@ -360,6 +388,15 @@ export class AppServerClient {
     }
     if (outputSchema && typeof outputSchema === 'object') {
       params.outputSchema = outputSchema;
+    }
+    if (sandboxPolicy && typeof sandboxPolicy === 'object') {
+      params.sandboxPolicy = sandboxPolicy;
+    }
+    if (model) {
+      params.model = model;
+    }
+    if (cwd) {
+      params.cwd = cwd;
     }
     return this.request('turn/start', params);
   }

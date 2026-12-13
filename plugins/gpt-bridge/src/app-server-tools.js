@@ -20,14 +20,13 @@ export const APP_SERVER_TOOL_DEFS = [
   {
     name: 'gpt_spawn_agent',
     description:
-      'Spawn a persistent GPT subagent backed by codex app-server (runs asynchronously in its own thread). Uses dynamic model discovery, enforces WORKSPACE_BUSY on overlapping writable directories, and supports Swarm share/branch isolation.',
+      'Spawn a persistent GPT subagent backed by codex app-server (runs asynchronously in its own thread) or resume a persisted threadId across restarts. Defaults to ephemeral=false and mode=rw, uses dynamic model discovery, enforces WORKSPACE_BUSY on overlapping writable directories, and supports Swarm share/branch isolation.',
     inputSchema: {
       type: 'object',
-      required: ['prompt'],
       properties: {
         prompt: {
           type: 'string',
-          description: 'Clear task prompt and acceptance criteria for the GPT subagent.',
+          description: 'Clear task prompt and acceptance criteria for the GPT subagent (required for new threads; optional when attaching an existing threadId).',
         },
         role: {
           type: 'string',
@@ -36,7 +35,7 @@ export const APP_SERVER_TOOL_DEFS = [
         },
         cwd: {
           type: 'string',
-          description: 'Working directory for the subagent thread (defaults to server cwd). Protected credential dirs (.codex, .ssh, .gemini/config, .cc-switch) and "/" are rejected.',
+          description: 'Working directory for the subagent thread (defaults to server cwd, or persisted thread cwd on resume). Protected credential dirs (.codex, .ssh, .gemini/config, .cc-switch) and "/" are rejected.',
         },
         profile: {
           type: 'string',
@@ -51,13 +50,25 @@ export const APP_SERVER_TOOL_DEFS = [
         mode: {
           type: 'string',
           enum: ['ro', 'rw', 'full'],
-          default: 'ro',
-          description: 'Sandbox mode: ro (read-only, concurrent-safe), rw (workspace-write, exclusive per directory tree), or full (danger-full-access, exclusive).',
+          default: 'rw',
+          description: 'Sandbox mode: rw (workspace-write, default for coding/long tasks, exclusive per directory tree), ro (read-only, concurrent-safe for reviewers), or full (danger-full-access, exclusive).',
         },
         reasoningEffort: {
           type: 'string',
-          enum: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'],
-          description: 'Optional reasoning effort override validated against the chosen model metadata.',
+          description: 'Optional reasoning effort override (e.g., "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent") validated against the chosen model metadata from gpt_doctor.',
+        },
+        ephemeral: {
+          type: 'boolean',
+          default: false,
+          description: 'When false (default), persist thread history on disk so threadId can be resumed across MCP/app-server restarts. Set true for disposable in-memory threads.',
+        },
+        threadId: {
+          type: 'string',
+          description: 'Optional persisted Codex threadId to resume across MCP/app-server restarts via thread/resume while preserving full prior context.',
+        },
+        resumeThreadId: {
+          type: 'string',
+          description: 'Alias for threadId.',
         },
         files: {
           type: 'array',
@@ -106,13 +117,20 @@ export const APP_SERVER_TOOL_DEFS = [
   {
     name: 'gpt_followup',
     description:
-      'Start the next turn on an existing completed/interrupted GPT subagent thread, or resolve pending questions when the agent is in waiting_input state.',
+      'Start the next turn on an existing completed/interrupted GPT subagent thread, resolve pending questions when in waiting_input state, or resume a persisted threadId directly across MCP restarts.',
     inputSchema: {
       type: 'object',
-      required: ['agentId'],
       properties: {
-        agentId: { type: 'string', description: 'Target agentId returned by gpt_spawn_agent.' },
+        agentId: { type: 'string', description: 'Target agentId returned by gpt_spawn_agent (optional when threadId is provided).' },
+        threadId: { type: 'string', description: 'Persisted Codex threadId to continue (allows resuming directly after an MCP server restart when agentId is no longer in memory).' },
         prompt: { type: 'string', description: 'Follow-up task prompt (or plain text answer when answering waiting_input).' },
+        cwd: { type: 'string', description: 'Optional workspace cwd when resuming by threadId across an MCP restart.' },
+        model: { type: 'string', description: 'Optional model override for this turn and subsequent turns.' },
+        mode: {
+          type: 'string',
+          enum: ['ro', 'rw', 'full'],
+          description: 'Optional sandbox mode override for this turn and subsequent turns.',
+        },
         files: {
           type: 'array',
           items: { type: 'string' },
@@ -125,8 +143,11 @@ export const APP_SERVER_TOOL_DEFS = [
         },
         effort: {
           type: 'string',
-          enum: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'],
-          description: 'Optional reasoning effort override for this turn.',
+          description: 'Optional reasoning effort override for this turn (e.g., "low", "medium", "high", "xhigh", "max", "ultra", "persistent").',
+        },
+        reasoningEffort: {
+          type: 'string',
+          description: 'Alias for effort.',
         },
         answers: {
           type: 'object',

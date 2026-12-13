@@ -1,12 +1,20 @@
-# gpt-bridge (`4.0.0`)
+# gpt-bridge (`4.1.0`)
 
-Persistent **Codex `app-server`** subagent bridge for **Antigravity**, **Claude Code**, and **Codex**, with **Swarm** write-domain isolation and full backward compatibility for the legacy synchronous `gpt` MCP tool.
+Persistent **Codex `app-server`** subagent bridge for **Antigravity**, **Claude Code**, and **Codex**, with **Swarm** write-domain isolation, durable disk threads, and full backward compatibility for the legacy synchronous `gpt` MCP tool.
+
+## What `4.1.0` Adds
+
+- **Unrestricted `max` / `ultra` / `persistent` Reasoning Efforts**:
+  - Removed the restrictive `reasoningEffort` / `effort` enum ceilings across `gpt_spawn_agent`, `gpt_followup`, and `gpt`; `app-server` tools dynamically validate against each model's live `supportedReasoningEfforts` from `model/list`.
+- **Durable Disk Threads & Cross-Restart `threadId` Resume (`ephemeral: false` by default)**:
+  - `gpt_spawn_agent` now defaults to `ephemeral: false` and `mode: "rw"` (`workspace-write`) for `balanced` and `max` profiles (pass `mode: "ro"` for concurrent read-only reviewers, or `ephemeral: true` for disposable in-memory threads).
+  - Both `gpt_spawn_agent({ threadId, ... })` and `gpt_followup({ threadId, ... })` natively support resuming persisted Codex threads across MCP/app-server restarts via `thread/resume`, preserving full prior context and supporting mid-session `mode` overrides.
 
 ## What `4.0.0` Adds
 
 - **Persistent Async Subagents (`codex app-server --listen stdio://`)**:
   - `gpt_doctor`: Zero-model-call check of local Codex CLI path, auth method (without returning tokens), live `model/list`, and resolved presets.
-  - `gpt_spawn_agent`: Starts a persistent GPT thread (`ephemeral: true`, `approvalPolicy: "never"`) and initial turn with idempotency (`requestId`) and exclusive write-domain guard (`WORKSPACE_BUSY`).
+  - `gpt_spawn_agent`: Starts a persistent GPT thread (`approvalPolicy: "never"`) and initial turn with idempotency (`requestId`), exclusive write-domain guard (`WORKSPACE_BUSY`), and `thread/resume` recovery.
   - `gpt_wait_agents`: Event-driven wait across one or more agents without polling loops.
   - `gpt_result`: UTF-16-safe paginated full output plus structured telemetry (`commands`, `fileChanges`, `plan`, `tokenUsage`, `pendingQuestions`).
   - `gpt_steer` / `gpt_followup` / `gpt_interrupt` / `gpt_list_agents` / `gpt_close_agent`: Full mid-turn steering, multi-turn thread continuation, user-input responses, cancellation, and cleanup.

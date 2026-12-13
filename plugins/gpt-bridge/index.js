@@ -47,7 +47,7 @@ const FAST_MODEL = process.env.GPT_BRIDGE_FAST_MODEL || 'gpt-6.1-terra';
 const MAX_MODEL = process.env.GPT_BRIDGE_MAX_MODEL || 'gpt-6.2-astra';
 const SUPPORTED_MODELS = new Set([FAST_MODEL, DEFAULT_MODEL, MAX_MODEL]);
 const SUPPORTED_MODEL_IDS = [...SUPPORTED_MODELS].join(', ');
-const EFFORTS = new Set(['low', 'medium', 'high']);
+const EFFORTS = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']);
 
 const PROFILES = {
   fast:     { model: FAST_MODEL,    mode: 'strict',    effort: 'low' },
@@ -121,8 +121,7 @@ const TOOL_DEF = {
       },
       effort: {
         type: 'string',
-        enum: ['low', 'medium', 'high'],
-        description: 'Reasoning effort. Default: medium, or the selected profile effort. An explicit effort overrides the profile effort. Provider support must be checked by the caller.',
+        description: 'Reasoning effort (none, minimal, low, medium, high, xhigh, max, ultra, persistent). Default: medium, or the selected profile effort. An explicit effort overrides the profile effort. Provider support must be checked by the caller.',
       },
       ephemeral: {
         type: 'boolean',
@@ -277,8 +276,12 @@ function selectInvocation({ model, mode, effort, profile }) {
   if (model !== undefined && (typeof model !== 'string' || !model.trim())) {
     throw new Error('model must be a non-empty string');
   }
-  if (effort !== undefined && !EFFORTS.has(effort)) {
-    throw new Error(`Invalid effort: ${effort}`);
+  let normalizedEffort;
+  if (effort !== undefined) {
+    if (typeof effort !== 'string' || !EFFORTS.has(effort.trim().toLowerCase())) {
+      throw new Error(`Invalid effort: ${effort}`);
+    }
+    normalizedEffort = effort.trim().toLowerCase();
   }
   const preset = profile === undefined ? undefined : PROFILES[profile];
   const rawModel = model ?? preset?.model ?? DEFAULT_MODEL;
@@ -295,7 +298,7 @@ function selectInvocation({ model, mode, effort, profile }) {
   return {
     model: selectedModel,
     mode: selectedMode,
-    effort: effort ?? preset?.effort ?? DEFAULT_EFFORT,
+    effort: normalizedEffort ?? preset?.effort ?? DEFAULT_EFFORT,
     modelSelection: preset ? 'profile' : model === undefined ? 'bridge_default' : 'explicit_request',
   };
 }

@@ -1,30 +1,47 @@
 {
   "name": "dw-marketplace",
   "description": "Development Workflow 工具集：开发准则、GPT 桥接与 DeepSeek Harness 任务委派",
-  "owner": { "name": "JocuperDARY" },
+  "owner": {
+    "name": "JocuperDARY"
+  },
   "plugins": [
     {
       "name": "development-workflow",
       "source": "./plugins/development-workflow",
       "description": "全流程开发准则：风险分级的诊断、规划、实现、验证与收尾。共16个 Skill（1个总纲 + 15个子 Skill），并含 hooks、rules 及环境健康检查。",
       "version": "5.15.0",
-      "author": { "name": "JocuperDARY" },
+      "author": {
+        "name": "JocuperDARY"
+      },
       "homepage": "https://github.com/JocuperDARY/dw-marketplace",
       "repository": "https://github.com/JocuperDARY/dw-marketplace",
       "license": "Apache-2.0",
-      "keywords": ["workflow", "development", "tdd", "verification"],
+      "keywords": [
+        "workflow",
+        "development",
+        "tdd",
+        "verification"
+      ],
       "category": "development"
     },
     {
       "name": "gpt-bridge",
       "source": "./plugins/gpt-bridge",
       "description": "通过官方 Codex app-server 协议在 Antigravity、Claude Code 与 Codex 中运行可持续 GPT 子智能体（支持并发等待、运行中 steer、多轮 followup、Swarm 写域隔离及同步兼容工具 gpt）。",
-      "version": "4.0.0",
-      "author": { "name": "JocuperDARY" },
+      "version": "4.1.0",
+      "author": {
+        "name": "JocuperDARY"
+      },
       "homepage": "https://github.com/JocuperDARY/dw-marketplace",
       "repository": "https://github.com/JocuperDARY/dw-marketplace",
       "license": "Apache-2.0",
-      "keywords": ["gpt", "codex", "mcp", "bridge", "openai"],
+      "keywords": [
+        "gpt",
+        "codex",
+        "mcp",
+        "bridge",
+        "openai"
+      ],
       "category": "ai-integration"
     },
     {
@@ -32,11 +49,19 @@
       "source": "./plugins/deepseek-harness-bridge",
       "description": "Codex 本地 MCP 插件：通过官方 SDK 管理持续 DeepSeek Flash 工作者，支持持久约束、运行中通信、问答续接、并行等待和中断恢复。",
       "version": "4.0.0",
-      "author": { "name": "JocuperDARY" },
+      "author": {
+        "name": "JocuperDARY"
+      },
       "homepage": "https://github.com/JocuperDARY/dw-marketplace/tree/master/plugins/deepseek-harness-bridge",
       "repository": "https://github.com/JocuperDARY/dw-marketplace",
       "license": "Apache-2.0",
-      "keywords": ["codex", "deepseek", "harness", "mcp", "delegation"],
+      "keywords": [
+        "codex",
+        "deepseek",
+        "harness",
+        "mcp",
+        "delegation"
+      ],
       "category": "ai-integration"
     }
   ]

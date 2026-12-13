@@ -177,6 +177,24 @@ test('explicit model and effort override defaults without claiming observed iden
   assert.strictEqual(result.actualModel, 'unknown');
 });
 
+for (const highEffort of ['max', 'ultra', 'persistent']) {
+  test(`legacy gpt accepts ${highEffort} reasoning effort via direct runCodex and MCP`, async () => {
+    const cwd = makeDir();
+    process.env.CODEX_PATH = makeFakeCodex(cwd);
+    const direct = await runCodex({ prompt: 'Deep task.', model: 'gpt-6.3-astra', effort: highEffort, cwd, timeout: 5 });
+    assert.strictEqual(direct.success, true, direct.error);
+    let argv = JSON.parse(readFileSync(join(cwd, 'argv.json'), 'utf8'));
+    assert.strictEqual(argv[argv.indexOf('-c') + 1], `model_reasoning_effort=${highEffort}`);
+    assert.strictEqual(direct.requestedEffort, highEffort);
+
+    const mcp = callMcpTool({ model: 'gpt-6.3-astra', effort: highEffort }, cwd);
+    assert(!mcp.isError, mcp.content[0].text);
+    argv = JSON.parse(readFileSync(join(cwd, 'argv.json'), 'utf8'));
+    assert.strictEqual(argv[argv.indexOf('-c') + 1], `model_reasoning_effort=${highEffort}`);
+    assert.strictEqual(mcp._meta['gpt-bridge/requestedEffort'], highEffort);
+  });
+}
+
 for (const [profile, model, effort, sandbox] of [
   ['fast', 'gpt-6.1-terra', 'low', ['--sandbox', 'read-only']],
   ['balanced', 'gpt-6.2-sol', 'medium', ['--sandbox', 'workspace-write']],

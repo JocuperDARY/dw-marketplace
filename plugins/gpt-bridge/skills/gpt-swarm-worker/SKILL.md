@@ -14,7 +14,7 @@ Antigravity's `swarm` router spawns native Antigravity workers (`inherit`, `shar
 ## Write-Domain & Isolation Rules (Mandatory)
 
 1. **Read-only (`mode: "ro"`) reviewers/auditors can share `cwd`**:
-   - Multiple `ro` GPT subagents (security audit, architecture review, bug hunt) may run concurrently on the same repository path alongside native read-only swarm members.
+   - Pass `mode: "ro"` explicitly for read-only reviewers (note: `gpt_spawn_agent` defaults to `mode: "rw"` on `balanced`/`max` profiles). Multiple `ro` GPT subagents (security audit, architecture review, bug hunt) may run concurrently on the same repository path alongside native read-only swarm members.
 2. **Writable (`mode: "rw"`) GPT workers MUST have an isolated directory**:
    - Do **not** spawn two writable GPT workers (or a writable GPT worker alongside an active native writer) on the same directory.
    - `gpt-bridge` enforces `WORKSPACE_BUSY` across active writable GPT agents (`cwd` overlap check via canonical realpath).
@@ -24,7 +24,7 @@ Antigravity's `swarm` router spawns native Antigravity workers (`inherit`, `shar
 ## Execution Loop for a Swarm Worker Driving GPT
 
 1. **Verify workspace & bridge**: Confirm you are inside an isolated `share`/`branch` workspace when using `mode: "rw"`, and call `gpt_doctor` if model catalog status is unknown.
-2. **Spawn with idempotency**: Call `gpt_spawn_agent` with `requestId: "<swarm-worker>-<task>"`, clear acceptance criteria, and explicit `cwd`.
+2. **Spawn with idempotency & durability**: Call `gpt_spawn_agent` with `requestId: "<swarm-worker>-<task>"`, clear acceptance criteria, explicit `cwd`, and optional `reasoningEffort` (`max`/`ultra`/`persistent` when supported by the chosen model). Threads default to `ephemeral: false`, so the returned `threadId` can be resumed across restarts via `gpt_spawn_agent({ threadId })` or `gpt_followup({ threadId, prompt })`.
 3. **Relay board direction**:
    - While GPT is `running`, use `gpt_wait_agents` + `gpt_steer` if another Swarm teammate posts an interface update or constraint on the board.
    - If GPT asks clarifying questions (`waiting_input`), escalate via the Swarm board if design-level, then pass the decision via `gpt_followup({ agentId, answers })`.

@@ -3,7 +3,13 @@ import fs from 'node:fs';
 import { EventEmitter } from 'node:events';
 import { AppServerClient } from './app-server-client.js';
 import { resolveAppServerInvocation } from './codex-binary.js';
-import { filterModels, getProfiles, selectModelAndEffort } from './model-policy.js';
+import {
+  TURN_SANDBOX_POLICY_BY_MODE,
+  filterModels,
+  getProfiles,
+  selectModelAndEffort,
+  validateThreadId,
+} from './model-policy.js';
 import { pathsOverlap, resolveProjectFilePath, resolveScopedPath, validateWorkspaceCwd } from './path-policy.js';
 
 const ACTIVE_AGENT_STATES = new Set(['running', 'waiting_input']);
@@ -339,6 +345,23 @@ export class GptAgentManager extends EventEmitter {
     return false;
   }
 
+  _checkWorkspaceBusy(targetCwd, targetMode, excludeAgentId = null) {
+    if (targetMode === 'ro') return null;
+    for (const other of this.agents.values()) {
+      if (excludeAgentId && other.agentId === excludeAgentId) continue;
+      if (!ACTIVE_AGENT_STATES.has(other.state)) continue;
+      if (other.mode !== 'ro' && pathsOverlap(other.cwd, targetCwd)) {
+        return {
+          ok: false,
+          errorCode: 'WORKSPACE_BUSY',
+          error: `Workspace "${targetCwd}" overlaps active writable GPT agent "${other.agentId}" (${other.role}) on "${other.cwd}". Use a separate git worktree / swarm share workspace or mode="ro".`,
+          conflictingAgentId: other.agentId,
+        };
+      }
+    }
+    return null;
+  }
+
   _pruneClosedAgents() {
     const closed = [...this.agents.values()]
       .filter((a) => a.state === 'closed')
@@ -414,18 +437,22 @@ export class GptAgentManager extends EventEmitter {
   }
 
   /**
-   * Spawn a persistent GPT subagent bound to a workspace `cwd` and start its initial turn.
+   * Spawn a persistent GPT subagent bound to a workspace `cwd` (or resume a persisted `threadId`)
+   * and start its turn.
    */
   async spawnAgent(params = {}) {
     const {
       requestId,
       role = 'gpt-worker',
       prompt,
-      cwd = process.cwd(),
-      profile = 'balanced',
+      cwd,
+      profile,
       model,
-      mode = 'ro',
+      mode,
       reasoningEffort,
+      ephemeral = false,
+      threadId,
+      resumeThreadId,
       files = [],
       images = [],
       developerInstructions,
@@ -439,6 +466,7 @@ export class GptAgentManager extends EventEmitter {
         return {
           ok: true,
           deduplicated: true,
+          resumed: Boolean(existing.resumed),
           agentId: existing.agentId,
           threadId: existing.threadId,
           turnId: existing.activeTurnId || existing.lastTurnId,
@@ -447,16 +475,44 @@ export class GptAgentManager extends EventEmitter {
           mode: existing.mode,
           model: existing.model,
           reasoningEffort: existing.reasoningEffort,
+          ephemeral: existing.ephemeral,
           cursor: this.globalSeq,
         };
       }
+    }
+
+    if (params.ephemeral !== undefined && typeof params.ephemeral !== 'boolean') {
+      return { ok: false, errorCode: 'INVALID_EPHEMERAL', error: 'ephemeral must be a boolean.' };
+    }
+
+    const selectedProfile = profile === undefined || profile === null ? 'balanced' : profile;
+    const rawThreadId = threadId ?? resumeThreadId;
+
+    if (rawThreadId !== undefined && rawThreadId !== null) {
+      return this._resumeExistingThread({
+        rawThreadId,
+        requestId,
+        role,
+        prompt,
+        cwd,
+        profile: selectedProfile,
+        rawProfileProvided: profile !== undefined && profile !== null,
+        model,
+        mode,
+        reasoningEffort,
+        explicitEphemeral: params.ephemeral,
+        files,
+        images,
+        developerInstructions,
+        outputSchema,
+      });
     }
 
     if (typeof prompt !== 'string' || !prompt.trim()) {
       return { ok: false, errorCode: 'INVALID_PROMPT', error: 'prompt must be a non-empty string.' };
     }
 
-    const cwdCheck = validateWorkspaceCwd(cwd);
+    const cwdCheck = validateWorkspaceCwd(cwd ?? process.cwd());
     if (!cwdCheck.ok) {
       return cwdCheck;
     }
@@ -464,28 +520,20 @@ export class GptAgentManager extends EventEmitter {
     // Syntax + retired-model check BEFORE touching app-server I/O.
     const precheck = selectModelAndEffort({
       model,
-      profile,
+      profile: selectedProfile,
       reasoningEffort,
       mode,
       liveModels: null,
+      strictEffortWhenUnverified: false,
       env: this.env,
     });
     if (!precheck.ok) {
       return precheck;
     }
 
-    if (mode !== 'ro') {
-      for (const other of this.agents.values()) {
-        if (!ACTIVE_AGENT_STATES.has(other.state)) continue;
-        if (other.mode !== 'ro' && pathsOverlap(other.cwd, cwdCheck.cwd)) {
-          return {
-            ok: false,
-            errorCode: 'WORKSPACE_BUSY',
-            error: `Workspace "${cwdCheck.cwd}" overlaps active writable GPT agent "${other.agentId}" (${other.role}) on "${other.cwd}". Use a separate git worktree / swarm share workspace or mode="ro".`,
-            conflictingAgentId: other.agentId,
-          };
-        }
-      }
+    const busyErr = this._checkWorkspaceBusy(cwdCheck.cwd, precheck.mode);
+    if (busyErr) {
+      return busyErr;
     }
 
     let input;
@@ -507,7 +555,7 @@ export class GptAgentManager extends EventEmitter {
 
     const resolved = selectModelAndEffort({
       model,
-      profile,
+      profile: selectedProfile,
       reasoningEffort,
       mode,
       liveModels: this.cachedModels,
@@ -523,11 +571,11 @@ export class GptAgentManager extends EventEmitter {
       sandbox: resolved.sandbox,
       approvalPolicy: 'never',
       developerInstructions: developerInstructions || null,
-      ephemeral: true,
+      ephemeral: Boolean(ephemeral),
     });
 
-    const threadId = threadRes?.thread?.id;
-    if (!threadId) {
+    const newThreadId = threadRes?.thread?.id;
+    if (!newThreadId) {
       return { ok: false, errorCode: 'THREAD_START_FAILED', error: 'codex app-server did not return thread.id.' };
     }
 
@@ -542,7 +590,10 @@ export class GptAgentManager extends EventEmitter {
       model: resolved.model,
       profile: resolved.profile,
       reasoningEffort: resolved.reasoningEffort,
-      threadId,
+      ephemeral: Boolean(ephemeral),
+      resumed: false,
+      clientGeneration: client.getGeneration(),
+      threadId: newThreadId,
       state: 'running',
       activeTurnId: null,
       lastTurnId: null,
@@ -557,17 +608,274 @@ export class GptAgentManager extends EventEmitter {
     };
 
     this.agents.set(agentId, agent);
-    this.threadToAgent.set(threadId, agentId);
+    this.threadToAgent.set(newThreadId, agentId);
     if (requestId) {
       this.requestIdIndex.set(requestId, agentId);
     }
-    this._recordEvent(agent, 'agent_spawned', `Spawned ${role} (${resolved.model}, ${resolved.sandbox}) in ${cwdCheck.cwd}`);
+    this._recordEvent(agent, 'agent_spawned', `Spawned ${role} (${resolved.model}, ${resolved.sandbox}, ephemeral=${agent.ephemeral}) in ${cwdCheck.cwd}`);
 
+    return this._startInitialOrResumedTurn({
+      agent,
+      client,
+      input,
+      effort: resolved.reasoningEffort,
+      outputSchema,
+      resumed: false,
+    });
+  }
+
+  async _resumeExistingThread({
+    rawThreadId,
+    requestId,
+    role,
+    prompt,
+    cwd,
+    profile,
+    rawProfileProvided,
+    model,
+    mode,
+    reasoningEffort,
+    explicitEphemeral,
+    files,
+    images,
+    developerInstructions,
+    outputSchema,
+  }) {
+    const threadCheck = validateThreadId(rawThreadId);
+    if (!threadCheck.ok) {
+      return threadCheck;
+    }
+    const validThreadId = threadCheck.threadId;
+
+    if (explicitEphemeral === true) {
+      return {
+        ok: false,
+        errorCode: 'INVALID_EPHEMERAL',
+        error: 'Cannot set ephemeral=true when resuming an existing persisted threadId.',
+      };
+    }
+
+    const hasPrompt = prompt !== undefined && prompt !== null;
+    if (hasPrompt && (typeof prompt !== 'string' || !prompt.trim())) {
+      return { ok: false, errorCode: 'INVALID_PROMPT', error: 'prompt must be a non-empty string when provided.' };
+    }
+
+    const existingAgentId = this.threadToAgent.get(validThreadId);
+    const existingAgent = existingAgentId ? this.agents.get(existingAgentId) : null;
+    if (existingAgent && ACTIVE_AGENT_STATES.has(existingAgent.state)) {
+      return {
+        ok: false,
+        errorCode: 'THREAD_BUSY',
+        error: `Thread "${validThreadId}" is already active on agent "${existingAgent.agentId}" (state=${existingAgent.state}).`,
+        agentId: existingAgent.agentId,
+        threadId: validThreadId,
+      };
+    }
+
+    let cwdCheck = null;
+    if (cwd !== undefined && cwd !== null) {
+      cwdCheck = validateWorkspaceCwd(cwd);
+      if (!cwdCheck.ok) {
+        return cwdCheck;
+      }
+    }
+
+    const hasExplicitModelOrProfile = (model !== undefined && model !== null) || rawProfileProvided;
+    const precheck = selectModelAndEffort({
+      model,
+      profile,
+      reasoningEffort,
+      mode,
+      liveModels: null,
+      strictEffortWhenUnverified: false,
+      env: this.env,
+    });
+    if (!precheck.ok) {
+      return precheck;
+    }
+
+    if (cwdCheck) {
+      const busyErr = this._checkWorkspaceBusy(cwdCheck.cwd, precheck.mode, existingAgent?.agentId);
+      if (busyErr) {
+        return busyErr;
+      }
+    }
+
+    const client = this._ensureClient();
+    await client.ensureReady();
+    if (!this.cachedModels) {
+      try {
+        this.cachedModels = await client.listModels({ includeHidden: true });
+      } catch {
+        this.cachedModels = [];
+      }
+    }
+
+    let explicitResolved = null;
+    if (hasExplicitModelOrProfile) {
+      explicitResolved = selectModelAndEffort({
+        model,
+        profile,
+        reasoningEffort,
+        mode,
+        liveModels: this.cachedModels,
+        env: this.env,
+      });
+      if (!explicitResolved.ok) {
+        return explicitResolved;
+      }
+    }
+
+    let resumeRes;
+    try {
+      resumeRes = await client.resumeThread({
+        threadId: validThreadId,
+        cwd: cwdCheck?.cwd || null,
+        model: explicitResolved ? explicitResolved.model : null,
+        sandbox: precheck.sandbox,
+        approvalPolicy: 'never',
+        developerInstructions: developerInstructions || null,
+        excludeTurns: true,
+      });
+    } catch (err) {
+      return {
+        ok: false,
+        errorCode: 'THREAD_RESUME_FAILED',
+        error: err.message,
+        threadId: validThreadId,
+      };
+    }
+
+    const finalCwdRaw = cwdCheck?.cwd || resumeRes?.cwd || resumeRes?.thread?.cwd || process.cwd();
+    const finalCwdCheck = validateWorkspaceCwd(finalCwdRaw);
+    if (!finalCwdCheck.ok) {
+      return finalCwdCheck;
+    }
+
+    const busyErr = this._checkWorkspaceBusy(finalCwdCheck.cwd, precheck.mode, existingAgent?.agentId);
+    if (busyErr) {
+      return busyErr;
+    }
+
+    const effectiveModelInput = hasExplicitModelOrProfile
+      ? (model ?? undefined)
+      : (resumeRes?.model || resumeRes?.thread?.model || undefined);
+    const effectiveEffortInput = reasoningEffort
+      ?? resumeRes?.reasoningEffort
+      ?? resumeRes?.thread?.reasoningEffort
+      ?? undefined;
+    const resolved = selectModelAndEffort({
+      model: effectiveModelInput,
+      profile,
+      reasoningEffort: effectiveEffortInput,
+      mode,
+      liveModels: this.cachedModels,
+      env: this.env,
+    });
+    if (!resolved.ok) {
+      return resolved;
+    }
+
+    let input = null;
+    if (hasPrompt) {
+      try {
+        input = buildContextUserInput({ prompt, cwd: finalCwdCheck.cwd, files, images });
+      } catch (err) {
+        return { ok: false, errorCode: 'INVALID_ATTACHMENT', error: err.message };
+      }
+    }
+
+    const resolvedThreadId = resumeRes?.thread?.id || validThreadId;
+    let agent = existingAgent;
+    if (agent) {
+      agent.requestId = requestId || agent.requestId;
+      agent.role = role || agent.role;
+      agent.cwd = finalCwdCheck.cwd;
+      agent.mode = resolved.mode;
+      agent.sandbox = resolved.sandbox;
+      agent.model = resolved.model;
+      agent.profile = resolved.profile;
+      agent.reasoningEffort = resolved.reasoningEffort;
+      agent.ephemeral = false;
+      agent.resumed = true;
+      agent.clientGeneration = client.getGeneration();
+      agent.threadId = resolvedThreadId;
+      agent.activeTurnId = null;
+      agent.pendingUserInput = null;
+      agent.lastError = null;
+      agent.state = hasPrompt ? 'running' : 'completed';
+      agent.updatedAt = nowIso();
+    } else {
+      const agentId = `gpt_${randomUUID().slice(0, 8)}`;
+      agent = {
+        agentId,
+        requestId: requestId || null,
+        role,
+        cwd: finalCwdCheck.cwd,
+        mode: resolved.mode,
+        sandbox: resolved.sandbox,
+        model: resolved.model,
+        profile: resolved.profile,
+        reasoningEffort: resolved.reasoningEffort,
+        ephemeral: false,
+        resumed: true,
+        clientGeneration: client.getGeneration(),
+        threadId: resolvedThreadId,
+        state: hasPrompt ? 'running' : 'completed',
+        activeTurnId: null,
+        lastTurnId: null,
+        turns: new Map(),
+        events: [],
+        pendingUserInput: null,
+        lastMessagePreview: '',
+        lastError: null,
+        tokenUsage: null,
+        createdAt: nowIso(),
+        updatedAt: nowIso(),
+      };
+      this.agents.set(agentId, agent);
+    }
+
+    this.threadToAgent.set(resolvedThreadId, agent.agentId);
+    if (requestId) {
+      this.requestIdIndex.set(requestId, agent.agentId);
+    }
+    this._recordEvent(agent, 'agent_resumed', `Resumed thread ${resolvedThreadId} (${resolved.model}, ${resolved.sandbox}) in ${finalCwdCheck.cwd}`);
+
+    if (!hasPrompt) {
+      return {
+        ok: true,
+        deduplicated: false,
+        resumed: true,
+        agentId: agent.agentId,
+        threadId: agent.threadId,
+        turnId: agent.lastTurnId,
+        state: 'completed',
+        cwd: agent.cwd,
+        mode: agent.mode,
+        model: agent.model,
+        reasoningEffort: agent.reasoningEffort,
+        ephemeral: false,
+        cursor: this.globalSeq,
+      };
+    }
+
+    return this._startInitialOrResumedTurn({
+      agent,
+      client,
+      input,
+      effort: resolved.reasoningEffort,
+      outputSchema,
+      resumed: true,
+    });
+  }
+
+  async _startInitialOrResumedTurn({ agent, client, input, effort, outputSchema, resumed }) {
     try {
       const turnRes = await client.startTurn({
-        threadId,
+        threadId: agent.threadId,
         input,
-        effort: resolved.reasoningEffort,
+        effort,
         outputSchema,
       });
       const turnId = turnRes?.turn?.id || null;
@@ -590,14 +898,16 @@ export class GptAgentManager extends EventEmitter {
       return {
         ok: true,
         deduplicated: false,
-        agentId,
-        threadId,
+        resumed,
+        agentId: agent.agentId,
+        threadId: agent.threadId,
         turnId: agent.activeTurnId || agent.lastTurnId,
         state: agent.state,
         cwd: agent.cwd,
         mode: agent.mode,
         model: agent.model,
         reasoningEffort: agent.reasoningEffort,
+        ephemeral: agent.ephemeral,
         cursor: this.globalSeq,
       };
     } catch (err) {
@@ -608,8 +918,8 @@ export class GptAgentManager extends EventEmitter {
         ok: false,
         errorCode: 'TURN_START_FAILED',
         error: err.message,
-        agentId,
-        threadId,
+        agentId: agent.agentId,
+        threadId: agent.threadId,
       };
     }
   }
@@ -679,23 +989,66 @@ export class GptAgentManager extends EventEmitter {
   }
 
   /**
-   * Continue an existing persistent agent thread with a follow-up turn (or resolve pending user input).
+   * Continue an existing persistent agent thread with a follow-up turn (or resolve pending user input),
+   * or transparently resume a persisted `threadId` across MCP/app-server restarts.
    */
   async followupAgent({
     agentId,
+    threadId,
     prompt,
+    cwd,
+    model,
+    mode,
     files = [],
     images = [],
     effort,
+    reasoningEffort,
     answers,
     outputSchema,
   } = {}) {
-    const agent = this.agents.get(agentId);
+    let agent = agentId ? this.agents.get(agentId) : null;
+    if (!agent && threadId !== undefined && threadId !== null) {
+      const threadCheck = validateThreadId(threadId);
+      if (!threadCheck.ok) {
+        return threadCheck;
+      }
+      const mappedId = this.threadToAgent.get(threadCheck.threadId);
+      if (mappedId) {
+        agent = this.agents.get(mappedId) || null;
+      }
+    }
+
     if (!agent) {
+      if (threadId !== undefined && threadId !== null) {
+        return this.spawnAgent({
+          threadId,
+          prompt,
+          cwd,
+          model,
+          mode,
+          reasoningEffort: effort ?? reasoningEffort,
+          files,
+          images,
+          outputSchema,
+        });
+      }
       return { ok: false, errorCode: 'AGENT_NOT_FOUND', error: `Unknown agentId: ${agentId}` };
     }
     if (agent.state === 'closed') {
-      return { ok: false, errorCode: 'AGENT_CLOSED', error: `Agent "${agentId}" is closed.` };
+      if (threadId && !agent.ephemeral) {
+        return this.spawnAgent({
+          threadId: agent.threadId,
+          prompt,
+          cwd: cwd || agent.cwd,
+          model: model || agent.model,
+          mode: mode || agent.mode,
+          reasoningEffort: effort ?? reasoningEffort ?? agent.reasoningEffort,
+          files,
+          images,
+          outputSchema,
+        });
+      }
+      return { ok: false, errorCode: 'AGENT_CLOSED', error: `Agent "${agent.agentId}" is closed.` };
     }
     if (agent.state === 'waiting_input' && agent.pendingUserInput) {
       return this._answerPendingUserInput(agent, { prompt, answers });
@@ -704,11 +1057,42 @@ export class GptAgentManager extends EventEmitter {
       return {
         ok: false,
         errorCode: 'AGENT_BUSY',
-        error: `Agent "${agentId}" already has turn "${agent.activeTurnId}" running. Use gpt_steer or gpt_interrupt first.`,
+        error: `Agent "${agent.agentId}" already has turn "${agent.activeTurnId}" running. Use gpt_steer or gpt_interrupt first.`,
       };
     }
     if (typeof prompt !== 'string' || !prompt.trim()) {
       return { ok: false, errorCode: 'INVALID_PROMPT', error: 'prompt must be a non-empty string.' };
+    }
+
+    const nextMode = mode !== undefined && mode !== null ? mode : agent.mode;
+    const nextModel = model !== undefined && model !== null ? model : agent.model;
+    const effectiveEffort = effort ?? reasoningEffort ?? agent.reasoningEffort;
+
+    const client = this._ensureClient();
+    await client.ensureReady();
+    if (!this.cachedModels) {
+      try {
+        this.cachedModels = await client.listModels({ includeHidden: true });
+      } catch {
+        this.cachedModels = [];
+      }
+    }
+
+    const effortCheck = selectModelAndEffort({
+      model: nextModel,
+      profile: agent.profile,
+      reasoningEffort: effectiveEffort,
+      mode: nextMode,
+      liveModels: this.cachedModels,
+      env: this.env,
+    });
+    if (!effortCheck.ok) {
+      return effortCheck;
+    }
+
+    const busyErr = this._checkWorkspaceBusy(agent.cwd, effortCheck.mode, agent.agentId);
+    if (busyErr) {
+      return busyErr;
     }
 
     let input;
@@ -718,28 +1102,50 @@ export class GptAgentManager extends EventEmitter {
       return { ok: false, errorCode: 'INVALID_ATTACHMENT', error: err.message };
     }
 
-    const effectiveEffort = effort || agent.reasoningEffort;
-    const effortCheck = selectModelAndEffort({
-      model: agent.model,
-      profile: agent.profile,
-      reasoningEffort: effectiveEffort,
-      mode: agent.mode,
-      liveModels: this.cachedModels,
-      env: this.env,
-    });
-    if (!effortCheck.ok) {
-      return effortCheck;
+    if (agent.clientGeneration !== client.getGeneration()) {
+      if (agent.ephemeral) {
+        return {
+          ok: false,
+          errorCode: 'EPHEMERAL_THREAD_LOST',
+          error: `Thread "${agent.threadId}" was ephemeral and cannot be resumed after app-server restart.`,
+        };
+      }
+      try {
+        await client.resumeThread({
+          threadId: agent.threadId,
+          cwd: agent.cwd,
+          model: effortCheck.model,
+          sandbox: effortCheck.sandbox,
+          approvalPolicy: 'never',
+          excludeTurns: true,
+        });
+      } catch (err) {
+        return {
+          ok: false,
+          errorCode: 'THREAD_RESUME_FAILED',
+          error: err.message,
+          agentId: agent.agentId,
+          threadId: agent.threadId,
+        };
+      }
+      agent.clientGeneration = client.getGeneration();
     }
 
-    const client = this._ensureClient();
+    const modeChanged = effortCheck.mode !== agent.mode;
+    const modelChanged = effortCheck.model !== agent.model;
     const turnRes = await client.startTurn({
       threadId: agent.threadId,
       input,
       effort: effortCheck.reasoningEffort,
       outputSchema,
+      sandboxPolicy: modeChanged ? TURN_SANDBOX_POLICY_BY_MODE[effortCheck.mode] : null,
+      model: modelChanged ? effortCheck.model : null,
     });
 
     agent.state = 'running';
+    agent.mode = effortCheck.mode;
+    agent.sandbox = effortCheck.sandbox;
+    agent.model = effortCheck.model;
     agent.reasoningEffort = effortCheck.reasoningEffort;
     const turnId = turnRes?.turn?.id || null;
     if (turnId) {
@@ -764,10 +1170,13 @@ export class GptAgentManager extends EventEmitter {
 
     return {
       ok: true,
-      agentId,
+      agentId: agent.agentId,
       threadId: agent.threadId,
       turnId: agent.activeTurnId || agent.lastTurnId,
       state: agent.state,
+      mode: agent.mode,
+      model: agent.model,
+      reasoningEffort: agent.reasoningEffort,
       cursor: this.globalSeq,
     };
   }
@@ -828,6 +1237,9 @@ export class GptAgentManager extends EventEmitter {
           cwd: a.cwd,
           mode: a.mode,
           model: a.model,
+          reasoningEffort: a.reasoningEffort,
+          ephemeral: a.ephemeral,
+          threadId: a.threadId,
           turnId: a.activeTurnId || a.lastTurnId,
           lastMessagePreview: a.lastMessagePreview,
           pendingQuestions: a.pendingUserInput?.questions || null,
@@ -905,6 +1317,7 @@ export class GptAgentManager extends EventEmitter {
       reasoningEffort: agent.reasoningEffort,
       cwd: agent.cwd,
       mode: agent.mode,
+      ephemeral: agent.ephemeral,
       ...page,
       structured: {
         plan: turn?.plan || null,
@@ -929,6 +1342,7 @@ export class GptAgentManager extends EventEmitter {
         mode: a.mode,
         model: a.model,
         reasoningEffort: a.reasoningEffort,
+        ephemeral: a.ephemeral,
         threadId: a.threadId,
         activeTurnId: a.activeTurnId,
         lastTurnId: a.lastTurnId,
