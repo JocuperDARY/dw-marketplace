@@ -49,6 +49,34 @@ export function normalizeMode(rawMode) {
   return Object.hasOwn(MODE_ALIASES, lower) ? MODE_ALIASES[lower] : null;
 }
 
+/**
+ * Convert a Codex `SandboxMode` string or `SandboxPolicy` object to `'ro' | 'rw' | 'full'`.
+ * @param {string | { type?: string } | null | undefined} sandboxField
+ * @returns {'ro' | 'rw' | 'full' | null}
+ */
+export function sandboxPolicyToMode(sandboxField) {
+  if (!sandboxField) return null;
+  if (typeof sandboxField === 'string') {
+    return normalizeMode(sandboxField);
+  }
+  if (typeof sandboxField === 'object' && typeof sandboxField.type === 'string') {
+    switch (sandboxField.type) {
+      case 'readOnly':
+      case 'read-only':
+        return 'ro';
+      case 'workspaceWrite':
+      case 'workspace-write':
+        return 'rw';
+      case 'dangerFullAccess':
+      case 'danger-full-access':
+        return 'full';
+      default:
+        return null;
+    }
+  }
+  return null;
+}
+
 const MODEL_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 const EFFORT_REGEX = /^[A-Za-z][A-Za-z0-9_-]{0,31}$/;
 const THREAD_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/;
@@ -128,6 +156,31 @@ export function validateThreadId(rawThreadId) {
     };
   }
   return { ok: true, threadId: trimmed };
+}
+
+/**
+ * Validate Codex turnId syntax before I/O.
+ * @param {string} rawTurnId
+ * @param {string} [label]
+ * @returns {{ ok: true, turnId: string } | { ok: false, errorCode: string, error: string }}
+ */
+export function validateTurnId(rawTurnId, label = 'turnId') {
+  if (typeof rawTurnId !== 'string') {
+    return {
+      ok: false,
+      errorCode: 'INVALID_TURN_ID',
+      error: `${label} must be a non-empty string.`,
+    };
+  }
+  const trimmed = rawTurnId.trim();
+  if (!trimmed || rawTurnId.includes('\0') || trimmed.startsWith('-') || !THREAD_ID_REGEX.test(trimmed)) {
+    return {
+      ok: false,
+      errorCode: 'INVALID_TURN_ID',
+      error: `Invalid ${label} "${rawTurnId}".`,
+    };
+  }
+  return { ok: true, turnId: trimmed };
 }
 
 /**

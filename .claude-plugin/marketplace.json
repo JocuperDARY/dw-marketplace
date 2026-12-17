@@ -28,7 +28,7 @@
       "name": "gpt-bridge",
       "source": "./plugins/gpt-bridge",
       "description": "通过官方 Codex app-server 协议在 Antigravity、Claude Code 与 Codex 中运行可持续 GPT 子智能体（支持并发等待、运行中 steer、多轮 followup、Swarm 写域隔离及同步兼容工具 gpt）。",
-      "version": "4.1.0",
+      "version": "4.2.0",
       "author": {
         "name": "JocuperDARY"
       },

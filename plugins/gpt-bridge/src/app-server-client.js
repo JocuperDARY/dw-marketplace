@@ -378,6 +378,33 @@ export class AppServerClient {
     return this.request('thread/resume', params);
   }
 
+  async forkThread({
+    threadId,
+    cwd = null,
+    model = null,
+    sandbox = null,
+    approvalPolicy = 'never',
+    developerInstructions = null,
+    ephemeral = false,
+    excludeTurns = true,
+    lastTurnId = null,
+    beforeTurnId = null,
+  }) {
+    const params = {
+      threadId,
+      approvalPolicy,
+      ephemeral: Boolean(ephemeral),
+      excludeTurns: Boolean(excludeTurns),
+    };
+    if (cwd) params.cwd = cwd;
+    if (model) params.model = model;
+    if (sandbox) params.sandbox = sandbox;
+    if (developerInstructions) params.developerInstructions = developerInstructions;
+    if (lastTurnId) params.lastTurnId = lastTurnId;
+    if (beforeTurnId) params.beforeTurnId = beforeTurnId;
+    return this.request('thread/fork', params);
+  }
+
   async startTurn({ threadId, input, effort = null, outputSchema = null, sandboxPolicy = null, model = null, cwd = null }) {
     const params = {
       threadId,

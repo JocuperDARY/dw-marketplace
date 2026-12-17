@@ -7,10 +7,13 @@ import {
   TURN_SANDBOX_POLICY_BY_MODE,
   filterModels,
   getProfiles,
+  sandboxPolicyToMode,
   selectModelAndEffort,
   validateThreadId,
+  validateTurnId,
 } from './model-policy.js';
 import { pathsOverlap, resolveProjectFilePath, resolveScopedPath, validateWorkspaceCwd } from './path-policy.js';
+import { TaskStore, validateTaskKey } from './task-store.js';
 
 const ACTIVE_AGENT_STATES = new Set(['running', 'waiting_input']);
 const TERMINAL_TURN_STATES = new Set(['completed', 'interrupted', 'failed', 'waiting_input', 'closed']);
@@ -129,8 +132,43 @@ export class GptAgentManager extends EventEmitter {
     this.agents = new Map();
     this.threadToAgent = new Map();
     this.requestIdIndex = new Map();
+    this.taskStore = options.taskStore || new TaskStore({ env: this.env });
     this.globalSeq = 0;
     this.cachedModels = null;
+  }
+
+  _persistTaskBinding(agent) {
+    if (!agent?.taskKey || agent.ephemeral) return;
+    this.taskStore.upsert({
+      taskKey: agent.taskKey,
+      threadId: agent.threadId,
+      parentThreadId: agent.parentThreadId || null,
+      forkedFromTaskKey: agent.forkedFromTaskKey || null,
+      role: agent.role,
+      cwd: agent.cwd,
+      model: agent.model,
+      mode: agent.mode,
+      reasoningEffort: agent.reasoningEffort,
+    });
+  }
+
+  _findInMemoryAgentByTaskKey(taskKey) {
+    let best = null;
+    for (const candidate of this.agents.values()) {
+      if (candidate.taskKey !== taskKey) continue;
+      if (!best) {
+        best = candidate;
+        continue;
+      }
+      const candidateActive = candidate.state !== 'closed';
+      const bestActive = best.state !== 'closed';
+      if (candidateActive && !bestActive) {
+        best = candidate;
+      } else if (candidateActive === bestActive && String(candidate.updatedAt).localeCompare(String(best.updatedAt)) > 0) {
+        best = candidate;
+      }
+    }
+    return best;
   }
 
   _ensureClient() {
@@ -432,12 +470,23 @@ export class GptAgentManager extends EventEmitter {
       profilePresets: Object.fromEntries(
         Object.entries(resolvedProfiles).map(([k, v]) => [k, v.ok ? { model: v.model, effort: v.reasoningEffort, sandbox: v.sandbox } : { error: v.error }]),
       ),
+      taskStore: {
+        path: this.taskStore.storePath,
+        savedTaskCount: this.taskStore.list().length,
+      },
+      capabilities: {
+        dynamicReasoningEfforts: true,
+        persistentThreads: true,
+        threadResume: true,
+        threadFork: true,
+        taskKeyStore: true,
+      },
       activeAgents: [...this.agents.values()].filter((a) => ACTIVE_AGENT_STATES.has(a.state)).length,
     };
   }
 
   /**
-   * Spawn a persistent GPT subagent bound to a workspace `cwd` (or resume a persisted `threadId`)
+   * Spawn a persistent GPT subagent bound to a workspace `cwd` (or resume a persisted `threadId` / `taskKey`)
    * and start its turn.
    */
   async spawnAgent(params = {}) {
@@ -453,6 +502,8 @@ export class GptAgentManager extends EventEmitter {
       ephemeral = false,
       threadId,
       resumeThreadId,
+      taskKey,
+      resetTask = false,
       files = [],
       images = [],
       developerInstructions,
@@ -467,8 +518,11 @@ export class GptAgentManager extends EventEmitter {
           ok: true,
           deduplicated: true,
           resumed: Boolean(existing.resumed),
+          forked: Boolean(existing.forked),
           agentId: existing.agentId,
           threadId: existing.threadId,
+          parentThreadId: existing.parentThreadId || null,
+          taskKey: existing.taskKey || null,
           turnId: existing.activeTurnId || existing.lastTurnId,
           state: existing.state,
           cwd: existing.cwd,
@@ -484,6 +538,25 @@ export class GptAgentManager extends EventEmitter {
     if (params.ephemeral !== undefined && typeof params.ephemeral !== 'boolean') {
       return { ok: false, errorCode: 'INVALID_EPHEMERAL', error: 'ephemeral must be a boolean.' };
     }
+    if (params.resetTask !== undefined && typeof params.resetTask !== 'boolean') {
+      return { ok: false, errorCode: 'INVALID_PARAM', error: 'resetTask must be a boolean.' };
+    }
+
+    let validTaskKey = null;
+    if (taskKey !== undefined && taskKey !== null) {
+      const taskCheck = validateTaskKey(taskKey);
+      if (!taskCheck.ok) {
+        return taskCheck;
+      }
+      validTaskKey = taskCheck.taskKey;
+      if (params.ephemeral === true) {
+        return {
+          ok: false,
+          errorCode: 'INVALID_EPHEMERAL',
+          error: 'Cannot set ephemeral=true when using persistent taskKey.',
+        };
+      }
+    }
 
     const selectedProfile = profile === undefined || profile === null ? 'balanced' : profile;
     const rawThreadId = threadId ?? resumeThreadId;
@@ -491,6 +564,8 @@ export class GptAgentManager extends EventEmitter {
     if (rawThreadId !== undefined && rawThreadId !== null) {
       return this._resumeExistingThread({
         rawThreadId,
+        taskKey: validTaskKey,
+        savedTask: validTaskKey ? this.taskStore.get(validTaskKey) : null,
         requestId,
         role,
         prompt,
@@ -499,6 +574,7 @@ export class GptAgentManager extends EventEmitter {
         rawProfileProvided: profile !== undefined && profile !== null,
         model,
         mode,
+        hasExplicitMode: mode !== undefined && mode !== null,
         reasoningEffort,
         explicitEphemeral: params.ephemeral,
         files,
@@ -506,6 +582,34 @@ export class GptAgentManager extends EventEmitter {
         developerInstructions,
         outputSchema,
       });
+    }
+
+    if (validTaskKey && !resetTask) {
+      const inMemByTask = this._findInMemoryAgentByTaskKey(validTaskKey);
+      const savedTask = this.taskStore.get(validTaskKey);
+      const savedThreadId = inMemByTask?.threadId || savedTask?.threadId || null;
+      if (savedThreadId) {
+        return this._resumeExistingThread({
+          rawThreadId: savedThreadId,
+          taskKey: validTaskKey,
+          savedTask: savedTask || inMemByTask,
+          requestId,
+          role: params.role || savedTask?.role || inMemByTask?.role || 'gpt-worker',
+          prompt,
+          cwd,
+          profile: selectedProfile,
+          rawProfileProvided: profile !== undefined && profile !== null,
+          model,
+          mode,
+          hasExplicitMode: mode !== undefined && mode !== null,
+          reasoningEffort,
+          explicitEphemeral: params.ephemeral,
+          files,
+          images,
+          developerInstructions,
+          outputSchema,
+        });
+      }
     }
 
     if (typeof prompt !== 'string' || !prompt.trim()) {
@@ -592,6 +696,10 @@ export class GptAgentManager extends EventEmitter {
       reasoningEffort: resolved.reasoningEffort,
       ephemeral: Boolean(ephemeral),
       resumed: false,
+      forked: false,
+      taskKey: validTaskKey || null,
+      parentThreadId: null,
+      forkedFromTaskKey: null,
       clientGeneration: client.getGeneration(),
       threadId: newThreadId,
       state: 'running',
@@ -612,6 +720,7 @@ export class GptAgentManager extends EventEmitter {
     if (requestId) {
       this.requestIdIndex.set(requestId, agentId);
     }
+    this._persistTaskBinding(agent);
     this._recordEvent(agent, 'agent_spawned', `Spawned ${role} (${resolved.model}, ${resolved.sandbox}, ephemeral=${agent.ephemeral}) in ${cwdCheck.cwd}`);
 
     return this._startInitialOrResumedTurn({
@@ -621,11 +730,14 @@ export class GptAgentManager extends EventEmitter {
       effort: resolved.reasoningEffort,
       outputSchema,
       resumed: false,
+      forked: false,
     });
   }
 
   async _resumeExistingThread({
     rawThreadId,
+    taskKey = null,
+    savedTask = null,
     requestId,
     role,
     prompt,
@@ -634,6 +746,7 @@ export class GptAgentManager extends EventEmitter {
     rawProfileProvided,
     model,
     mode,
+    hasExplicitMode = false,
     reasoningEffort,
     explicitEphemeral,
     files,
@@ -694,8 +807,9 @@ export class GptAgentManager extends EventEmitter {
       return precheck;
     }
 
-    if (cwdCheck) {
-      const busyErr = this._checkWorkspaceBusy(cwdCheck.cwd, precheck.mode, existingAgent?.agentId);
+    if (cwdCheck && (hasExplicitMode || savedTask?.mode)) {
+      const earlyMode = hasExplicitMode ? precheck.mode : savedTask.mode;
+      const busyErr = this._checkWorkspaceBusy(cwdCheck.cwd, earlyMode, existingAgent?.agentId);
       if (busyErr) {
         return busyErr;
       }
@@ -732,48 +846,55 @@ export class GptAgentManager extends EventEmitter {
         threadId: validThreadId,
         cwd: cwdCheck?.cwd || null,
         model: explicitResolved ? explicitResolved.model : null,
-        sandbox: precheck.sandbox,
+        sandbox: hasExplicitMode ? precheck.sandbox : null,
         approvalPolicy: 'never',
         developerInstructions: developerInstructions || null,
         excludeTurns: true,
       });
     } catch (err) {
+      const resetHint = taskKey ? ` Pass resetTask=true to start a fresh thread for taskKey "${taskKey}".` : '';
       return {
         ok: false,
         errorCode: 'THREAD_RESUME_FAILED',
-        error: err.message,
+        error: `${err.message}${resetHint}`,
         threadId: validThreadId,
+        ...(taskKey ? { taskKey } : {}),
       };
     }
 
-    const finalCwdRaw = cwdCheck?.cwd || resumeRes?.cwd || resumeRes?.thread?.cwd || process.cwd();
+    const finalCwdRaw = cwdCheck?.cwd || resumeRes?.cwd || resumeRes?.thread?.cwd || savedTask?.cwd || existingAgent?.cwd || process.cwd();
     const finalCwdCheck = validateWorkspaceCwd(finalCwdRaw);
     if (!finalCwdCheck.ok) {
       return finalCwdCheck;
     }
 
-    const busyErr = this._checkWorkspaceBusy(finalCwdCheck.cwd, precheck.mode, existingAgent?.agentId);
-    if (busyErr) {
-      return busyErr;
-    }
-
+    const resolvedModeInput = hasExplicitMode
+      ? mode
+      : (sandboxPolicyToMode(resumeRes?.sandbox) || savedTask?.mode || existingAgent?.mode || 'rw');
     const effectiveModelInput = hasExplicitModelOrProfile
       ? (model ?? undefined)
-      : (resumeRes?.model || resumeRes?.thread?.model || undefined);
+      : (resumeRes?.model || resumeRes?.thread?.model || savedTask?.model || existingAgent?.model || undefined);
     const effectiveEffortInput = reasoningEffort
       ?? resumeRes?.reasoningEffort
       ?? resumeRes?.thread?.reasoningEffort
+      ?? savedTask?.reasoningEffort
+      ?? existingAgent?.reasoningEffort
       ?? undefined;
     const resolved = selectModelAndEffort({
       model: effectiveModelInput,
       profile,
       reasoningEffort: effectiveEffortInput,
-      mode,
+      mode: resolvedModeInput,
       liveModels: this.cachedModels,
       env: this.env,
     });
     if (!resolved.ok) {
       return resolved;
+    }
+
+    const busyErr = this._checkWorkspaceBusy(finalCwdCheck.cwd, resolved.mode, existingAgent?.agentId);
+    if (busyErr) {
+      return busyErr;
     }
 
     let input = null;
@@ -786,6 +907,7 @@ export class GptAgentManager extends EventEmitter {
     }
 
     const resolvedThreadId = resumeRes?.thread?.id || validThreadId;
+    const effectiveTaskKey = taskKey || existingAgent?.taskKey || null;
     let agent = existingAgent;
     if (agent) {
       agent.requestId = requestId || agent.requestId;
@@ -798,6 +920,7 @@ export class GptAgentManager extends EventEmitter {
       agent.reasoningEffort = resolved.reasoningEffort;
       agent.ephemeral = false;
       agent.resumed = true;
+      agent.taskKey = effectiveTaskKey;
       agent.clientGeneration = client.getGeneration();
       agent.threadId = resolvedThreadId;
       agent.activeTurnId = null;
@@ -819,6 +942,10 @@ export class GptAgentManager extends EventEmitter {
         reasoningEffort: resolved.reasoningEffort,
         ephemeral: false,
         resumed: true,
+        forked: false,
+        taskKey: effectiveTaskKey,
+        parentThreadId: savedTask?.parentThreadId || null,
+        forkedFromTaskKey: savedTask?.forkedFromTaskKey || null,
         clientGeneration: client.getGeneration(),
         threadId: resolvedThreadId,
         state: hasPrompt ? 'running' : 'completed',
@@ -840,6 +967,7 @@ export class GptAgentManager extends EventEmitter {
     if (requestId) {
       this.requestIdIndex.set(requestId, agent.agentId);
     }
+    this._persistTaskBinding(agent);
     this._recordEvent(agent, 'agent_resumed', `Resumed thread ${resolvedThreadId} (${resolved.model}, ${resolved.sandbox}) in ${finalCwdCheck.cwd}`);
 
     if (!hasPrompt) {
@@ -847,8 +975,11 @@ export class GptAgentManager extends EventEmitter {
         ok: true,
         deduplicated: false,
         resumed: true,
+        forked: Boolean(agent.forked),
         agentId: agent.agentId,
         threadId: agent.threadId,
+        parentThreadId: agent.parentThreadId || null,
+        taskKey: agent.taskKey || null,
         turnId: agent.lastTurnId,
         state: 'completed',
         cwd: agent.cwd,
@@ -867,10 +998,399 @@ export class GptAgentManager extends EventEmitter {
       effort: resolved.reasoningEffort,
       outputSchema,
       resumed: true,
+      forked: Boolean(agent.forked),
     });
   }
 
-  async _startInitialOrResumedTurn({ agent, client, input, effort, outputSchema, resumed }) {
+  /**
+   * Fork an existing persisted GPT thread via `thread/fork`, inheriting full history and
+   * prompt-cache prefix into an independent child branch.
+   */
+  async forkAgent(params = {}) {
+    const {
+      requestId,
+      sourceAgentId,
+      sourceThreadId,
+      threadId,
+      sourceTaskKey,
+      taskKey,
+      resetTask = false,
+      role,
+      prompt,
+      cwd,
+      profile,
+      model,
+      mode,
+      reasoningEffort,
+      ephemeral = false,
+      lastTurnId,
+      beforeTurnId,
+      files = [],
+      images = [],
+      developerInstructions,
+      outputSchema,
+    } = params;
+
+    if (requestId && this.requestIdIndex.has(requestId)) {
+      const existingId = this.requestIdIndex.get(requestId);
+      const existing = this.agents.get(existingId);
+      if (existing) {
+        return {
+          ok: true,
+          deduplicated: true,
+          resumed: Boolean(existing.resumed),
+          forked: Boolean(existing.forked),
+          agentId: existing.agentId,
+          threadId: existing.threadId,
+          parentThreadId: existing.parentThreadId || null,
+          sourceTaskKey: existing.forkedFromTaskKey || null,
+          taskKey: existing.taskKey || null,
+          turnId: existing.activeTurnId || existing.lastTurnId,
+          state: existing.state,
+          cwd: existing.cwd,
+          mode: existing.mode,
+          model: existing.model,
+          reasoningEffort: existing.reasoningEffort,
+          ephemeral: existing.ephemeral,
+          cursor: this.globalSeq,
+        };
+      }
+    }
+
+    if (params.ephemeral !== undefined && typeof params.ephemeral !== 'boolean') {
+      return { ok: false, errorCode: 'INVALID_EPHEMERAL', error: 'ephemeral must be a boolean.' };
+    }
+    if (params.resetTask !== undefined && typeof params.resetTask !== 'boolean') {
+      return { ok: false, errorCode: 'INVALID_PARAM', error: 'resetTask must be a boolean.' };
+    }
+
+    let validTaskKey = null;
+    if (taskKey !== undefined && taskKey !== null) {
+      const taskCheck = validateTaskKey(taskKey);
+      if (!taskCheck.ok) {
+        return taskCheck;
+      }
+      validTaskKey = taskCheck.taskKey;
+      if (params.ephemeral === true) {
+        return {
+          ok: false,
+          errorCode: 'INVALID_EPHEMERAL',
+          error: 'Cannot set ephemeral=true when using persistent taskKey.',
+        };
+      }
+    }
+
+    if (lastTurnId !== undefined && lastTurnId !== null && beforeTurnId !== undefined && beforeTurnId !== null) {
+      return {
+        ok: false,
+        errorCode: 'INVALID_FORK_RANGE',
+        error: 'lastTurnId and beforeTurnId cannot be combined.',
+      };
+    }
+
+    let validLastTurnId = null;
+    if (lastTurnId !== undefined && lastTurnId !== null) {
+      const check = validateTurnId(lastTurnId, 'lastTurnId');
+      if (!check.ok) return check;
+      validLastTurnId = check.turnId;
+    }
+
+    let validBeforeTurnId = null;
+    if (beforeTurnId !== undefined && beforeTurnId !== null) {
+      const check = validateTurnId(beforeTurnId, 'beforeTurnId');
+      if (!check.ok) return check;
+      validBeforeTurnId = check.turnId;
+    }
+
+    const rawSourceThreadId = sourceThreadId ?? threadId;
+    let sourceAgent = null;
+    let savedSourceTask = null;
+    let resolvedSourceThreadId = null;
+    let resolvedSourceTaskKey = null;
+
+    if (sourceAgentId !== undefined && sourceAgentId !== null) {
+      sourceAgent = this.agents.get(sourceAgentId) || null;
+      if (!sourceAgent) {
+        return { ok: false, errorCode: 'AGENT_NOT_FOUND', error: `Unknown sourceAgentId: ${sourceAgentId}` };
+      }
+      resolvedSourceThreadId = sourceAgent.threadId;
+      resolvedSourceTaskKey = sourceAgent.taskKey || null;
+    } else if (rawSourceThreadId !== undefined && rawSourceThreadId !== null) {
+      const threadCheck = validateThreadId(rawSourceThreadId);
+      if (!threadCheck.ok) {
+        return threadCheck;
+      }
+      resolvedSourceThreadId = threadCheck.threadId;
+      const mappedId = this.threadToAgent.get(resolvedSourceThreadId);
+      if (mappedId) {
+        sourceAgent = this.agents.get(mappedId) || null;
+      }
+      if (sourceAgent?.taskKey) {
+        savedSourceTask = this.taskStore.get(sourceAgent.taskKey);
+        resolvedSourceTaskKey = sourceAgent.taskKey;
+      }
+    } else if (sourceTaskKey !== undefined && sourceTaskKey !== null) {
+      const srcTaskCheck = validateTaskKey(sourceTaskKey);
+      if (!srcTaskCheck.ok) {
+        return srcTaskCheck;
+      }
+      resolvedSourceTaskKey = srcTaskCheck.taskKey;
+      sourceAgent = this._findInMemoryAgentByTaskKey(resolvedSourceTaskKey);
+      savedSourceTask = this.taskStore.get(resolvedSourceTaskKey);
+      resolvedSourceThreadId = sourceAgent?.threadId || savedSourceTask?.threadId || null;
+      if (!resolvedSourceThreadId) {
+        return {
+          ok: false,
+          errorCode: 'TASK_NOT_FOUND',
+          error: `No saved thread found for sourceTaskKey "${resolvedSourceTaskKey}".`,
+        };
+      }
+    } else {
+      return {
+        ok: false,
+        errorCode: 'MISSING_SOURCE',
+        error: 'One of sourceAgentId, sourceThreadId, or sourceTaskKey is required.',
+      };
+    }
+
+    if (sourceAgent?.ephemeral === true) {
+      return {
+        ok: false,
+        errorCode: 'EPHEMERAL_SOURCE_THREAD',
+        error: 'Cannot fork an ephemeral thread; spawn the source thread with ephemeral=false first.',
+      };
+    }
+
+    if (sourceAgent && ACTIVE_AGENT_STATES.has(sourceAgent.state) && !validBeforeTurnId) {
+      return {
+        ok: false,
+        errorCode: 'SOURCE_THREAD_BUSY',
+        error: `Source agent "${sourceAgent.agentId}" is currently ${sourceAgent.state}. Wait for completion or interrupt before forking (or specify beforeTurnId).`,
+      };
+    }
+
+    if (validTaskKey && resolvedSourceTaskKey && validTaskKey === resolvedSourceTaskKey && !resetTask) {
+      return {
+        ok: false,
+        errorCode: 'INVALID_TASK_KEY',
+        error: `Fork taskKey "${validTaskKey}" matches sourceTaskKey. Choose a distinct taskKey or set resetTask=true to reassign it.`,
+      };
+    }
+
+    const hasPrompt = prompt !== undefined && prompt !== null;
+    if (hasPrompt && (typeof prompt !== 'string' || !prompt.trim())) {
+      return { ok: false, errorCode: 'INVALID_PROMPT', error: 'prompt must be a non-empty string when provided.' };
+    }
+
+    let cwdCheck = null;
+    if (cwd !== undefined && cwd !== null) {
+      cwdCheck = validateWorkspaceCwd(cwd);
+      if (!cwdCheck.ok) {
+        return cwdCheck;
+      }
+    }
+
+    const selectedProfile = profile === undefined || profile === null ? 'balanced' : profile;
+    const hasExplicitModelOrProfile = (model !== undefined && model !== null) || (profile !== undefined && profile !== null);
+    const hasExplicitMode = mode !== undefined && mode !== null;
+
+    const precheck = selectModelAndEffort({
+      model,
+      profile: selectedProfile,
+      reasoningEffort,
+      mode,
+      liveModels: null,
+      strictEffortWhenUnverified: false,
+      env: this.env,
+    });
+    if (!precheck.ok) {
+      return precheck;
+    }
+
+    if (cwdCheck && hasExplicitMode) {
+      const busyErr = this._checkWorkspaceBusy(cwdCheck.cwd, precheck.mode);
+      if (busyErr) {
+        return busyErr;
+      }
+    }
+
+    const client = this._ensureClient();
+    await client.ensureReady();
+    if (!this.cachedModels) {
+      try {
+        this.cachedModels = await client.listModels({ includeHidden: true });
+      } catch {
+        this.cachedModels = [];
+      }
+    }
+
+    let explicitResolved = null;
+    if (hasExplicitModelOrProfile) {
+      explicitResolved = selectModelAndEffort({
+        model,
+        profile: selectedProfile,
+        reasoningEffort,
+        mode,
+        liveModels: this.cachedModels,
+        env: this.env,
+      });
+      if (!explicitResolved.ok) {
+        return explicitResolved;
+      }
+    }
+
+    let forkRes;
+    try {
+      forkRes = await client.forkThread({
+        threadId: resolvedSourceThreadId,
+        cwd: cwdCheck?.cwd || null,
+        model: explicitResolved ? explicitResolved.model : null,
+        sandbox: hasExplicitMode ? precheck.sandbox : null,
+        approvalPolicy: 'never',
+        developerInstructions: developerInstructions || null,
+        ephemeral: Boolean(ephemeral),
+        excludeTurns: true,
+        lastTurnId: validLastTurnId,
+        beforeTurnId: validBeforeTurnId,
+      });
+    } catch (err) {
+      return {
+        ok: false,
+        errorCode: 'THREAD_FORK_FAILED',
+        error: err.message,
+        parentThreadId: resolvedSourceThreadId,
+      };
+    }
+
+    const forkedThreadId = forkRes?.thread?.id;
+    if (!forkedThreadId) {
+      return {
+        ok: false,
+        errorCode: 'THREAD_FORK_FAILED',
+        error: 'codex app-server did not return forked thread.id.',
+        parentThreadId: resolvedSourceThreadId,
+      };
+    }
+
+    const finalCwdRaw = cwdCheck?.cwd || forkRes?.cwd || forkRes?.thread?.cwd || sourceAgent?.cwd || savedSourceTask?.cwd || process.cwd();
+    const finalCwdCheck = validateWorkspaceCwd(finalCwdRaw);
+    if (!finalCwdCheck.ok) {
+      return finalCwdCheck;
+    }
+
+    const resolvedModeInput = hasExplicitMode
+      ? mode
+      : (sandboxPolicyToMode(forkRes?.sandbox) || sourceAgent?.mode || savedSourceTask?.mode || 'rw');
+    const effectiveModelInput = hasExplicitModelOrProfile
+      ? (model ?? undefined)
+      : (forkRes?.model || forkRes?.thread?.model || sourceAgent?.model || savedSourceTask?.model || undefined);
+    const effectiveEffortInput = reasoningEffort
+      ?? forkRes?.reasoningEffort
+      ?? forkRes?.thread?.reasoningEffort
+      ?? sourceAgent?.reasoningEffort
+      ?? savedSourceTask?.reasoningEffort
+      ?? undefined;
+    const resolved = selectModelAndEffort({
+      model: effectiveModelInput,
+      profile: selectedProfile,
+      reasoningEffort: effectiveEffortInput,
+      mode: resolvedModeInput,
+      liveModels: this.cachedModels,
+      env: this.env,
+    });
+    if (!resolved.ok) {
+      return resolved;
+    }
+
+    const busyErr = this._checkWorkspaceBusy(finalCwdCheck.cwd, resolved.mode);
+    if (busyErr) {
+      return busyErr;
+    }
+
+    let input = null;
+    if (hasPrompt) {
+      try {
+        input = buildContextUserInput({ prompt, cwd: finalCwdCheck.cwd, files, images });
+      } catch (err) {
+        return { ok: false, errorCode: 'INVALID_ATTACHMENT', error: err.message };
+      }
+    }
+
+    const agentId = `gpt_${randomUUID().slice(0, 8)}`;
+    const agentRole = role || (sourceAgent?.role ? `${sourceAgent.role}-fork` : 'gpt-fork');
+    const agent = {
+      agentId,
+      requestId: requestId || null,
+      role: agentRole,
+      cwd: finalCwdCheck.cwd,
+      mode: resolved.mode,
+      sandbox: resolved.sandbox,
+      model: resolved.model,
+      profile: resolved.profile,
+      reasoningEffort: resolved.reasoningEffort,
+      ephemeral: Boolean(ephemeral),
+      resumed: false,
+      forked: true,
+      taskKey: validTaskKey || null,
+      parentThreadId: resolvedSourceThreadId,
+      forkedFromTaskKey: resolvedSourceTaskKey || null,
+      clientGeneration: client.getGeneration(),
+      threadId: forkedThreadId,
+      state: hasPrompt ? 'running' : 'completed',
+      activeTurnId: null,
+      lastTurnId: null,
+      turns: new Map(),
+      events: [],
+      pendingUserInput: null,
+      lastMessagePreview: '',
+      lastError: null,
+      tokenUsage: null,
+      createdAt: nowIso(),
+      updatedAt: nowIso(),
+    };
+
+    this.agents.set(agentId, agent);
+    this.threadToAgent.set(forkedThreadId, agentId);
+    if (requestId) {
+      this.requestIdIndex.set(requestId, agentId);
+    }
+    this._persistTaskBinding(agent);
+    this._recordEvent(agent, 'agent_forked', `Forked ${forkedThreadId} from ${resolvedSourceThreadId} (${resolved.model}, ${resolved.sandbox}) in ${finalCwdCheck.cwd}`);
+
+    if (!hasPrompt) {
+      return {
+        ok: true,
+        deduplicated: false,
+        resumed: false,
+        forked: true,
+        agentId: agent.agentId,
+        threadId: agent.threadId,
+        parentThreadId: agent.parentThreadId,
+        sourceTaskKey: agent.forkedFromTaskKey,
+        taskKey: agent.taskKey,
+        turnId: null,
+        state: 'completed',
+        cwd: agent.cwd,
+        mode: agent.mode,
+        model: agent.model,
+        reasoningEffort: agent.reasoningEffort,
+        ephemeral: agent.ephemeral,
+        cursor: this.globalSeq,
+      };
+    }
+
+    return this._startInitialOrResumedTurn({
+      agent,
+      client,
+      input,
+      effort: resolved.reasoningEffort,
+      outputSchema,
+      resumed: false,
+      forked: true,
+    });
+  }
+
+  async _startInitialOrResumedTurn({ agent, client, input, effort, outputSchema, resumed, forked = false }) {
     try {
       const turnRes = await client.startTurn({
         threadId: agent.threadId,
@@ -899,8 +1419,12 @@ export class GptAgentManager extends EventEmitter {
         ok: true,
         deduplicated: false,
         resumed,
+        forked,
         agentId: agent.agentId,
         threadId: agent.threadId,
+        parentThreadId: agent.parentThreadId || null,
+        ...(agent.forkedFromTaskKey ? { sourceTaskKey: agent.forkedFromTaskKey } : {}),
+        taskKey: agent.taskKey || null,
         turnId: agent.activeTurnId || agent.lastTurnId,
         state: agent.state,
         cwd: agent.cwd,
@@ -990,11 +1514,12 @@ export class GptAgentManager extends EventEmitter {
 
   /**
    * Continue an existing persistent agent thread with a follow-up turn (or resolve pending user input),
-   * or transparently resume a persisted `threadId` across MCP/app-server restarts.
+   * or transparently resume a persisted `threadId` / `taskKey` across MCP/app-server restarts.
    */
   async followupAgent({
     agentId,
     threadId,
+    taskKey,
     prompt,
     cwd,
     model,
@@ -1006,6 +1531,15 @@ export class GptAgentManager extends EventEmitter {
     answers,
     outputSchema,
   } = {}) {
+    let validTaskKey = null;
+    if (taskKey !== undefined && taskKey !== null) {
+      const taskCheck = validateTaskKey(taskKey);
+      if (!taskCheck.ok) {
+        return taskCheck;
+      }
+      validTaskKey = taskCheck.taskKey;
+    }
+
     let agent = agentId ? this.agents.get(agentId) : null;
     if (!agent && threadId !== undefined && threadId !== null) {
       const threadCheck = validateThreadId(threadId);
@@ -1017,11 +1551,37 @@ export class GptAgentManager extends EventEmitter {
         agent = this.agents.get(mappedId) || null;
       }
     }
+    if (!agent && validTaskKey) {
+      agent = this._findInMemoryAgentByTaskKey(validTaskKey);
+    }
 
     if (!agent) {
       if (threadId !== undefined && threadId !== null) {
         return this.spawnAgent({
           threadId,
+          ...(validTaskKey ? { taskKey: validTaskKey } : {}),
+          prompt,
+          cwd,
+          model,
+          mode,
+          reasoningEffort: effort ?? reasoningEffort,
+          files,
+          images,
+          outputSchema,
+        });
+      }
+      if (validTaskKey) {
+        const saved = this.taskStore.get(validTaskKey);
+        if (!saved?.threadId) {
+          return {
+            ok: false,
+            errorCode: 'TASK_NOT_FOUND',
+            error: `No saved thread found for taskKey "${validTaskKey}". Use gpt_spawn_agent with taskKey to create one.`,
+          };
+        }
+        return this.spawnAgent({
+          threadId: saved.threadId,
+          taskKey: validTaskKey,
           prompt,
           cwd,
           model,
@@ -1035,13 +1595,14 @@ export class GptAgentManager extends EventEmitter {
       return { ok: false, errorCode: 'AGENT_NOT_FOUND', error: `Unknown agentId: ${agentId}` };
     }
     if (agent.state === 'closed') {
-      if (threadId && !agent.ephemeral) {
+      if ((threadId || validTaskKey) && !agent.ephemeral) {
         return this.spawnAgent({
           threadId: agent.threadId,
+          ...(validTaskKey || agent.taskKey ? { taskKey: validTaskKey || agent.taskKey } : {}),
           prompt,
           cwd: cwd || agent.cwd,
           model: model || agent.model,
-          mode: mode || agent.mode,
+          ...(mode !== undefined ? { mode } : {}),
           reasoningEffort: effort ?? reasoningEffort ?? agent.reasoningEffort,
           files,
           images,
@@ -1102,6 +1663,9 @@ export class GptAgentManager extends EventEmitter {
       return { ok: false, errorCode: 'INVALID_ATTACHMENT', error: err.message };
     }
 
+    const modeChanged = effortCheck.mode !== agent.mode;
+    const modelChanged = effortCheck.model !== agent.model;
+
     if (agent.clientGeneration !== client.getGeneration()) {
       if (agent.ephemeral) {
         return {
@@ -1114,8 +1678,8 @@ export class GptAgentManager extends EventEmitter {
         await client.resumeThread({
           threadId: agent.threadId,
           cwd: agent.cwd,
-          model: effortCheck.model,
-          sandbox: effortCheck.sandbox,
+          model: modelChanged ? effortCheck.model : null,
+          sandbox: modeChanged ? effortCheck.sandbox : null,
           approvalPolicy: 'never',
           excludeTurns: true,
         });
@@ -1131,8 +1695,6 @@ export class GptAgentManager extends EventEmitter {
       agent.clientGeneration = client.getGeneration();
     }
 
-    const modeChanged = effortCheck.mode !== agent.mode;
-    const modelChanged = effortCheck.model !== agent.model;
     const turnRes = await client.startTurn({
       threadId: agent.threadId,
       input,
@@ -1147,6 +1709,10 @@ export class GptAgentManager extends EventEmitter {
     agent.sandbox = effortCheck.sandbox;
     agent.model = effortCheck.model;
     agent.reasoningEffort = effortCheck.reasoningEffort;
+    if (validTaskKey && !agent.taskKey) {
+      agent.taskKey = validTaskKey;
+    }
+    this._persistTaskBinding(agent);
     const turnId = turnRes?.turn?.id || null;
     if (turnId) {
       agent.activeTurnId = turnId;
@@ -1172,6 +1738,8 @@ export class GptAgentManager extends EventEmitter {
       ok: true,
       agentId: agent.agentId,
       threadId: agent.threadId,
+      parentThreadId: agent.parentThreadId || null,
+      taskKey: agent.taskKey || null,
       turnId: agent.activeTurnId || agent.lastTurnId,
       state: agent.state,
       mode: agent.mode,
@@ -1240,6 +1808,8 @@ export class GptAgentManager extends EventEmitter {
           reasoningEffort: a.reasoningEffort,
           ephemeral: a.ephemeral,
           threadId: a.threadId,
+          parentThreadId: a.parentThreadId || null,
+          taskKey: a.taskKey || null,
           turnId: a.activeTurnId || a.lastTurnId,
           lastMessagePreview: a.lastMessagePreview,
           pendingQuestions: a.pendingUserInput?.questions || null,
@@ -1311,6 +1881,8 @@ export class GptAgentManager extends EventEmitter {
       agentId: agent.agentId,
       role: agent.role,
       threadId: agent.threadId,
+      parentThreadId: agent.parentThreadId || null,
+      taskKey: agent.taskKey || null,
       turnId: targetTurnId,
       state: agent.state,
       model: agent.model,
@@ -1330,7 +1902,7 @@ export class GptAgentManager extends EventEmitter {
     };
   }
 
-  listAgents({ includeClosed = false } = {}) {
+  listAgents({ includeClosed = false, includeSavedTasks = true } = {}) {
     const list = [];
     for (const a of this.agents.values()) {
       if (!includeClosed && a.state === 'closed') continue;
@@ -1344,6 +1916,8 @@ export class GptAgentManager extends EventEmitter {
         reasoningEffort: a.reasoningEffort,
         ephemeral: a.ephemeral,
         threadId: a.threadId,
+        parentThreadId: a.parentThreadId || null,
+        taskKey: a.taskKey || null,
         activeTurnId: a.activeTurnId,
         lastTurnId: a.lastTurnId,
         hasPendingInput: Boolean(a.pendingUserInput),
@@ -1355,16 +1929,21 @@ export class GptAgentManager extends EventEmitter {
       ok: true,
       cursor: this.globalSeq,
       agents: list,
+      ...(includeSavedTasks ? { savedTasks: this.taskStore.list() } : {}),
     };
   }
 
-  async closeAgent({ agentId } = {}) {
+  async closeAgent({ agentId, forgetTask = false } = {}) {
     const agent = this.agents.get(agentId);
     if (!agent) {
       return { ok: false, errorCode: 'AGENT_NOT_FOUND', error: `Unknown agentId: ${agentId}` };
     }
     if (agent.state === 'closed') {
-      return { ok: true, agentId, state: 'closed', alreadyClosed: true };
+      let forgotTask = false;
+      if (forgetTask && agent.taskKey) {
+        forgotTask = this.taskStore.remove(agent.taskKey);
+      }
+      return { ok: true, agentId, state: 'closed', alreadyClosed: true, forgotTask };
     }
 
     if (agent.pendingUserInput && this.client?.isRunning()) {
@@ -1384,6 +1963,10 @@ export class GptAgentManager extends EventEmitter {
     agent.activeTurnId = null;
     agent.state = 'closed';
     this._recordEvent(agent, 'agent_closed', 'Agent closed');
+    let forgotTask = false;
+    if (forgetTask && agent.taskKey) {
+      forgotTask = this.taskStore.remove(agent.taskKey);
+    }
     this._pruneClosedAgents();
 
     const anyRemainingActive = [...this.agents.values()].some((a) => ACTIVE_AGENT_STATES.has(a.state));
@@ -1391,6 +1974,7 @@ export class GptAgentManager extends EventEmitter {
       ok: true,
       agentId,
       state: 'closed',
+      forgotTask,
       anyRemainingActive,
     };
   }

@@ -3,7 +3,7 @@ name: gpt-subagent
 description: Delegate persistent multi-turn coding, code review, diagnosis, or independent sub-tasks to GPT via gpt-bridge app-server MCP subagents in Antigravity, Claude Code, or Codex.
 ---
 
-# GPT Subagent (`gpt-bridge` 4.1+)
+# GPT Subagent (`gpt-bridge` 4.2+)
 
 Use the `gpt-bridge` MCP server to run persistent, multi-turn GPT subagents backed by official `codex app-server --listen stdio://` threads instead of blocking on one-shot CLI calls.
 
@@ -26,10 +26,11 @@ Use the `gpt-bridge` MCP server to run persistent, multi-turn GPT subagents back
      - `mode`: `"rw"` (`workspace-write` — default for `balanced`/`max` profiles; strictly one active writer per overlapping directory), `"ro"` (`read-only` — pass explicitly for concurrent parallel reviewers/researchers), or `"full"`.
      - `profile` / `model` / `reasoningEffort`: Pick `"fast"` (`gpt-6.1-terra`), `"balanced"` (`gpt-6.2-sol`), or `"max"` (`gpt-6.2-astra`), OR specify any non-retired model returned by `gpt_doctor`. `reasoningEffort` dynamically supports `"max"`, `"ultra"`, `"persistent"`, and all levels advertised by the model in `gpt_doctor`.
      - `ephemeral`: Defaults to `false` so Codex persists thread history to disk; set `true` only for disposable in-memory threads.
+     - `taskKey`: Optional persistent logical task name (e.g., `"repo-auth-refactor"`). Automatically remembers `threadId` on disk across `gpt_close_agent` and MCP restarts (pass `resetTask: true` to start fresh).
      - `threadId`: Pass a previously returned `threadId` to resume a durable session across MCP/app-server restarts via `thread/resume`.
      - `requestId`: Pass a stable ID when retrying so spawns stay idempotent.
      - `files` / `images`: Always workspace-relative paths inside `cwd` (`outputFile` and `images` outside `cwd` are rejected).
-   - Returns `{ agentId, threadId, turnId, state: "running", ephemeral, cursor }`.
+   - Returns `{ agentId, threadId, taskKey, turnId, state: "running", ephemeral, cursor }`.
 
 3. **Wait & Monitor (`gpt_wait_agents` + `gpt_result`)**:
    - Do parallel host work first if available, then call `gpt_wait_agents({ agentIds: [...], sinceCursor })` to sleep on events without polling loops.
@@ -37,13 +38,14 @@ Use the `gpt-bridge` MCP server to run persistent, multi-turn GPT subagents back
      - `completed` / `interrupted` / `failed`: Read paginated full text and structured telemetry (`commands`, `fileChanges`, `plan`, `tokenUsage`) with `gpt_result({ agentId, offset, limit })`.
      - `waiting_input`: Read `pendingQuestions` from wait/result, then answer via `gpt_followup({ agentId, answers, prompt })` or `gpt_steer`.
 
-4. **Guide or Continue (`gpt_steer`, `gpt_followup`, `gpt_interrupt`)**:
+4. **Guide, Fork, or Continue (`gpt_steer`, `gpt_followup`, `gpt_fork_agent`, `gpt_interrupt`)**:
    - Mid-turn course correction (while `state === "running"`): call `gpt_steer({ agentId, message })`.
-   - Next turn on the same conversation thread (after `completed` or `interrupted`): call `gpt_followup({ agentId, prompt })`, or pass `threadId` directly (`gpt_followup({ threadId, prompt })`) after an MCP server restart. Supports optional `effort`, `mode`, and `model` overrides.
+   - Next turn on the same conversation thread (after `completed` or `interrupted`): call `gpt_followup({ agentId, prompt })`, or pass `taskKey` / `threadId` directly (`gpt_followup({ taskKey, prompt })`) after an MCP server restart. Supports optional `effort`, `mode`, and `model` overrides (omit `model`/`mode`/`cwd`/`developerInstructions` on resume when unchanged to maximize prompt-cache hit rate; do not re-inject large `files` on every turn).
+   - Branch parallel explorations from a warmed parent context (`gpt_fork_agent`): call `gpt_fork_agent({ sourceAgentId | sourceThreadId | sourceTaskKey, cwd, prompt, taskKey })` to inherit parent conversation history and prompt-cache prefix into an isolated child branch.
    - Stop a runaway or superseded turn: call `gpt_interrupt({ agentId })`.
 
 5. **Close cleanly (`gpt_close_agent`)**:
-   - Always close agents when finished to release write-domain locks and child resources.
+   - Always close agents when finished to release write-domain locks and child resources. Saved `taskKey -> threadId` bindings remain on disk for later resumption unless `forgetTask: true` is passed.
 
 ## Compatibility & Safety Rules
 

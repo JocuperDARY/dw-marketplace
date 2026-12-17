@@ -620,6 +620,7 @@ test('MCP server exposes gpt tool over stdio', () => {
     'gpt_close_agent',
     'gpt_doctor',
     'gpt_followup',
+    'gpt_fork_agent',
     'gpt_interrupt',
     'gpt_list_agents',
     'gpt_result',

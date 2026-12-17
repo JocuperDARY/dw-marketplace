@@ -1,6 +1,16 @@
-# gpt-bridge (`4.1.0`)
+# gpt-bridge (`4.2.0`)
 
-Persistent **Codex `app-server`** subagent bridge for **Antigravity**, **Claude Code**, and **Codex**, with **Swarm** write-domain isolation, durable disk threads, and full backward compatibility for the legacy synchronous `gpt` MCP tool.
+Persistent **Codex `app-server`** subagent bridge for **Antigravity**, **Claude Code**, and **Codex**, with **Swarm** write-domain isolation, durable disk threads, `taskKey` continuity, and `thread/fork` cache-sharing branches.
+
+## What `4.2.0` Adds
+
+- **Persistent Local `taskKey` Index (`TaskStore`)**:
+  - Pass `taskKey` to `gpt_spawn_agent` or `gpt_followup` to automatically persist and look up `threadId` in an atomic local state index (`%LOCALAPPDATA%\gpt-bridge\tasks.json` on Windows, `$XDG_STATE_HOME/gpt-bridge/tasks.json` elsewhere, overridable via `GPT_BRIDGE_STATE_DIR`).
+  - Survives `gpt_close_agent` and full MCP/`app-server` restarts without manually passing `threadId` (pass `resetTask: true` to start fresh, or `forgetTask: true` on `gpt_close_agent` to remove the binding).
+- **Context & Prompt-Cache Branching via `gpt_fork_agent` (`thread/fork`)**:
+  - Fork a warmed persisted thread (`sourceAgentId`, `sourceThreadId`, or `sourceTaskKey`) into one or more independent parallel branches (`share`/`branch` worktrees) inheriting the full prior conversation and prompt-cache prefix.
+- **Prefix-Preserving Resume & Fork**:
+  - `thread/resume` and `thread/fork` omit `sandbox`, `model`, `cwd`, and `developerInstructions` unless explicitly overridden, avoiding unnecessary prompt-cache prefix invalidation.
 
 ## What `4.1.0` Adds
 

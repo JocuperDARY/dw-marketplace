@@ -7,8 +7,10 @@ Development Workflow 工具集 —— AI 编程助手的开发方法、GPT 桥�
 | 插件 | 版本 | 说明 |
 |------|------|------|
 | [development-workflow](./plugins/development-workflow/) | 5.15.0 | 按任务风险调整计划、实现、验证与协作，含四层技能架构、文件治理与槽位级租约脱水、分层 TODO 计划管理、泛化团队选模、红蓝紫对抗编组、人机配合、方案质询、自动化覆盖清单、Windows 命令资源适配与测试进程回收、16个 Skill（1个总纲 + 15个子 Skill）、2 个 hooks 和 8 组规则 |
-| [gpt-bridge](./plugins/gpt-bridge/) | 4.1.0 | MCP Server：基于 `codex app-server` 的持续 GPT 子智能体与 Swarm 写域隔离桥接 |
+| [gpt-bridge](./plugins/gpt-bridge/) | 4.2.0 | MCP Server：基于 `codex app-server` 的持续 GPT 子智能体、Swarm 写域隔离、持久 `taskKey` 与 `thread/fork` 分叉桥接 |
 | [deepseek-harness-bridge](./plugins/deepseek-harness-bridge/) | 4.0.0 | Codex MCP：持续子智能体、持久约束与运行中通信 |
+
+**gpt-bridge 4.2.0**：新增本地原子持久任务索引 `taskKey`（[task-store.js](./plugins/gpt-bridge/src/task-store.js)，支持在 `gpt_spawn_agent` / `gpt_followup` 中按任务名跨 `gpt_close_agent` 与跨 MCP 重启自动记忆并恢复 `threadId`，支持 `resetTask` 与 `forgetTask`）；新增 `gpt_fork_agent` 工具接入官方 `thread/fork`，允许从已预热父线程按 `sourceAgentId` / `sourceThreadId` / `sourceTaskKey` 分叉出多个平行子分支复用对话历史与前缀缓存；并在 `thread/resume` / `thread/fork` 中未显式覆盖时省略 `sandbox`/`model`/`cwd`/`developerInstructions` 以最大限度保留 Prompt Cache 前缀。
 
 **gpt-bridge 4.1.0**：放开 `reasoningEffort` / `effort` 枚举上限以支持模型实时目录中的 `max`、`ultra`、`persistent` 等高阶推理档位；`gpt_spawn_agent` 默认改为 `ephemeral: false`（持久落盘）与 `mode: "rw"`（`balanced`/`max` 预设默认工作区可写，仍受 `WORKSPACE_BUSY` 写域隔离保护；并发只读审查可传 `mode: "ro"`）；并在 `gpt_spawn_agent` 与 `gpt_followup` 中接入 `thread/resume`，支持凭 `threadId` 跨 MCP / `app-server` 重启恢复完整长会话上下文及跨轮 `mode` 切换。
 

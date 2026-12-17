@@ -1,6 +1,6 @@
 {
   "name": "gpt-bridge",
-  "version": "4.1.0",
+  "version": "4.2.0",
   "description": "MCP Server supporting persistent Codex app-server GPT subagents, Swarm-isolated workers, and legacy synchronous gpt calls",
   "type": "module",
   "main": "index.js",

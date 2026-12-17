@@ -15,10 +15,18 @@ function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
+function makeTestEnv(tmp, fakeBin) {
+  return {
+    ...process.env,
+    CODEX_PATH: fakeBin,
+    GPT_BRIDGE_STATE_DIR: path.join(tmp, 'bridge-state'),
+  };
+}
+
 function writeFakeAppServerFixture(dir, stateFile) {
   fs.writeFileSync(
     stateFile,
-    JSON.stringify({ modelCalls: 0, threads: [], resumed: [], turns: [], steered: [], interrupted: [], approvals: [], userAnswers: [] }, null, 2),
+    JSON.stringify({ modelCalls: 0, threads: [], resumed: [], forked: [], turns: [], steered: [], interrupted: [], approvals: [], userAnswers: [] }, null, 2),
     'utf8',
   );
   const scriptPath = path.join(dir, 'fake-codex-app-server.mjs');
@@ -30,7 +38,7 @@ function loadState() {
   try {
     return JSON.parse(fs.readFileSync(statePath, 'utf8'));
   } catch {
-    return { modelCalls: 0, threads: [], resumed: [], turns: [], steered: [], interrupted: [], approvals: [], userAnswers: [] };
+    return { modelCalls: 0, threads: [], resumed: [], forked: [], turns: [], steered: [], interrupted: [], approvals: [], userAnswers: [] };
   }
 }
 function saveState(st) {
@@ -236,6 +244,9 @@ function handleMessage(msg) {
         });
         break;
       }
+      const passedCwd = msg.params.cwd ?? null;
+      const passedModel = msg.params.model ?? null;
+      const passedSandbox = msg.params.sandbox ?? null;
       if (msg.params.cwd) entry.cwd = msg.params.cwd;
       if (msg.params.model) entry.model = msg.params.model;
       if (msg.params.sandbox) entry.sandbox = msg.params.sandbox;
@@ -244,6 +255,9 @@ function handleMessage(msg) {
         cwd: entry.cwd,
         model: entry.model,
         sandbox: entry.sandbox,
+        passedCwd,
+        passedModel,
+        passedSandbox,
       });
       saveState(st);
       const sandboxType = entry.sandbox === 'read-only'
@@ -260,6 +274,59 @@ function handleMessage(msg) {
           modelProvider: 'openai',
           reasoningEffort: entry.reasoningEffort || 'medium',
           approvalPolicy: msg.params.approvalPolicy || 'never',
+          sandbox: { type: sandboxType },
+        },
+      });
+      break;
+    }
+    case 'thread/fork': {
+      const st = loadState();
+      const source = st.threads.find((t) => t.threadId === msg.params.threadId);
+      if (!source || source.ephemeral) {
+        send({
+          id: msg.id,
+          error: { code: -32602, message: 'Source thread not found or ephemeral: ' + msg.params.threadId },
+        });
+        break;
+      }
+      const forkedId = 'thr_fork_' + (st.forked.length + seq++);
+      const forkedEntry = {
+        threadId: forkedId,
+        parentThreadId: source.threadId,
+        cwd: msg.params.cwd || source.cwd,
+        model: msg.params.model || source.model,
+        sandbox: msg.params.sandbox || source.sandbox,
+        approvalPolicy: msg.params.approvalPolicy || source.approvalPolicy,
+        ephemeral: Boolean(msg.params.ephemeral),
+        reasoningEffort: source.reasoningEffort || 'medium',
+      };
+      st.threads.push(forkedEntry);
+      st.forked.push({
+        sourceThreadId: source.threadId,
+        threadId: forkedId,
+        passedCwd: msg.params.cwd ?? null,
+        passedModel: msg.params.model ?? null,
+        passedSandbox: msg.params.sandbox ?? null,
+        passedDeveloperInstructions: msg.params.developerInstructions ?? null,
+        ephemeral: forkedEntry.ephemeral,
+        lastTurnId: msg.params.lastTurnId ?? null,
+        beforeTurnId: msg.params.beforeTurnId ?? null,
+      });
+      saveState(st);
+      const sandboxType = forkedEntry.sandbox === 'read-only'
+        ? 'readOnly'
+        : forkedEntry.sandbox === 'danger-full-access'
+          ? 'dangerFullAccess'
+          : 'workspaceWrite';
+      send({
+        id: msg.id,
+        result: {
+          thread: { id: forkedId, cwd: forkedEntry.cwd, model: forkedEntry.model, ephemeral: forkedEntry.ephemeral },
+          cwd: forkedEntry.cwd,
+          model: forkedEntry.model,
+          modelProvider: 'openai',
+          reasoningEffort: forkedEntry.reasoningEffort,
+          approvalPolicy: forkedEntry.approvalPolicy,
           sandbox: { type: sandboxType },
         },
       });
@@ -435,7 +502,7 @@ test('gpt_doctor performs zero-model check and filters retired/hidden models cle
   const tmp = makeTempDir('gpt-bridge-doc-');
   const stateFile = path.join(tmp, 'state.json');
   const fakeBin = writeFakeAppServerFixture(tmp, stateFile);
-  const manager = new GptAgentManager({ env: { ...process.env, CODEX_PATH: fakeBin } });
+  const manager = new GptAgentManager({ env: makeTestEnv(tmp, fakeBin) });
 
   try {
     const report = await manager.doctor();
@@ -488,7 +555,7 @@ test('spawnAgent enforces WORKSPACE_BUSY for overlapping rw dirs, allows concurr
   fs.mkdirSync(subDir, { recursive: true });
   fs.mkdirSync(otherWorktree, { recursive: true });
   const fakeBin = writeFakeAppServerFixture(tmp, path.join(tmp, 'state.json'));
-  const manager = new GptAgentManager({ env: { ...process.env, CODEX_PATH: fakeBin } });
+  const manager = new GptAgentManager({ env: makeTestEnv(tmp, fakeBin) });
 
   try {
     const writer1 = await manager.spawnAgent({
@@ -552,7 +619,7 @@ test('spawnAgent enforces WORKSPACE_BUSY for overlapping rw dirs, allows concurr
 test('spawnAgent blocks protected credential directories and unsupported reasoning efforts', async () => {
   const tmp = makeTempDir('gpt-bridge-sec-');
   const fakeBin = writeFakeAppServerFixture(tmp, path.join(tmp, 'state.json'));
-  const manager = new GptAgentManager({ env: { ...process.env, CODEX_PATH: fakeBin } });
+  const manager = new GptAgentManager({ env: makeTestEnv(tmp, fakeBin) });
 
   try {
     const codexDir = path.join(os.homedir(), '.codex');
@@ -588,7 +655,7 @@ test('steer, interrupt, followup, UTF-16 result paging, approval decline, and us
   const tmp = makeTempDir('gpt-bridge-flow-');
   const stateFile = path.join(tmp, 'state.json');
   const fakeBin = writeFakeAppServerFixture(tmp, stateFile);
-  const manager = new GptAgentManager({ env: { ...process.env, CODEX_PATH: fakeBin } });
+  const manager = new GptAgentManager({ env: makeTestEnv(tmp, fakeBin) });
 
   try {
     // 1. Slow run + steer + interrupt + followup on same threadId
@@ -650,15 +717,17 @@ test('steer, interrupt, followup, UTF-16 result paging, approval decline, and us
   }
 });
 
-test('MCP stdio server exposes all 10 tools and runs doctor/spawn/wait/result/close lifecycle', async () => {
+test('MCP stdio server exposes all 11 tools and runs doctor/spawn/fork/wait/result/close lifecycle', async () => {
   const tmp = makeTempDir('gpt-bridge-mcp-');
+  const shareDir = path.join(tmp, 'share-branch');
+  fs.mkdirSync(shareDir, { recursive: true });
   const stateFile = path.join(tmp, 'state.json');
   const fakeBin = writeFakeAppServerFixture(tmp, stateFile);
   const client = new Client({ name: 'test-client', version: '1.0.0' }, { capabilities: {} });
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [path.join(PACKAGE_ROOT, 'index.js')],
-    env: { ...process.env, CODEX_PATH: fakeBin },
+    env: makeTestEnv(tmp, fakeBin),
   });
 
   try {
@@ -670,6 +739,7 @@ test('MCP stdio server exposes all 10 tools and runs doctor/spawn/wait/result/cl
       'gpt_close_agent',
       'gpt_doctor',
       'gpt_followup',
+      'gpt_fork_agent',
       'gpt_interrupt',
       'gpt_list_agents',
       'gpt_result',
@@ -680,23 +750,30 @@ test('MCP stdio server exposes all 10 tools and runs doctor/spawn/wait/result/cl
 
     const spawnTool = tools.find((t) => t.name === 'gpt_spawn_agent');
     const followupTool = tools.find((t) => t.name === 'gpt_followup');
+    const forkTool = tools.find((t) => t.name === 'gpt_fork_agent');
     assert.equal(spawnTool.inputSchema.properties.reasoningEffort.enum, undefined);
     assert.equal(spawnTool.inputSchema.properties.ephemeral.default, false);
     assert.equal(spawnTool.inputSchema.properties.mode.default, 'rw');
+    assert.ok(spawnTool.inputSchema.properties.taskKey);
     assert.equal(followupTool.inputSchema.properties.effort.enum, undefined);
     assert.ok(followupTool.inputSchema.properties.threadId);
+    assert.ok(followupTool.inputSchema.properties.taskKey);
+    assert.ok(forkTool.inputSchema.properties.sourceTaskKey);
 
     const docRes = await client.callTool({ name: 'gpt_doctor', arguments: {} });
     const docJson = JSON.parse(docRes.content[0].text);
     assert.equal(docJson.ok, true);
     assert.equal(docJson.modelCalls, 0);
+    assert.equal(docJson.capabilities.threadFork, true);
+    assert.equal(docJson.capabilities.taskKeyStore, true);
 
     const spawnRes = await client.callTool({
       name: 'gpt_spawn_agent',
-      arguments: { prompt: 'Verify MCP stdio roundtrip', cwd: tmp, mode: 'ro' },
+      arguments: { prompt: 'Verify MCP stdio roundtrip', cwd: tmp, mode: 'ro', taskKey: 'mcp-parent' },
     });
     const spawned = JSON.parse(spawnRes.content[0].text);
     assert.equal(spawned.ok, true);
+    assert.equal(spawned.taskKey, 'mcp-parent');
 
     const waitRes = await client.callTool({
       name: 'gpt_wait_agents',
@@ -704,6 +781,21 @@ test('MCP stdio server exposes all 10 tools and runs doctor/spawn/wait/result/cl
     });
     const waited = JSON.parse(waitRes.content[0].text);
     assert.equal(waited.agentsSummary[0].state, 'completed');
+
+    const forkRes = await client.callTool({
+      name: 'gpt_fork_agent',
+      arguments: { sourceTaskKey: 'mcp-parent', cwd: shareDir, prompt: 'Fork branch check', taskKey: 'mcp-branch' },
+    });
+    const forked = JSON.parse(forkRes.content[0].text);
+    assert.equal(forked.ok, true);
+    assert.equal(forked.forked, true);
+    assert.equal(forked.parentThreadId, spawned.threadId);
+
+    const waitFork = await client.callTool({
+      name: 'gpt_wait_agents',
+      arguments: { agentIds: [forked.agentId], timeoutMs: 3000 },
+    });
+    assert.equal(JSON.parse(waitFork.content[0].text).agentsSummary[0].state, 'completed');
 
     const resultRes = await client.callTool({
       name: 'gpt_result',
@@ -717,6 +809,7 @@ test('MCP stdio server exposes all 10 tools and runs doctor/spawn/wait/result/cl
       arguments: { agentId: spawned.agentId },
     });
     assert.equal(JSON.parse(closeRes.content[0].text).state, 'closed');
+    await client.callTool({ name: 'gpt_close_agent', arguments: { agentId: forked.agentId } });
   } finally {
     await client.close();
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -731,7 +824,7 @@ test('spawnAgent unlocks max/ultra/persistent efforts and defaults to ephemeral=
   fs.mkdirSync(dir2, { recursive: true });
   const stateFile = path.join(tmp, 'state.json');
   const fakeBin = writeFakeAppServerFixture(tmp, stateFile);
-  const manager = new GptAgentManager({ env: { ...process.env, CODEX_PATH: fakeBin } });
+  const manager = new GptAgentManager({ env: makeTestEnv(tmp, fakeBin) });
 
   try {
     const ultra = await manager.spawnAgent({
@@ -798,7 +891,7 @@ test('persisted threadId resumes across manager restarts via spawnAgent and foll
   const stateFile = path.join(tmp, 'state.json');
   const fakeBin = writeFakeAppServerFixture(tmp, stateFile);
 
-  const manager1 = new GptAgentManager({ env: { ...process.env, CODEX_PATH: fakeBin } });
+  const manager1 = new GptAgentManager({ env: makeTestEnv(tmp, fakeBin) });
   let durableThreadId;
   let ephemeralThreadId;
   try {
@@ -827,7 +920,7 @@ test('persisted threadId resumes across manager restarts via spawnAgent and foll
     await manager1.shutdown();
   }
 
-  const manager2 = new GptAgentManager({ env: { ...process.env, CODEX_PATH: fakeBin } });
+  const manager2 = new GptAgentManager({ env: makeTestEnv(tmp, fakeBin) });
   try {
     const invalid = await manager2.spawnAgent({ threadId: '--bad-flag', prompt: 'Reject' });
     assert.equal(invalid.ok, false);
@@ -848,7 +941,7 @@ test('persisted threadId resumes across manager restarts via spawnAgent and foll
     await manager2.shutdown();
   }
 
-  const manager3 = new GptAgentManager({ env: { ...process.env, CODEX_PATH: fakeBin } });
+  const manager3 = new GptAgentManager({ env: makeTestEnv(tmp, fakeBin) });
   try {
     const resumedFollow = await manager3.followupAgent({
       threadId: durableThreadId,
@@ -882,7 +975,7 @@ test('followupAgent supports mid-session mode switch and respects WORKSPACE_BUSY
   fs.mkdirSync(repoDir, { recursive: true });
   const stateFile = path.join(tmp, 'state.json');
   const fakeBin = writeFakeAppServerFixture(tmp, stateFile);
-  const manager = new GptAgentManager({ env: { ...process.env, CODEX_PATH: fakeBin } });
+  const manager = new GptAgentManager({ env: makeTestEnv(tmp, fakeBin) });
 
   try {
     const reader = await manager.spawnAgent({
@@ -926,6 +1019,231 @@ test('followupAgent supports mid-session mode switch and respects WORKSPACE_BUSY
     assert.deepEqual(lastTurn.sandboxPolicy, { type: 'workspaceWrite' });
   } finally {
     await manager.shutdown();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('taskKey auto-persists threadId across closeAgent and full manager restarts, preserves parent mode/prefix on resume, and supports resetTask', async () => {
+  const tmp = makeTempDir('gpt-bridge-taskkey-');
+  const repoDir = path.join(tmp, 'repo');
+  fs.mkdirSync(repoDir, { recursive: true });
+  const stateFile = path.join(tmp, 'state.json');
+  const fakeBin = writeFakeAppServerFixture(tmp, stateFile);
+  const env = makeTestEnv(tmp, fakeBin);
+
+  let originalThreadId;
+  const manager1 = new GptAgentManager({ env });
+  try {
+    const badKey = await manager1.spawnAgent({ taskKey: '../escape', prompt: 'Reject' });
+    assert.equal(badKey.ok, false);
+    assert.equal(badKey.errorCode, 'INVALID_TASK_KEY');
+
+    const ephTask = await manager1.spawnAgent({ taskKey: 'my-task', ephemeral: true, prompt: 'Reject' });
+    assert.equal(ephTask.ok, false);
+    assert.equal(ephTask.errorCode, 'INVALID_EPHEMERAL');
+
+    const spawned = await manager1.spawnAgent({
+      taskKey: 'swarm/auth-audit',
+      role: 'auditor',
+      prompt: 'Wave 1 read repo',
+      cwd: repoDir,
+      model: 'gpt-6.3-astra',
+      mode: 'ro',
+      reasoningEffort: 'ultra',
+    });
+    assert.equal(spawned.ok, true);
+    assert.equal(spawned.taskKey, 'swarm/auth-audit');
+    originalThreadId = spawned.threadId;
+    await manager1.waitAgents({ agentIds: [spawned.agentId], timeoutMs: 3000 });
+
+    // Closing agent keeps taskKey mapping on disk unless forgetTask=true
+    const closed = await manager1.closeAgent({ agentId: spawned.agentId });
+    assert.equal(closed.ok, true);
+    assert.equal(closed.forgotTask, false);
+    const listed = manager1.listAgents({ includeSavedTasks: true });
+    assert.equal(listed.savedTasks.length, 1);
+    assert.equal(listed.savedTasks[0].threadId, originalThreadId);
+  } finally {
+    await manager1.shutdown();
+  }
+
+  // Manager 2 (after MCP restart): auto-resumes via taskKey without passing threadId/mode/model
+  const manager2 = new GptAgentManager({ env });
+  try {
+    const missingTask = await manager2.followupAgent({ taskKey: 'nonexistent-task', prompt: 'Check' });
+    assert.equal(missingTask.ok, false);
+    assert.equal(missingTask.errorCode, 'TASK_NOT_FOUND');
+
+    const resumedByTask = await manager2.spawnAgent({
+      taskKey: 'swarm/auth-audit',
+      prompt: 'Wave 2 continue',
+    });
+    assert.equal(resumedByTask.ok, true);
+    assert.equal(resumedByTask.resumed, true);
+    assert.equal(resumedByTask.threadId, originalThreadId);
+    assert.equal(resumedByTask.mode, 'ro');
+    assert.equal(resumedByTask.model, 'gpt-6.3-astra');
+    await manager2.waitAgents({ agentIds: [resumedByTask.agentId], timeoutMs: 3000 });
+  } finally {
+    await manager2.shutdown();
+  }
+
+  // Manager 3: followupAgent directly by taskKey, then resetTask=true starts a new thread
+  const manager3 = new GptAgentManager({ env });
+  try {
+    const followByTask = await manager3.followupAgent({
+      taskKey: 'swarm/auth-audit',
+      prompt: 'Wave 3 followup by taskKey',
+      effort: 'max',
+    });
+    assert.equal(followByTask.ok, true);
+    assert.equal(followByTask.resumed, true);
+    assert.equal(followByTask.threadId, originalThreadId);
+    assert.equal(followByTask.mode, 'ro');
+    assert.equal(followByTask.reasoningEffort, 'max');
+    await manager3.waitAgents({ agentIds: [followByTask.agentId], timeoutMs: 3000 });
+
+    const reset = await manager3.spawnAgent({
+      taskKey: 'swarm/auth-audit',
+      resetTask: true,
+      prompt: 'Fresh start',
+      cwd: repoDir,
+      model: 'gpt-6.2-sol',
+    });
+    assert.equal(reset.ok, true);
+    assert.equal(reset.resumed, false);
+    assert.notEqual(reset.threadId, originalThreadId);
+    await manager3.waitAgents({ agentIds: [reset.agentId], timeoutMs: 3000 });
+
+    const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    assert.equal(state.resumed.length, 2);
+    // Prefix-preserving resume omitted sandbox and model when caller did not override them
+    assert.equal(state.resumed[0].passedSandbox, null);
+    assert.equal(state.resumed[0].passedModel, null);
+    assert.equal(state.resumed[1].passedSandbox, null);
+    assert.equal(state.resumed[1].passedModel, null);
+  } finally {
+    await manager3.shutdown();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('forkAgent forks warmed parent context into parallel isolated branches with cache-prefix preservation and guardrails', async () => {
+  const tmp = makeTempDir('gpt-bridge-fork-');
+  const mainRepo = path.join(tmp, 'main');
+  const share1 = path.join(tmp, 'share-1');
+  const share2 = path.join(tmp, 'share-2');
+  fs.mkdirSync(mainRepo, { recursive: true });
+  fs.mkdirSync(share1, { recursive: true });
+  fs.mkdirSync(share2, { recursive: true });
+  const stateFile = path.join(tmp, 'state.json');
+  const fakeBin = writeFakeAppServerFixture(tmp, stateFile);
+  const env = makeTestEnv(tmp, fakeBin);
+
+  let parentThreadId;
+  let parentTurnId;
+  const manager1 = new GptAgentManager({ env });
+  try {
+    const parent = await manager1.spawnAgent({
+      taskKey: 'parent-analysis',
+      role: 'architect',
+      prompt: 'Warm context by reading repo',
+      cwd: mainRepo,
+      model: 'gpt-6.3-astra',
+      mode: 'ro',
+      reasoningEffort: 'ultra',
+    });
+    assert.equal(parent.ok, true);
+    parentThreadId = parent.threadId;
+    parentTurnId = parent.turnId;
+    await manager1.waitAgents({ agentIds: [parent.agentId], timeoutMs: 3000 });
+
+    // Ephemeral threads cannot be forked
+    const eph = await manager1.spawnAgent({
+      role: 'temp',
+      prompt: 'Disposable',
+      cwd: share1,
+      ephemeral: true,
+    });
+    await manager1.waitAgents({ agentIds: [eph.agentId], timeoutMs: 3000 });
+    const forkEph = await manager1.forkAgent({
+      sourceAgentId: eph.agentId,
+      prompt: 'Try fork ephemeral',
+    });
+    assert.equal(forkEph.ok, false);
+    assert.equal(forkEph.errorCode, 'EPHEMERAL_SOURCE_THREAD');
+  } finally {
+    await manager1.shutdown();
+  }
+
+  // Manager 2 (cross-restart): fork two parallel writable branches from sourceTaskKey
+  const manager2 = new GptAgentManager({ env });
+  try {
+    const badRange = await manager2.forkAgent({
+      sourceTaskKey: 'parent-analysis',
+      lastTurnId: parentTurnId,
+      beforeTurnId: parentTurnId,
+      prompt: 'Invalid range',
+    });
+    assert.equal(badRange.ok, false);
+    assert.equal(badRange.errorCode, 'INVALID_FORK_RANGE');
+
+    const collidingTask = await manager2.forkAgent({
+      sourceTaskKey: 'parent-analysis',
+      taskKey: 'parent-analysis',
+      cwd: share1,
+      prompt: 'Colliding key',
+    });
+    assert.equal(collidingTask.ok, false);
+    assert.equal(collidingTask.errorCode, 'INVALID_TASK_KEY');
+
+    const branch1 = await manager2.forkAgent({
+      sourceTaskKey: 'parent-analysis',
+      taskKey: 'branch-impl-a',
+      cwd: share1,
+      mode: 'rw',
+      prompt: '[SLOW_WAIT] Implement approach A',
+      lastTurnId: parentTurnId,
+    });
+    assert.equal(branch1.ok, true);
+    assert.equal(branch1.forked, true);
+    assert.equal(branch1.parentThreadId, parentThreadId);
+    assert.equal(branch1.sourceTaskKey, 'parent-analysis');
+    assert.equal(branch1.taskKey, 'branch-impl-a');
+    assert.equal(branch1.model, 'gpt-6.3-astra');
+    assert.notEqual(branch1.threadId, parentThreadId);
+
+    // Overlapping rw fork on share1 is blocked by WORKSPACE_BUSY
+    const busyFork = await manager2.forkAgent({
+      sourceTaskKey: 'parent-analysis',
+      cwd: share1,
+      mode: 'rw',
+      prompt: 'Conflicting write fork',
+    });
+    assert.equal(busyFork.ok, false);
+    assert.equal(busyFork.errorCode, 'WORKSPACE_BUSY');
+
+    // Parallel rw fork on isolated share2 succeeds concurrently
+    const branch2 = await manager2.forkAgent({
+      sourceThreadId: parentThreadId,
+      taskKey: 'branch-impl-b',
+      cwd: share2,
+      mode: 'rw',
+      prompt: 'Implement approach B',
+    });
+    assert.equal(branch2.ok, true);
+    assert.equal(branch2.forked, true);
+    assert.equal(branch2.parentThreadId, parentThreadId);
+    assert.notEqual(branch2.threadId, branch1.threadId);
+
+    await manager2.waitAgents({ agentIds: [branch1.agentId, branch2.agentId], timeoutMs: 3000 });
+
+    const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    assert.equal(state.forked[0].passedModel, null, 'omitting model on fork preserves parent cache prefix');
+    assert.equal(state.forked[0].lastTurnId, parentTurnId);
+    assert.equal(state.forked[1].passedModel, null);
+  } finally {
+    await manager2.shutdown();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

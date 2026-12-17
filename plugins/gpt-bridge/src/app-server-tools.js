@@ -70,6 +70,15 @@ export const APP_SERVER_TOOL_DEFS = [
           type: 'string',
           description: 'Alias for threadId.',
         },
+        taskKey: {
+          type: 'string',
+          description: 'Optional persistent task name. Automatically remembers threadId on disk and resumes it across MCP restarts without manually passing threadId.',
+        },
+        resetTask: {
+          type: 'boolean',
+          default: false,
+          description: 'When true with taskKey, start a fresh thread and replace the saved taskKey mapping instead of resuming.',
+        },
         files: {
           type: 'array',
           items: { type: 'string' },
@@ -97,6 +106,107 @@ export const APP_SERVER_TOOL_DEFS = [
     },
   },
   {
+    name: 'gpt_fork_agent',
+    description:
+      'Fork an existing persisted GPT thread (by sourceAgentId, sourceThreadId, or sourceTaskKey) via codex app-server thread/fork, creating an independent child branch that inherits parent history and maximizes prompt-cache prefix reuse.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sourceAgentId: {
+          type: 'string',
+          description: 'In-memory agentId of the source GPT thread to fork from.',
+        },
+        sourceThreadId: {
+          type: 'string',
+          description: 'Persisted Codex threadId to fork from (works across MCP restarts).',
+        },
+        threadId: {
+          type: 'string',
+          description: 'Alias for sourceThreadId.',
+        },
+        sourceTaskKey: {
+          type: 'string',
+          description: 'Saved taskKey of the source thread to fork from (works across MCP restarts).',
+        },
+        prompt: {
+          type: 'string',
+          description: 'Optional initial task prompt for the forked branch (omit to attach the fork handle without starting a turn immediately).',
+        },
+        taskKey: {
+          type: 'string',
+          description: 'Optional persistent taskKey for the new forked branch.',
+        },
+        resetTask: {
+          type: 'boolean',
+          default: false,
+          description: 'When true, allow overwriting an existing taskKey mapping (including reassigning from sourceTaskKey).',
+        },
+        role: {
+          type: 'string',
+          description: 'Short role label for the forked branch (defaults to "<source-role>-fork" or "gpt-fork").',
+        },
+        cwd: {
+          type: 'string',
+          description: 'Optional working directory override (e.g., an isolated Swarm share/branch worktree). Omit to inherit source cwd.',
+        },
+        profile: {
+          type: 'string',
+          enum: ['fast', 'balanced', 'max'],
+          description: 'Optional preset profile override. Omit to inherit source model/mode.',
+        },
+        model: {
+          type: 'string',
+          description: 'Optional model override. Omit to inherit source model and maximize prompt-cache prefix reuse.',
+        },
+        mode: {
+          type: 'string',
+          enum: ['ro', 'rw', 'full'],
+          description: 'Optional sandbox mode override (rw, ro, or full). Omit to inherit source sandbox.',
+        },
+        reasoningEffort: {
+          type: 'string',
+          description: 'Optional reasoning effort override (e.g., "low", "medium", "high", "xhigh", "max", "ultra", "persistent").',
+        },
+        ephemeral: {
+          type: 'boolean',
+          default: false,
+          description: 'When false (default), persist the forked thread to disk; set true for a disposable branch.',
+        },
+        lastTurnId: {
+          type: 'string',
+          description: 'Optional inclusive lastTurnId to fork through (cannot be combined with beforeTurnId).',
+        },
+        beforeTurnId: {
+          type: 'string',
+          description: 'Optional turnId to fork before, excluding that turn and later turns (cannot be combined with lastTurnId).',
+        },
+        files: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional cwd-relative file paths injected into the forked branch prompt.',
+        },
+        images: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional cwd-relative image paths attached to the forked branch prompt.',
+        },
+        developerInstructions: {
+          type: 'string',
+          description: 'Optional developer instructions override for the forked thread (omit to preserve parent prefix).',
+        },
+        outputSchema: {
+          type: 'object',
+          description: 'Optional JSON Schema constraining the forked turn output.',
+        },
+        requestId: {
+          type: 'string',
+          description: 'Optional idempotency key for safe retries.',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'gpt_steer',
     description:
       'Inject mid-turn guidance into an actively running GPT subagent (or answer pending user input if paused in waiting_input state).',
@@ -117,12 +227,13 @@ export const APP_SERVER_TOOL_DEFS = [
   {
     name: 'gpt_followup',
     description:
-      'Start the next turn on an existing completed/interrupted GPT subagent thread, resolve pending questions when in waiting_input state, or resume a persisted threadId directly across MCP restarts.',
+      'Start the next turn on an existing completed/interrupted GPT subagent thread, resolve pending questions when in waiting_input state, or resume a persisted threadId / taskKey directly across MCP restarts.',
     inputSchema: {
       type: 'object',
       properties: {
-        agentId: { type: 'string', description: 'Target agentId returned by gpt_spawn_agent (optional when threadId is provided).' },
+        agentId: { type: 'string', description: 'Target agentId returned by gpt_spawn_agent (optional when threadId or taskKey is provided).' },
         threadId: { type: 'string', description: 'Persisted Codex threadId to continue (allows resuming directly after an MCP server restart when agentId is no longer in memory).' },
+        taskKey: { type: 'string', description: 'Saved persistent taskKey to continue (automatically looks up threadId on disk and resumes across MCP restarts).' },
         prompt: { type: 'string', description: 'Follow-up task prompt (or plain text answer when answering waiting_input).' },
         cwd: { type: 'string', description: 'Optional workspace cwd when resuming by threadId across an MCP restart.' },
         model: { type: 'string', description: 'Optional model override for this turn and subsequent turns.' },
@@ -223,23 +334,25 @@ export const APP_SERVER_TOOL_DEFS = [
   },
   {
     name: 'gpt_list_agents',
-    description: 'List active (and optionally closed) persistent GPT subagents managed by this bridge session.',
+    description: 'List active (and optionally closed) persistent GPT subagents managed by this bridge session, along with saved persistent taskKey bindings.',
     inputSchema: {
       type: 'object',
       properties: {
         includeClosed: { type: 'boolean', default: false },
+        includeSavedTasks: { type: 'boolean', default: true },
       },
       additionalProperties: false,
     },
   },
   {
     name: 'gpt_close_agent',
-    description: 'Close a GPT subagent, release its workspace write lock, and clean up active turn/input state.',
+    description: 'Close a GPT subagent, release its workspace write lock, and clean up active turn/input state. Preserves taskKey mapping on disk unless forgetTask=true.',
     inputSchema: {
       type: 'object',
       required: ['agentId'],
       properties: {
         agentId: { type: 'string', description: 'Agent ID to close.' },
+        forgetTask: { type: 'boolean', default: false, description: 'When true, also remove this agent taskKey from the persistent local task index.' },
       },
       additionalProperties: false,
     },
@@ -265,6 +378,8 @@ export async function handleAppServerToolCall(name, args = {}, manager) {
       return formatMcpJson(await manager.doctor(args));
     case 'gpt_spawn_agent':
       return formatMcpJson(await manager.spawnAgent(args));
+    case 'gpt_fork_agent':
+      return formatMcpJson(await manager.forkAgent(args));
     case 'gpt_steer':
       return formatMcpJson(await manager.steerAgent(args));
     case 'gpt_followup':
