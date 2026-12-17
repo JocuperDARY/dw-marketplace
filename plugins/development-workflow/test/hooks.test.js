@@ -7,6 +7,8 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
+const { frontmatter } = require('../skills/dw-tooling/scripts/check-skill-structure.js');
+
 const pluginRoot = path.resolve(__dirname, '..');
 const checkoutRoot = path.resolve(pluginRoot, '..', '..');
 const checkoutPluginRoot = path.join(checkoutRoot, 'plugins', 'development-workflow');
@@ -177,6 +179,17 @@ function unpackPublishedPlugin(home) {
   assert.strictEqual(install.error, undefined, install.error && install.error.message);
   assert.strictEqual(install.status, 0, install.stderr || install.stdout);
   const packagedRoot = path.join(installRoot, 'node_modules', 'development-workflow');
+  const assets = ['plugin.json', '.codex-plugin/plugin.json', '.claude-plugin/plugin.json', 'hooks.json', 'hooks/hooks.json',
+    'skills/dw-tooling/scripts/install-antigravity-plugin.js', ...fs.readdirSync(path.join(pluginRoot, 'rules')).map(name => 'rules/' + name)];
+  for (const file of assets) {
+    assert(archive.files.some(entry => entry.path === file), file);
+    assert.deepStrictEqual(fs.readFileSync(path.join(packagedRoot, file)), fs.readFileSync(path.join(pluginRoot, file)), file);
+  }
+  assert(!archive.files.some(entry => /(^|\/)(?:\.tmp|skills-archive|node_modules)\//.test(entry.path)));
+  const check = childProcess.spawnSync(node, ['skills/dw-tooling/scripts/check-skill-structure.js'], {
+    cwd: packagedRoot, env, encoding: 'utf8', timeout: 30000, windowsHide: true,
+  });
+  assert.strictEqual(check.status, 0, check.stderr + check.stdout);
   for (const skill of readSkillDirectories()) {
     const target = path.join(packagedRoot, 'skills', skill.name, 'SKILL.md');
     assert(fs.existsSync(target), `actual npm archive omits ${skill.name}`);
@@ -275,18 +288,47 @@ test('check-updates defaults to remote checking and has explicit local-only opt-
 });
 
 test('hook self-check covers every JavaScript command in hooks.json', () => {
-  const manifest = fs.readFileSync(path.join(pluginRoot, 'hooks', 'hooks.json'), 'utf8');
   const taskUtils = fs.readFileSync(path.join(pluginRoot, 'hooks', 'task-utils.js'), 'utf8');
-  const scripts = new Set([...manifest.matchAll(/hooks[\\/]([^"\s]+\.js)/g)].map(match => match[1]));
-  assert(scripts.size > 0, 'expected JavaScript hook commands');
-  for (const script of scripts) {
-    assert(taskUtils.includes(`'${script}'`), `verifyHookScripts is missing ${script}`);
+  for (const manifestFile of [path.join(pluginRoot, 'hooks', 'hooks.json'), path.join(pluginRoot, 'hooks.json')]) {
+    const manifest = fs.readFileSync(manifestFile, 'utf8');
+    const scripts = new Set([...manifest.matchAll(/hooks[\\/]([^"\s]+\.js)/g)].map(match => match[1]));
+    assert(scripts.size > 0, `expected JavaScript hook commands in ${manifestFile}`);
+    for (const script of scripts) {
+      assert(taskUtils.includes(`'${script}'`), `verifyHookScripts is missing ${script}`);
+    }
+  }
+});
+
+test('native manifests, named hooks and all progressive rules agree with package metadata', () => {
+  const get = file => JSON.parse(fs.readFileSync(path.join(pluginRoot, file), 'utf8'));
+  const { name, version, description, author, license, scripts, keywords } = get('package.json');
+  const repository = 'https://github.com/JocuperDARY/dw-marketplace';
+  const plugin = get('plugin.json');
+  assert.deepStrictEqual(plugin, { name, version, description, author, repository, homepage: repository,
+    displayName: 'Development Workflow', suggestedPrompts: plugin.suggestedPrompts });
+  assert.strictEqual(plugin.suggestedPrompts.length, 3);
+  assert(plugin.suggestedPrompts.every(prompt => /\p{Script=Han}/u.test(prompt)));
+  assert.deepStrictEqual(get('.codex-plugin/plugin.json'), { name, version, description, author, repository, license, skills: './skills/' });
+  assert.strictEqual(scripts['install:antigravity'], 'node skills/dw-tooling/scripts/install-antigravity-plugin.js');
+  assert(keywords.includes('antigravity') && keywords.includes('codex'));
+  assert.deepStrictEqual(get('hooks.json'), {
+    'dw-session-start': { SessionStart: [{ type: 'command', command: 'node ./hooks/session-start.js --host=antigravity', timeout: 10 }] },
+    'dw-skill-router': { PreInvocation: [{ type: 'command', command: 'node ./hooks/skill-router.js --host=antigravity', timeout: 5 }] },
+  });
+  for (const file of fs.readdirSync(path.join(pluginRoot, 'rules')).filter(name => name.endsWith('.md'))) {
+    const text = fs.readFileSync(path.join(pluginRoot, 'rules', file), 'utf8');
+    const { trigger, description } = frontmatter(text);
+    assert.strictEqual(trigger, file === 'development-workflow.md' ? 'always_on' : file === 'rules-selection.md' ? 'manual' : 'model_decision');
+    assert.match(text, /^description: ".+"$/m);
+    if (trigger === 'model_decision') assert.match(description, /^Use when /);
+    assert(Buffer.byteLength(text) <= 24000);
   }
 });
 
 test('published package can run its own npm test without repository-only files', () => {
   if (process.env.DW_PACKAGE_TEST) {
-    skipTest('nested package test does not recursively repack itself');
+    if (isRepositoryCheckout) unpackPublishedPlugin(makeHome());
+    else skipTest('nested package test does not recursively repack itself');
     return;
   }
 
@@ -310,7 +352,7 @@ test('published package can run its own npm test without repository-only files',
       npm_config_cache: path.join(home, 'npm-cache'),
     },
     encoding: 'utf8',
-    timeout: 840000,
+    timeout: 1200000,
     windowsHide: true,
   });
   assert.strictEqual(result.error, undefined, `packaged npm test timed out: ${result.error}`);
@@ -331,15 +373,12 @@ function readSkillDirectories() {
 }
 
 function parseSkillFrontmatter(content, file) {
-  const match = content.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
-  assert(match, `expected YAML frontmatter in ${file}`);
-  const fields = {};
-  for (const line of match[1].split(/\r?\n/)) {
-    const separator = line.indexOf(':');
-    if (separator === -1) continue;
-    fields[line.slice(0, separator).trim()] = line.slice(separator + 1).trim();
+  try {
+    return frontmatter(content);
+  } catch (error) {
+    error.message = `${file}: ${error.message}`;
+    throw error;
   }
-  return fields;
 }
 
 test('all skills expose concise trigger-only discovery metadata', () => {
@@ -347,9 +386,16 @@ test('all skills expose concise trigger-only discovery metadata', () => {
   assert.deepStrictEqual(skills.map(skill => skill.name).sort(),
     [...require('../hooks/skill-router.js').SKILL_IDS].sort());
 
+  const unquoted = [];
   for (const skill of skills) {
     const content = fs.readFileSync(skill.file, 'utf8');
     const frontmatter = parseSkillFrontmatter(content, skill.file);
+    const metadata = content.split(/\r?\n---(?:\r?\n|$)/, 1)[0];
+    if (!/^description: +"Use when [^\r\n]+ \([^\r\n]+\)\."$/m.test(metadata)) unquoted.push(skill.name);
+    if (skill.name === 'dw-verification') {
+      assert.match(frontmatter.description, /3C verification: Consistency/);
+      assert.doesNotMatch(frontmatter.description, /^["']|["']$/);
+    }
     assert.strictEqual(frontmatter.name, skill.name, `name must match directory for ${skill.name}`);
     assert.match(frontmatter.description || '', /^Use when\b/,
       `${skill.name} description must start with "Use when"`);
@@ -358,6 +404,7 @@ test('all skills expose concise trigger-only discovery metadata', () => {
     assert.doesNotMatch(frontmatter.description || '', /触发词|本技能(会|将)|流程[:：]/,
       `${skill.name} description should contain triggers, not a workflow summary`);
   }
+  assert.deepStrictEqual(unquoted, [], 'descriptions must be single-line double-quoted strings ending in )."');
 });
 
 test('skill cross-references resolve to files inside the plugin', () => {
@@ -669,10 +716,15 @@ test('important-file changes use recoverable history and proportionate review', 
 test('development-workflow rule keeps B6 trace as its own invariant', () => {
   const rule = fs.readFileSync(path.join(pluginRoot, 'rules', 'development-workflow.md'), 'utf8');
   assert.match(rule, /\n8\. \*\*Trace important changes\.\*\*/);
+  const authorization = rule.split('\n3. ')[1].split('\n4. ')[0];
+  for (const example of ['git reset --hard', 'git clean -f/-fd/-fx/-fdx', 'git checkout --',
+    'git restore', 'git branch -D', 'git push --force']) assert(authorization.includes(example), example);
+  assert.match(rule, /\*\*High\*\*.*significant external side effects/);
 });
 
 test('performance guidance requires local evidence instead of timeless rankings', () => {
   const optimization = fs.readFileSync(path.join(pluginRoot, 'skills', 'dw-optimization', 'SKILL.md'), 'utf8');
+  assert(optimization.includes('核对单元、集成和回归层面的功能等价'));
   const optPatterns = fs.readFileSync(
     path.join(pluginRoot, 'skills', 'dw-optimization', 'references', 'optimization-patterns-and-examples.md'),
     'utf8',
@@ -1078,6 +1130,12 @@ test('collaboration guidance defines vendor-neutral model tiers and team isolati
 
 test('hub organizes skills into four layers with bilingual policy and concise entrypoints', () => {
   const hub = fs.readFileSync(path.join(pluginRoot, 'skills', 'development-workflow', 'SKILL.md'), 'utf8');
+  const reference = fs.readFileSync(path.join(pluginRoot, 'skills', 'dw-reference', 'SKILL.md'), 'utf8');
+  for (const entry of [hub, reference]) assert.match(entry.split(/\r?\n/)[6], /^> \*\*定位（L0）\*\*：/);
+  const history = fs.readFileSync(path.join(pluginRoot, 'skills', 'development-workflow', 'references', 'changelog.md'), 'utf8');
+  const version = hub.match(/方法论版本\*\*: (\d+\.\d+)/)[1];
+  assert(history.split(/\r?\n/).includes('### ' + version));
+  assert(hub.includes('或产生重大外部影响'));
   assert.match(hub, /4-Layer Architecture/);
   for (const layer of ['L0 ', 'L1 ', 'L2 ', 'L3 ', 'L4 ']) {
     assert(hub.includes(layer), `hub missing architecture layer ${layer.trim()}`);
@@ -1200,7 +1258,7 @@ test('dw-writing hub links all reference guides with substantive prose, geometry
 function walkTextFiles(dir, extensions, acc = []) {
   if (!fs.existsSync(dir)) return acc;
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (entry.name === 'node_modules' || entry.name === '.git') continue;
+    if (['node_modules', '.git', '.tmp', 'skills-archive'].includes(entry.name)) continue;
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) walkTextFiles(full, extensions, acc);
     else if (entry.isFile() && extensions.has(path.extname(entry.name).toLowerCase())) acc.push(full);
@@ -1209,17 +1267,24 @@ function walkTextFiles(dir, extensions, acc = []) {
 }
 
 test('published skills and rules pass anonymization and vendor-neutrality guards', () => {
-  const trackedExts = new Set(['.md', '.json', '.js', '.py', '.ps1']);
+  const trackedExts = new Set(['.md', '.json', '.js', '.cjs', '.mjs', '.ts', '.cs', '.py', '.ps1', '.sh']);
   const scannedFiles = walkTextFiles(pluginRoot, trackedExts);
   if (isRepositoryCheckout) {
-    const rootReadme = path.join(repoRoot, 'README.md');
-    if (fs.existsSync(rootReadme)) scannedFiles.push(rootReadme);
+    for (const extra of [path.join(repoRoot, 'README.md'), path.join(repoRoot, '.claude-plugin', 'marketplace.json')]) {
+      if (fs.existsSync(extra)) scannedFiles.push(extra);
+    }
   }
   assert(scannedFiles.length > 0, 'expected shipped plugin source, test, and markdown files');
 
   const conversationPattern = new RegExp('conversation' + '://', 'i');
-  const uuidPattern = /\b[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b/i;
-  const personalHomePattern = /(?:[A-Za-z]:[\\/]Users[\\/]|\/Users\/|\/home\/)(?!your-user\b|username\b|user\b|example\b|tester\b|<[^>]+>)[A-Za-z0-9._-]+/i;
+  const uuidPattern = /(?<![0-9a-f])[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![0-9a-f])/i;
+  const personalHomePattern = /(?:[A-Za-z]:(?:\\{1,2}|\/)Users(?:\\{1,2}|\/)|\/Users\/|\/home\/)(?!your-user\b|username\b|user\b|example\b|tester\b|alice\b|<[^>]+>)[^\s"'`\\/:*?<>|]+/iu;
+
+  // Verify guard regexes catch escaped Windows paths, Unicode names, and underscore-prefixed UUIDs.
+  assert(personalHomePattern.test('"' + ['C:', 'Users', 'real' + 'user', '.gemini'].join('\\\\') + '"'));
+  assert(personalHomePattern.test(['C:', 'Users', '\u5f20\u4e09', '.gemini'].join('/')));
+  assert(!personalHomePattern.test(['C:', 'Users', 'alice', 'repo'].join('\\\\')));
+  assert(uuidPattern.test('session_' + ['3318f71e', 'da6a', '471c', 'a95d', '9b123ff5d875'].join('-')));
 
   for (const file of scannedFiles) {
     const rel = path.relative(isRepositoryCheckout ? repoRoot : pluginRoot, file).split(path.sep).join('/');
@@ -1263,6 +1328,7 @@ test('published skills and rules pass anonymization and vendor-neutrality guards
 });
 
 const retainedContractTests = new Set([
+  'native manifests, named hooks and all progressive rules agree with package metadata',
   'development-workflow package includes check-updates skill assets',
   'documentation states evidence boundaries and manager entry points',
   'collaboration guidance defines vendor-neutral model tiers and team isolation',

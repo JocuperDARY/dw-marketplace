@@ -1,8 +1,9 @@
 {
   "name": "development-workflow",
-  "version": "5.15.0",
+  "version": "5.16.0",
   "description": "全流程开发准则：风险分级的诊断、规划、实现、验证与收尾。共16个 Skill（1个总纲 + 15个子 Skill），并含 hooks、rules 及环境健康检查。",
   "scripts": {
+    "install:antigravity": "node skills/dw-tooling/scripts/install-antigravity-plugin.js",
     "check:skills": "node skills/dw-tooling/scripts/check-skill-structure.js",
     "test": "npm run test:all",
     "validate": "npm run test:all",
@@ -16,7 +17,7 @@
   },
   "license": "Apache-2.0",
   "keywords": [
-    "claude-code", "workflow", "development", "verification",
+    "claude-code", "antigravity", "codex", "workflow", "development", "verification",
     "tdd", "diagnosis", "planning", "implementation",
     "optimization", "debugging", "tool-orchestration",
     "hooks", "rules"
@@ -28,6 +29,9 @@
   },
   "files": [
     ".claude-plugin/",
+    "plugin.json",
+    ".codex-plugin/",
+    "hooks.json",
     "hooks/",
     "skills/development-workflow/",
     "skills/dw-diagnosis/",

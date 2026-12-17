@@ -12,19 +12,30 @@ const skillDir = path.join(pluginRoot, 'skills', 'dw-file-governance');
 const scriptPath = path.join(skillDir, 'scripts', 'workspace_governance.py');
 
 function resolvePythonExecutable() {
-  const probeCode = 'import sys; assert sys.version_info >= (3, 9); print(sys.executable)';
+  const probeCode = `import sys
+if sys.version_info < (3, 9):
+    sys.exit(1)
+try:
+    import yaml
+except ImportError:
+    yaml = None
+print("yaml" if yaml is not None else "stdlib", sys.executable)`;
+  let fallback = null;
   const candidates = [process.env.DW_TEST_PYTHON_PATH, 'python', 'python3', 'py'].filter(Boolean);
   for (const candidate of candidates) {
     const res = childProcess.spawnSync(candidate, ['-B', '-c', probeCode], {
       encoding: 'utf8',
+      env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
       timeout: 10000,
       windowsHide: true,
     });
-    if (!res.error && res.status === 0 && res.stdout.trim()) {
-      return res.stdout.trim();
-    }
+    if (res.error || res.status !== 0) continue;
+    const match = /^(yaml|stdlib) (.+)$/.exec(res.stdout.trim());
+    if (!match) continue;
+    if (match[1] === 'yaml') return match[2];
+    fallback ??= match[2];
   }
-  return null;
+  return fallback;
 }
 
 const PYTHON_TEST_SUITE = String.raw`from __future__ import annotations
@@ -653,6 +664,33 @@ class FileGovernanceTests(unittest.TestCase):
 
     # 18-19: skill metadata, links, and JSON schemas
     def test_18_skill_md_frontmatter_line_limit_and_links(self) -> None:
+        try:
+            import yaml
+        except ModuleNotFoundError as error:
+            if error.name != "yaml":
+                raise
+            if os.environ.get("DW_REQUIRE_PYYAML") == "1":
+                self.fail("DW_REQUIRE_PYYAML=1 requires PyYAML in " + sys.executable)
+            yaml = None
+            print("SKIP_OPTIONAL_PYYAML: PyYAML unavailable, continuing stdlib checks in " + sys.executable)
+
+        skills = sorted((PLUGIN_ROOT / "skills").glob("*/SKILL.md"))
+        self.assertEqual(len(skills), 16)
+        for skill in skills:
+            with self.subTest(skill=skill.name, directory=skill.parent.name):
+                match = re.match(r"^---\n([\s\S]*?)\n---(?:\n|$)", skill.read_text(encoding="utf-8"))
+                self.assertIsNotNone(match)
+                line = re.search(r'^description: +(".*")$', match.group(1), re.MULTILINE)
+                self.assertIsNotNone(line)
+                description = json.loads(line.group(1))
+                self.assertIsInstance(description, str)
+                description.encode("utf-8")
+                if yaml is not None:
+                    fields = yaml.safe_load(match.group(1))
+                    self.assertIsInstance(fields, dict)
+                    self.assertIsInstance(fields.get("description"), str)
+                    self.assertEqual(fields["description"], description)
+
         self.assertTrue(SKILL_MD_PATH.is_file())
         self.assertFalse((SKILL_DIR / "references" / "dw-merge-checklist.md").exists())
         content = SKILL_MD_PATH.read_text(encoding="utf-8")
@@ -663,10 +701,16 @@ class FileGovernanceTests(unittest.TestCase):
         fields: dict[str, str] = {}
         for line in m.group(1).splitlines():
             self.assertFalse(line.startswith((" ", "\t")), line)
-            fm = re.match(r"^([a-z][a-z-]*):\s*(.*?)\s*$", line)
+            fm = re.fullmatch(r"([a-z][a-z-]*): +(.*)", line)
             self.assertIsNotNone(fm, line)
-            self.assertNotIn(fm.group(2), (">", ">-", "|", "|-"))
-            fields[fm.group(1)] = fm.group(2)
+            key, value = fm.groups()
+            self.assertNotIn(key, fields)
+            self.assertNotIn(value.strip(), ("", ">", ">-", "|", "|-"))
+            if key == "description":
+                self.assertTrue(value.startswith('"') and value.endswith('"'), line)
+                value = json.loads(value)
+                self.assertNotRegex(value, r"[\r\n]")
+            fields[key] = value
         self.assertEqual(fields.get("name"), "dw-file-governance")
         self.assertTrue(fields.get("description", "").startswith("Use when "))
 

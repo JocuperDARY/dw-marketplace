@@ -1,0 +1,657 @@
+#!/usr/bin/env node
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const { spawnSync } = require('child_process');
+const { assertNoLinkedAncestors, isWithin } = require('../../../hooks/session-rules');
+const { SKILL_IDS } = require('../../../hooks/skill-router');
+const { resolveHome } = require('../../../hooks/task-utils');
+const { checkSkillStructure } = require('./check-skill-structure');
+
+const PLUGIN_NAME = 'development-workflow';
+const CORE_ASSETS = [
+  'plugin.json', 'hooks.json', 'package.json', '.codex-plugin', '.claude-plugin',
+  'hooks', 'rules',
+];
+const BUNDLED_ASSETS = [
+  ...CORE_ASSETS, 'test', ...SKILL_IDS.map(id => 'skills/' + id),
+];
+const SKILLS_MODES = new Set(['bundled', 'companion']);
+const RETRYABLE_RENAME_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
+const DIRTY_NAMES = new Set(['.tmp', '__pycache__', '.git', 'node_modules', 'Microsoft']);
+const REQUIRED_COMPANION_FILES = [
+  'plugin.json',
+  '.claude-plugin/plugin.json',
+  '.codex-plugin/plugin.json',
+  'hooks.json',
+  'hooks/task-utils.js',
+  'hooks/session-rules.js',
+  'hooks/session-start.js',
+  'hooks/skill-router.js',
+  'hooks/tool-inventory.js',
+  'rules/development-workflow.md',
+  'rules/rules-selection.md',
+  'rules/ai-agent-dev.md',
+  'rules/ai-rag-system.md',
+  'rules/architecture-api-design.md',
+  'rules/security-code-audit.md',
+  'rules/security-pentest.md',
+  'rules/testing-methodology.md',
+];
+const REQUIRED_BUNDLED_FILES = [
+  ...REQUIRED_COMPANION_FILES,
+  ...SKILL_IDS.map(id => 'skills/' + id + '/SKILL.md'),
+];
+
+const json = value => JSON.stringify(value, null, 2) + '\n';
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const overlaps = (a, b) => isWithin(a, b) || isWithin(b, a);
+
+function sleepSync(ms) {
+  const delay = Math.max(0, Number(ms) || 0);
+  if (delay <= 0) return;
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay);
+  } catch {
+    const deadline = Date.now() + delay;
+    while (Date.now() < deadline) { /* bounded fallback wait */ }
+  }
+}
+
+function renameSyncWithRetry(from, to, { attempts = process.platform === 'win32' ? 10 : 1, baseDelayMs = 40 } = {}) {
+  const maxAttempts = Math.max(1, Number(attempts) || 1);
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      fs.renameSync(from, to);
+      return;
+    } catch (error) {
+      if (!RETRYABLE_RENAME_CODES.has(error?.code) || attempt >= maxAttempts) throw error;
+      sleepSync(baseDelayMs * attempt);
+    }
+  }
+}
+
+function isDirtyEntry(entryName) {
+  return DIRTY_NAMES.has(entryName) || /\.pyc$/i.test(entryName);
+}
+
+function guard(file) {
+  const absolute = path.resolve(file);
+  const boundary = path.parse(absolute).root;
+  if (process.platform === 'win32'
+    && (boundary.startsWith('\\\\') || /:|[. ](?:[\\/]|$)/.test(absolute.slice(boundary.length)))) {
+    throw new Error('Unsupported Windows path');
+  }
+  assertNoLinkedAncestors(boundary, absolute);
+}
+
+function realResolve(candidate) {
+  const absolute = path.resolve(candidate);
+  const parts = [];
+  let current = absolute;
+  while (!fs.existsSync(current)) {
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    parts.unshift(path.basename(current));
+    current = parent;
+  }
+  let base = current;
+  if (fs.existsSync(current)) {
+    try { base = fs.realpathSync.native(current); }
+    catch { base = current; }
+  }
+  return parts.length ? path.join(base, ...parts) : base;
+}
+
+function parse(args, env = process.env) {
+  const home = resolveHome(env);
+  const config = path.join(home, '.gemini', 'config');
+  const options = { target: path.join(config, 'plugins', PLUGIN_NAME), dryRun: true, dedupe: false, skillsMode: 'bundled' };
+  const seen = new Set();
+  for (let i = 0; i < args.length; i += 1) {
+    const rawFlag = args[i];
+    const flag = rawFlag.startsWith('--skills-mode=') ? '--skills-mode' : rawFlag;
+    if (seen.has(flag)) throw new Error('Duplicate option ' + flag);
+    seen.add(flag);
+    if (flag === '--execute') options.dryRun = false;
+    else if (flag === '--dedupe-loose-skills') options.dedupe = true;
+    else if (flag === '--skills-mode') {
+      const value = rawFlag.startsWith('--skills-mode=')
+        ? rawFlag.slice('--skills-mode='.length)
+        : args[++i];
+      if (!value?.trim() || !SKILLS_MODES.has(value.trim())) {
+        throw new Error('Invalid --skills-mode (expected bundled or companion)');
+      }
+      options.skillsMode = value.trim();
+    } else if (flag === '--target' || flag === '--workspace') {
+      const value = args[++i];
+      if (!value?.trim() || value.startsWith('--')) throw new Error('Missing path for ' + flag);
+      options[flag.slice(2)] = path.resolve(value);
+    } else if (flag !== '--dry-run' && flag !== '--json') {
+      throw new Error('Unknown option ' + flag);
+    }
+  }
+  if (!options.dryRun && seen.has('--dry-run')) throw new Error('Choose --execute or --dry-run');
+  if (options.skillsMode === 'companion' && options.dedupe) {
+    throw new Error('Cannot combine --skills-mode companion with --dedupe-loose-skills');
+  }
+  return options;
+}
+
+// Check every existing ancestor and each entry of trees we copy or move.
+// Uses PowerShell ConstrainedLanguage-compatible cmdlets (no .NET static calls).
+function inspect(paths, trees = []) {
+  for (const item of [...paths, ...trees]) guard(item);
+  if (process.platform !== 'win32') return;
+  const windowsRoot = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows';
+  const powershell = path.join(windowsRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const probePayload = JSON.stringify({ paths, trees })
+    .replace(/[^\x00-\x7f]/g, char => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0'));
+  const probe = spawnSync(powershell, ['-NoProfile', '-NonInteractive', '-Command', [
+    "$ErrorActionPreference = 'Stop'",
+    '$plan = $env:DW_INSTALL_PROBE | ConvertFrom-Json',
+    'function Test-InstallItem([string]$item, [bool]$tree) {',
+    '  try { $obj = Get-Item -LiteralPath $item -Force -ErrorAction Stop }',
+    '  catch [System.Management.Automation.ItemNotFoundException] { return }',
+    '  if (($obj.Attributes -band 1024) -or $obj.LinkType) { exit 1 }',
+    '  if ($tree -and $obj.PSIsContainer) {',
+    '    foreach ($child in Get-ChildItem -LiteralPath $item -Force -ErrorAction Stop) {',
+    '      Test-InstallItem $child.FullName $true',
+    '    }',
+    '  }',
+    '}',
+    'foreach ($item in @($plan.paths) + @($plan.trees)) {',
+    '  if (-not $item) { continue }',
+    '  $parent = $item',
+    '  while ($parent) {',
+    '    Test-InstallItem $parent $false',
+    '    $next = Split-Path -LiteralPath $parent',
+    '    if ($next -eq $parent) { break }',
+    '    $parent = $next',
+    '  }',
+    '}',
+    'foreach ($item in @($plan.trees)) {',
+    '  if (-not $item) { continue }',
+    '  Test-InstallItem $item $true',
+    '}',
+    'exit 0',
+  ].join('\n')], {
+    env: { ...process.env, DW_INSTALL_PROBE: probePayload },
+    timeout: 20000,
+    windowsHide: true,
+    stdio: 'ignore',
+  });
+  if (probe.error || probe.status !== 0) throw new Error('Cannot exclude Windows reparse points');
+}
+
+function snapshot(root, entries = fs.readdirSync(root).sort(), options = {}) {
+  const excludeDirty = Boolean(options.excludeDirty);
+  const rows = [];
+  function visit(relative) {
+    const baseName = path.basename(relative);
+    if (excludeDirty && isDirtyEntry(baseName)) return;
+    const file = path.join(root, relative);
+    const stat = fs.lstatSync(file);
+    if (stat.isSymbolicLink()) throw new Error('Linked entry refused');
+    if (stat.isDirectory()) {
+      rows.push({ path: relative, directory: true });
+      for (const entry of fs.readdirSync(file).sort()) {
+        if (excludeDirty && isDirtyEntry(entry)) continue;
+        visit(relative + '/' + entry);
+      }
+    } else if (stat.isFile()) {
+      rows.push({ path: relative, sha256: crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex') });
+    } else {
+      throw new Error('Special file refused');
+    }
+  }
+  for (const entry of entries) visit(entry);
+  return rows;
+}
+
+function copyVerified(from, to, rows) {
+  for (const row of rows) {
+    const dest = path.join(to, row.path);
+    if (row.directory) fs.mkdirSync(dest, { recursive: true });
+    else fs.copyFileSync(path.join(from, row.path), dest, fs.constants.COPYFILE_EXCL);
+  }
+  if (!same(snapshot(to), rows)) throw new Error('Staged file verification failed');
+}
+
+function validateStagedBundle(stagedRoot, skillsMode = 'bundled') {
+  const required = skillsMode === 'companion' ? REQUIRED_COMPANION_FILES : REQUIRED_BUNDLED_FILES;
+  for (const rel of required) {
+    const abs = path.join(stagedRoot, rel);
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+      throw new Error('Staged plugin missing required file: ' + rel);
+    }
+  }
+  if (skillsMode === 'companion' && fs.existsSync(path.join(stagedRoot, 'skills'))) {
+    throw new Error('Companion plugin must not include skills/');
+  }
+  const structure = checkSkillStructure({ pluginRoot: stagedRoot, companion: skillsMode === 'companion' });
+  if (!structure.ok) {
+    const summary = structure.issues.slice(0, 5).map(issue => `${issue.code}:${issue.file}`).join(', ');
+    throw new Error('Staged plugin failed structure validation: ' + summary);
+  }
+}
+
+function workspaceUpdate(rawWorkspace, target, home) {
+  if (!rawWorkspace) return null;
+  guard(rawWorkspace);
+  const workspace = realResolve(rawWorkspace);
+  const file = path.join(workspace, '.agents', 'plugins.json');
+  if (overlaps(file, target)) throw new Error('Workspace manifest overlaps installation');
+  inspect([file]);
+  if (!fs.existsSync(workspace) || !fs.statSync(workspace).isDirectory()) {
+    throw new Error('Expected an existing workspace directory');
+  }
+  let previous = null;
+  if (fs.existsSync(file)) {
+    if (!fs.lstatSync(file).isFile()) throw new Error('Invalid workspace manifest');
+    previous = fs.readFileSync(file, 'utf8');
+  }
+  const data = previous === null ? {} : JSON.parse(previous);
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    throw new Error('Invalid workspace manifest');
+  }
+  if (Object.hasOwn(data, 'entries')) {
+    if (!Array.isArray(data.entries)) throw new Error('Invalid workspace manifest');
+    for (const item of data.entries) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)
+        || typeof item.path !== 'string' || !item.path.trim()) {
+        throw new Error('Invalid workspace manifest entry');
+      }
+      if (Object.hasOwn(item, 'include_only')) {
+        if (!Array.isArray(item.include_only)
+          || item.include_only.some(v => typeof v !== 'string' || !v.trim())) {
+          throw new Error('Invalid workspace manifest include_only');
+        }
+      }
+    }
+  }
+
+  // Antigravity plugins.json scans entries[].path one level deep for plugin
+  // subdirectories, so register the parent directory with include_only.
+  const parentDir = path.dirname(target);
+  const pluginDirName = path.basename(target);
+  let entryPath;
+  if (isWithin(home, parentDir)) {
+    const rel = path.relative(home, parentDir).split(path.sep).join('/');
+    entryPath = rel ? '~/' + rel : '~';
+  } else if (process.platform === 'win32') {
+    throw new Error('Workspace manifest cannot reference a Windows path outside HOME');
+  } else {
+    entryPath = parentDir.split(path.sep).join('/');
+  }
+
+  data.entries ||= [];
+  const existingEntry = data.entries.find(item => item.path === entryPath);
+  if (existingEntry) {
+    if (Array.isArray(existingEntry.exclude) && existingEntry.exclude.includes(pluginDirName)) {
+      throw new Error('Workspace manifest explicitly excludes ' + pluginDirName);
+    }
+    if (Array.isArray(existingEntry.include_only)) {
+      if (existingEntry.include_only.includes(pluginDirName)) return null;
+      existingEntry.include_only = [...new Set([...existingEntry.include_only, pluginDirName])];
+    } else {
+      return null;
+    }
+  } else {
+    data.entries.push({ path: entryPath, include_only: [pluginDirName] });
+  }
+  return { file, previous, content: json(data) };
+}
+
+function captureSourceRows(sourceRoot, assets = BUNDLED_ASSETS) {
+  const rows = [];
+  for (const asset of [...assets].sort()) {
+    if (asset.startsWith('skills/') && !rows.some(row => row.path === 'skills')) {
+      rows.push({ path: 'skills', directory: true });
+    }
+    rows.push(...snapshot(sourceRoot, [asset], { excludeDirty: true }));
+  }
+  return rows;
+}
+
+function inspectLooseCoexistence(looseDir, ccSwitchSkillsDir) {
+  const present = [];
+  const missing = [];
+  let ccSwitchDetected = false;
+  try {
+    guard(ccSwitchSkillsDir);
+    ccSwitchDetected = fs.existsSync(ccSwitchSkillsDir) && fs.statSync(ccSwitchSkillsDir).isDirectory();
+  } catch {
+    ccSwitchDetected = false;
+  }
+  let looseReady = false;
+  try {
+    guard(looseDir);
+    looseReady = fs.existsSync(looseDir) && fs.statSync(looseDir).isDirectory();
+  } catch {
+    looseReady = false;
+  }
+  for (const id of SKILL_IDS) {
+    let found = false;
+    if (looseReady) {
+      const skillFile = path.join(looseDir, id, 'SKILL.md');
+      try { found = fs.statSync(skillFile).isFile(); }
+      catch { found = false; }
+    }
+    if (found) present.push(id);
+    else missing.push(id);
+  }
+  return { ccSwitchDetected, present, missing };
+}
+
+function skillRowsFromBundle(bundleRows, skillId) {
+  const prefix = `skills/${skillId}/`;
+  return bundleRows
+    .filter(row => row.path.startsWith(prefix))
+    .map(row => ({ ...row, path: row.path.slice(prefix.length) }));
+}
+
+function dedupeLooseSkills({ skills, target, archive }) {
+  const failedSkills = [];
+  for (const { id, dir, rows, archive: needsArchive } of skills) {
+    try {
+      inspect([], [dir]);
+      if (!same(snapshot(dir), rows)) {
+        throw new Error('Loose skill changed during installation');
+      }
+      if (needsArchive) {
+        if (!archive) throw new Error('Archive path missing before loose skill deletion');
+        const manifestFile = path.join(archive, 'manifest.json');
+        const archivedSkillDir = path.join(archive, id);
+        inspect([manifestFile], [archivedSkillDir]);
+        const manifest = JSON.parse(fs.readFileSync(manifestFile, 'utf8'));
+        const entry = Array.isArray(manifest?.skills)
+          ? manifest.skills.find(item => item?.name === id)
+          : null;
+        if (!entry || !same(entry.files, rows)) {
+          throw new Error('Archive manifest does not match loose skill');
+        }
+        if (!same(snapshot(archivedSkillDir), rows)) {
+          throw new Error('Archived skill copy does not match loose skill');
+        }
+      } else {
+        const installedSkillDir = path.join(target, 'skills', id);
+        inspect([], [installedSkillDir]);
+        if (!same(snapshot(installedSkillDir), rows)) {
+          throw new Error('Installed skill copy does not match loose skill');
+        }
+      }
+      fs.rmSync(dir, { recursive: true });
+    } catch (error) {
+      failedSkills.push({ id, error: error.message });
+    }
+  }
+  return { dedupeComplete: failedSkills.length === 0, failedSkills };
+}
+
+function run({ target: rawTarget, workspace: rawWorkspace, dryRun, dedupe, skillsMode = 'bundled', sourceRoot }, env = process.env) {
+  if (!SKILLS_MODES.has(skillsMode)) {
+    throw new Error('Invalid --skills-mode (expected bundled or companion)');
+  }
+  if (skillsMode === 'companion' && dedupe) {
+    throw new Error('Cannot combine --skills-mode companion with --dedupe-loose-skills');
+  }
+  const assets = skillsMode === 'companion' ? CORE_ASSETS : BUNDLED_ASSETS;
+  const rawSource = sourceRoot ? path.resolve(sourceRoot) : path.resolve(__dirname, '../../..');
+  const rawHome = resolveHome(env);
+  guard(rawHome);
+  guard(rawTarget);
+  guard(rawSource);
+
+  const home = realResolve(rawHome);
+  const target = realResolve(rawTarget);
+  const source = realResolve(rawSource);
+  const targetParent = path.dirname(target);
+  const targetRoot = path.parse(target).root;
+  const geminiRoot = path.join(home, '.gemini');
+  const config = path.join(geminiRoot, 'config');
+  const pluginsRoot = path.join(config, 'plugins');
+  const loose = path.join(config, 'skills');
+  const ccSwitchSkills = path.join(home, '.cc-switch', 'skills');
+  const skillsArchive = path.join(config, 'skills-archive');
+  // Place previous-install backup adjacent to target's parent so it always
+  // stays on the same filesystem volume (no EXDEV) and outside active plugins/.
+  const pluginsArchive = targetParent + '-archive';
+  const sources = assets.map(asset => path.join(source, asset));
+
+  const insideGemini = isWithin(geminiRoot, target);
+  const strictlyUnderPlugins = isWithin(pluginsRoot, target)
+    && path.resolve(target).toLowerCase() !== path.resolve(pluginsRoot).toLowerCase();
+
+  if (targetParent === targetRoot
+    || overlaps(target, source)
+    || isWithin(target, config)
+    || isWithin(target, home)
+    || (insideGemini && !strictlyUnderPlugins)
+    || [...sources, loose, skillsArchive, pluginsArchive,
+      path.join(config, 'config.json'), path.join(config, 'mcp_config.json')].some(file => overlaps(file, target))) {
+    throw new Error('Unsafe installation target');
+  }
+
+  const update = workspaceUpdate(rawWorkspace, target, home);
+  const candidates = dedupe ? SKILL_IDS.map(id => path.join(loose, id)) : [];
+  const inspectPaths = [];
+  if (dedupe) inspectPaths.push(skillsArchive);
+  inspectPaths.push(pluginsArchive);
+  inspect(inspectPaths, [...sources, target, ...candidates]);
+
+  const existing = fs.existsSync(target);
+  if (existing) {
+    const targetStat = fs.lstatSync(target);
+    if (!targetStat.isDirectory()) {
+      throw new Error('Unsafe installation target: existing path is not a directory');
+    }
+    const manifestPath = path.join(target, 'plugin.json');
+    if (fs.readdirSync(target).length > 0) {
+      if (!fs.existsSync(manifestPath) || !fs.lstatSync(manifestPath).isFile()) {
+        throw new Error('Refusing unrelated installation');
+      }
+      let existingManifest;
+      try { existingManifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')); }
+      catch { throw new Error('Refusing unrelated installation'); }
+      if (existingManifest?.name !== PLUGIN_NAME) {
+        throw new Error('Refusing unrelated installation');
+      }
+    }
+  }
+
+  // Validate the full source repository even during --dry-run preview.
+  validateStagedBundle(source, 'bundled');
+
+  // Single authoritative source snapshot for both preview and staged copy.
+  const sourceRows = captureSourceRows(source, assets);
+  const coexistence = inspectLooseCoexistence(loose, ccSwitchSkills);
+  const previewSkills = [];
+  for (const dir of candidates) {
+    if (!fs.existsSync(dir)) continue;
+    const id = path.basename(dir);
+    const rows = snapshot(dir);
+    previewSkills.push({ id, dir, rows, archive: !same(rows, skillRowsFromBundle(sourceRows, id)) });
+  }
+  const plan = {
+    dryRun,
+    skillsMode,
+    target,
+    updateWorkspace: Boolean(update),
+    replace: existing,
+    ccSwitchDetected: coexistence.ccSwitchDetected,
+    coexistingLooseSkills: coexistence.present,
+    ...(skillsMode === 'companion' ? { missingLooseSkills: coexistence.missing } : {}),
+    dedupe: previewSkills.map(({ id, archive }) => ({ id, archive })),
+  };
+  if (skillsMode === 'bundled' && !dedupe && coexistence.present.length > 0) {
+    plan.coexistenceHint = 'DW skills already exist under ~/.gemini/config/skills/; use --skills-mode companion to coexist with cc-switch without duplicating skills.';
+  }
+  if (dryRun) return plan;
+
+  const runId = Date.now() + '-' + crypto.randomBytes(6).toString('hex');
+  const parent = targetParent;
+  fs.mkdirSync(parent, { recursive: true });
+  const archivePreexisted = fs.existsSync(pluginsArchive);
+  fs.mkdirSync(pluginsArchive, { recursive: true, mode: 0o700 });
+  const stage = fs.mkdtempSync(path.join(pluginsArchive, '.dw-stage-'));
+  const next = path.join(stage, 'next');
+  const temp = update && update.file + '.' + runId;
+  let archiveStage = null;
+  let old = null;
+  let moved = false;
+  let installed = false;
+  let committed = false;
+  let stagedManifest = false;
+  let primaryError = null;
+  const rollbackErrors = [];
+  let rollbackComplete = true;
+
+  try {
+    fs.mkdirSync(next);
+    copyVerified(source, next, sourceRows);
+    validateStagedBundle(next, skillsMode);
+
+    // Compute archive requirement against the validated staged skills (never raw source).
+    const skills = [];
+    for (const { id, dir, rows } of previewSkills) {
+      const stagedSkillRows = snapshot(path.join(next, 'skills', id));
+      skills.push({ id, dir, rows, archive: !same(rows, stagedSkillRows) });
+    }
+    plan.dedupe = skills.map(({ id, archive }) => ({ id, archive }));
+
+    if (update) {
+      fs.mkdirSync(path.dirname(update.file), { recursive: true });
+      fs.writeFileSync(temp, update.content, { flag: 'wx' });
+      stagedManifest = true;
+    }
+
+    const changed = skills.filter(skill => skill.archive);
+    if (changed.length) {
+      fs.mkdirSync(skillsArchive, { recursive: true });
+      archiveStage = path.join(skillsArchive, '.archive-tmp-' + runId);
+      const archiveFinal = path.join(skillsArchive, runId);
+      fs.mkdirSync(archiveStage, { mode: 0o700 });
+      for (const { dir, id, rows } of changed) {
+        const dest = path.join(archiveStage, id);
+        fs.mkdirSync(dest);
+        copyVerified(dir, dest, rows);
+      }
+      const record = { algorithm: 'SHA-256', skills: changed.map(({ id, rows }) => ({ name: id, files: rows })) };
+      const manifestFile = path.join(archiveStage, 'manifest.json');
+      fs.writeFileSync(manifestFile, json(record), { flag: 'wx' });
+      const verifiedRecord = JSON.parse(fs.readFileSync(manifestFile, 'utf8'));
+      if (!same(verifiedRecord, record)) throw new Error('Archive manifest verification failed');
+      renameSyncWithRetry(archiveStage, archiveFinal);
+      archiveStage = null;
+      plan.archive = archiveFinal;
+    }
+
+    inspect(
+      [...(update ? [update.file, temp] : []), pluginsArchive],
+      [target, stage, ...candidates],
+    );
+
+    if (existing) {
+      const backupRunDir = path.join(pluginsArchive, runId);
+      fs.mkdirSync(backupRunDir, { recursive: true, mode: 0o700 });
+      old = path.join(backupRunDir, 'previous');
+      renameSyncWithRetry(target, old);
+      moved = true;
+    }
+    renameSyncWithRetry(next, target);
+    installed = true;
+
+    if (update) {
+      const current = fs.existsSync(update.file) ? fs.readFileSync(update.file, 'utf8') : null;
+      if (current !== update.previous) throw new Error('Workspace manifest changed during installation');
+      renameSyncWithRetry(temp, update.file);
+      stagedManifest = false;
+    }
+
+    committed = true;
+    if (moved) plan.previous = old;
+
+    const { dedupeComplete, failedSkills } = dedupeLooseSkills({ skills, target, archive: plan.archive || null });
+    plan.dedupeComplete = dedupeComplete;
+    if (!dedupeComplete) {
+      const err = new Error('Loose skill dedupe partially failed');
+      err.details = {
+        dedupeComplete: false,
+        archive: plan.archive || null,
+        previous: plan.previous || null,
+        failedSkills,
+      };
+      throw err;
+    }
+  } catch (error) {
+    primaryError = error;
+  } finally {
+    if (!committed) {
+      if (installed) {
+        try { renameSyncWithRetry(target, next); installed = false; }
+        catch (err) { rollbackComplete = false; rollbackErrors.push('restore-next: ' + err.message); }
+      }
+      if (moved && old) {
+        try { renameSyncWithRetry(old, target); moved = false; }
+        catch (err) { rollbackComplete = false; rollbackErrors.push('restore-previous: ' + err.message); }
+      }
+    }
+    if (stagedManifest && temp) {
+      try { fs.unlinkSync(temp); }
+      catch (err) { rollbackErrors.push('cleanup-manifest: ' + err.message); }
+    }
+    if (archiveStage) {
+      try { fs.rmSync(archiveStage, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
+      catch (err) { rollbackErrors.push('cleanup-archive-stage: ' + err.message); }
+    }
+    try { fs.rmSync(stage, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
+    catch (err) { rollbackErrors.push('cleanup-stage: ' + err.message); }
+    if (!archivePreexisted && !moved) {
+      try {
+        if (fs.existsSync(pluginsArchive) && fs.readdirSync(pluginsArchive).length === 0) {
+          fs.rmdirSync(pluginsArchive);
+        }
+      } catch { /* best-effort empty archive cleanup */ }
+    }
+  }
+
+  if (primaryError) {
+    primaryError.details = {
+      installed,
+      rollbackComplete,
+      rollbackErrors,
+      previous: moved ? old : (plan.previous || null),
+      archive: plan.archive || null,
+      failedSkills: [],
+      ...(primaryError.details || {}),
+    };
+    throw primaryError;
+  }
+  return plan;
+}
+
+module.exports = {
+  dedupeLooseSkills,
+  parse,
+  realResolve,
+  renameSyncWithRetry,
+  resolveHome,
+  run,
+  snapshot,
+};
+
+if (require.main === module) {
+  const args = process.argv.slice(2);
+  try {
+    const plan = run(parse(args));
+    process.stdout.write(args.includes('--json') ? json(plan) : (plan.dryRun ? 'Dry run' : 'Installed') + '\n' + json(plan));
+  } catch (error) {
+    const payload = { error: error.message, ...(error.details || {}) };
+    if (args.includes('--json')) process.stdout.write(json(payload));
+    else console.error(error.details ? `${error.message} (${JSON.stringify(error.details)})` : error.message);
+    process.exitCode = 1;
+  }
+}

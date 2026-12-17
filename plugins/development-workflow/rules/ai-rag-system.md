@@ -1,3 +1,7 @@
+---
+trigger: model_decision
+description: "Use when building or evaluating retrieval, indexing, reranking, or grounded answers."
+---
 # RAG 系统设计
 
 ## 核心原则

@@ -1,3 +1,7 @@
+---
+trigger: model_decision
+description: "Use when reviewing code for data handling, trust boundaries, and secure defaults."
+---
 # 代码安全审计
 
 ## 核心原则

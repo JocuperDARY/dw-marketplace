@@ -1,13 +1,15 @@
 'use strict';
 
 const fs = require('fs');
-const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const { spawnSync } = require('child_process');
-const { discoverMcpConfigurations, enabledPluginIds, pluginInstallPaths } = require('../../../hooks/tool-inventory');
+const { SKILL_IDS } = require('../../../hooks/skill-router');
+const { inspectNativeHooksManifest, resolveHome } = require('../../../hooks/task-utils');
+const { checkPath, directories, discoverAntigravityPlugins, discoverMcpConfigurations, enabledPluginIds, pluginInstallPaths } = require('../../../hooks/tool-inventory');
 
 async function main() {
+const home = resolveHome();
 const argv = process.argv.slice(2);
 const options = {
   posixProcessGroup: argv.includes('--posix-process-group'),
@@ -17,7 +19,7 @@ const options = {
   noReport: argv.includes('--no-report'),
   projectPath: process.cwd(),
   timeoutSec: 20,
-  reportDirectory: path.join(os.homedir(), '.claude', 'scripts'),
+  reportDirectory: path.join(home, '.claude', 'scripts'),
 };
 for (let i = 0; i < argv.length; i += 1) {
   if (argv[i] === '--python-path' && argv[i + 1] && !argv[i + 1].startsWith('--')) options.pythonPath = argv[++i];
@@ -53,7 +55,7 @@ function add(category, component, status, detail, data = {}) {
 }
 function readJson(file) { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; } }
 function exists(file) { try { return fs.existsSync(file); } catch { return false; } }
-function countDirs(dir) { try { return fs.readdirSync(dir, { withFileTypes: true }).filter(e => e.isDirectory()).length; } catch { return null; } }
+function countDirs(dir) { try { return fs.readdirSync(dir, { withFileTypes: true }).filter(e => e.isDirectory() && !e.isSymbolicLink() && !e.name.startsWith('.')).length; } catch { return null; } }
 const commandPaths = new Map();
 function commandPath(name) {
   if (commandPaths.has(name)) return commandPaths.get(name);
@@ -143,7 +145,7 @@ async function pipVersion(pkg) {
   return version ? { status: 'OK', detail: `pip package v${version}` } : { status: 'WARN', detail: 'pip version response invalid' };
 }
 function codexMcpNames() {
-  const file = path.join(os.homedir(), '.codex', 'config.toml');
+  const file = path.join(home, '.codex', 'config.toml');
   if (!exists(file)) return [];
   try { return fs.readFileSync(file, 'utf8').split(/\r?\n/).map(l => { const m = l.match(/^\s*\[mcp_servers\.([^\.\]]+)/); return m && m[1]; }).filter(Boolean); }
   catch { add('Codex', 'MCP configuration', 'WARN', 'configuration could not be read'); return []; }
@@ -199,22 +201,104 @@ async function checkRemote(deps) {
 }
 
 const deps = await npmGlobals();
-const settings = readJson(path.join(os.homedir(), '.claude', 'settings.json'));
-const mcpConfigurations = discoverMcpConfigurations(os.homedir(), pluginInstallPaths(os.homedir(), enabledPluginIds(os.homedir())), options.projectPath);
-const claudeMcp = new Set(mcpConfigurations.map(item => item.name));
+const settings = readJson(path.join(home, '.claude', 'settings.json'));
+const antigravityPlugins = discoverAntigravityPlugins(home, options.projectPath);
+const mcpConfigurations = discoverMcpConfigurations(home, pluginInstallPaths(home, enabledPluginIds(home)), options.projectPath, antigravityPlugins);
+const claudeMcp = new Set(mcpConfigurations.filter(item => item.host !== 'antigravity').map(item => item.name));
+const agyMcp = new Set(mcpConfigurations.filter(item => item.host === 'antigravity').map(item => item.name));
+function agyRegistration(category, name) {
+  const found = agyMcp.has(name);
+  add(category, 'Antigravity MCP registration', found ? 'OK' : 'INFO',
+    found ? name + ' configured; live availability unchecked' : 'not found in supported local config');
+}
+function isSafeFile(target) {
+  try {
+    checkPath(target);
+    return fs.statSync(target).isFile();
+  } catch {
+    return false;
+  }
+}
+function countSkillPackageEntries(skillsRoot) {
+  let present = 0;
+  for (const id of SKILL_IDS) {
+    if (isSafeFile(path.join(skillsRoot, id, 'SKILL.md'))) present += 1;
+  }
+  return present;
+}
+function bundleState({ name, installPath }, externalSkillsDir) {
+  if (name !== 'development-workflow') return { kind: 'other' };
+  const manifestFiles = ['plugin.json', '.claude-plugin/plugin.json', '.codex-plugin/plugin.json'];
+  const coreFiles = [
+    'hooks/task-utils.js',
+    'hooks/session-rules.js',
+    'hooks/session-start.js',
+    'hooks/skill-router.js',
+    'hooks/tool-inventory.js',
+    'rules/development-workflow.md',
+    'rules/rules-selection.md',
+    'rules/ai-agent-dev.md',
+    'rules/ai-rag-system.md',
+    'rules/architecture-api-design.md',
+    'rules/security-code-audit.md',
+    'rules/security-pentest.md',
+    'rules/testing-methodology.md',
+  ];
+  for (const file of manifestFiles) {
+    const target = path.join(installPath, file);
+    try {
+      checkPath(target);
+      if (!fs.statSync(target).isFile()) return { kind: 'incomplete' };
+      const parsed = JSON.parse(fs.readFileSync(target, 'utf8'));
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { kind: 'incomplete' };
+      if (typeof parsed.version !== 'string' || !parsed.version.trim()) return { kind: 'incomplete' };
+      if (file === 'plugin.json' && parsed.disabled === true) return { kind: 'incomplete' };
+    } catch {
+      return { kind: 'incomplete' };
+    }
+  }
+  try {
+    const hooksTarget = path.join(installPath, 'hooks.json');
+    checkPath(hooksTarget);
+    if (!fs.statSync(hooksTarget).isFile()) return { kind: 'incomplete' };
+    const parsedHooks = JSON.parse(fs.readFileSync(hooksTarget, 'utf8'));
+    const registeredScripts = inspectNativeHooksManifest(parsedHooks);
+    if (!registeredScripts.includes('session-start.js') || !registeredScripts.includes('skill-router.js')) {
+      return { kind: 'incomplete' };
+    }
+  } catch {
+    return { kind: 'incomplete' };
+  }
+  if (!coreFiles.every(file => isSafeFile(path.join(installPath, file)))) {
+    return { kind: 'incomplete' };
+  }
+  const bundledSkillsDir = path.join(installPath, 'skills');
+  if (fs.existsSync(bundledSkillsDir)) {
+    const bundledCount = countSkillPackageEntries(bundledSkillsDir);
+    return { kind: bundledCount === SKILL_IDS.length ? 'full' : 'incomplete' };
+  }
+  const externalCount = countSkillPackageEntries(externalSkillsDir);
+  return externalCount === SKILL_IDS.length
+    ? { kind: 'companion' }
+    : { kind: 'companion-missing-skills', present: externalCount };
+}
 const codexMcp = codexMcpNames();
 section('1. Claude Code and plugins');
 await checkCli('Claude', 'claude', 'Claude Code CLI', '@anthropic-ai/claude-code', deps);
 if (settings) add('Claude', 'enabledPlugins', 'INFO', `${Object.keys(settings.enabledPlugins || {}).length} configured`); else add('Claude', 'settings.json', 'WARN', 'not found or invalid JSON');
-const cacheCount = countDirs(path.join(os.homedir(), '.claude', 'plugins', 'cache')); add('Claude', 'plugin cache', 'INFO', cacheCount == null ? 'not found' : `${cacheCount} marketplace cache directories`);
+const cacheCount = countDirs(path.join(home, '.claude', 'plugins', 'cache')); add('Claude', 'plugin cache', 'INFO', cacheCount == null ? 'not found' : `${cacheCount} marketplace cache directories`);
 section('2. MCP servers'); if (claudeMcp.size) { add('MCP', 'Claude MCP servers', 'INFO', `${claudeMcp.size} configured; live availability unchecked`); for (const n of [...claudeMcp].sort()) add('MCP', n, 'INFO', 'configured; live availability unchecked'); } else add('MCP', 'Claude MCP servers', 'INFO', 'no configured entries found in supported local sources');
-section('3. CodeGraph'); await checkCli('CodeGraph', 'codegraph', 'CodeGraph CLI', '@colbymchenry/codegraph', deps); add('CodeGraph', 'Claude MCP registration', claudeMcp.has('codegraph') ? 'OK' : 'WARN', claudeMcp.has('codegraph') ? 'codegraph configured' : 'codegraph not found in Claude MCP config'); add('CodeGraph', 'Codex MCP registration', codexMcp.includes('codegraph') ? 'OK' : 'INFO', codexMcp.includes('codegraph') ? 'codegraph configured' : 'not registered in Codex config'); add('CodeGraph', 'project index', exists(path.join(options.projectPath, '.codegraph')) ? 'OK' : 'INFO', exists(path.join(options.projectPath, '.codegraph')) ? '.codegraph exists in project' : 'current project is not indexed'); add('CodeGraph', 'global index directory', exists(path.join(os.homedir(), '.claude', '.codegraph')) ? 'OK' : 'INFO', exists(path.join(os.homedir(), '.claude', '.codegraph')) ? 'global index exists' : 'not found');
+add('MCP', 'Antigravity MCP servers', 'INFO', agyMcp.size + ' configured; live availability unchecked');
+for (const name of [...agyMcp].sort()) add('MCP', name, 'INFO', 'configured for Antigravity; live availability unchecked');
+section('3. CodeGraph'); await checkCli('CodeGraph', 'codegraph', 'CodeGraph CLI', '@colbymchenry/codegraph', deps); add('CodeGraph', 'Claude MCP registration', claudeMcp.has('codegraph') ? 'OK' : 'WARN', claudeMcp.has('codegraph') ? 'codegraph configured' : 'codegraph not found in Claude MCP config'); add('CodeGraph', 'Codex MCP registration', codexMcp.includes('codegraph') ? 'OK' : 'INFO', codexMcp.includes('codegraph') ? 'codegraph configured' : 'not registered in Codex config'); add('CodeGraph', 'project index', exists(path.join(options.projectPath, '.codegraph')) ? 'OK' : 'INFO', exists(path.join(options.projectPath, '.codegraph')) ? '.codegraph exists in project' : 'current project is not indexed'); add('CodeGraph', 'global index directory', exists(path.join(home, '.claude', '.codegraph')) ? 'OK' : 'INFO', exists(path.join(home, '.claude', '.codegraph')) ? 'global index exists' : 'not found');
+agyRegistration('CodeGraph', 'codegraph');
 section('4. OpenSpec'); await checkCli('OpenSpec', 'openspec', 'OpenSpec CLI', '@fission-ai/openspec', deps); const specRoot = path.join(options.projectPath, 'openspec'); if (exists(specRoot)) add('OpenSpec', 'project directory', 'OK', `openspec/ exists; specs=${countDirs(path.join(specRoot, 'specs')) || 0}, changes=${countDirs(path.join(specRoot, 'changes')) || 0}`); else add('OpenSpec', 'project directory', 'INFO', 'current project has no openspec/ directory'); const omcp = await pipVersion('openspec-mcp'); add('OpenSpec', 'openspec-mcp', omcp.status, omcp.detail); add('OpenSpec', 'Claude MCP registration', 'INFO', claudeMcp.has('openspec') ? 'openspec configured; live availability unchecked' : 'not found in supported local config'); add('OpenSpec', 'Codex MCP registration', 'INFO', codexMcp.some(n => n.includes('openspec')) ? 'openspec configured; live availability unchecked' : 'not found in supported local config');
+agyRegistration('OpenSpec', 'openspec');
 section('5. Codex');
 await checkCli('Codex', 'codex', 'Codex CLI', '@openai/codex', deps);
-const cconfig = path.join(os.homedir(), '.codex', 'config.toml');
+const cconfig = path.join(home, '.codex', 'config.toml');
 add('Codex', 'config.toml', exists(cconfig) ? 'OK' : 'WARN', exists(cconfig) ? 'exists; sensitive values not printed' : 'not found');
-const cv = readJson(path.join(os.homedir(), '.codex', 'version.json'));
+const cv = readJson(path.join(home, '.codex', 'version.json'));
 if (cv) {
   const installed = versions.get('codex').version;
   const latest = safeVersion(cv.latest_version);
@@ -227,11 +311,30 @@ if (cv) {
   add('Codex', 'version cache age', !Number.isFinite(age) || age < 0 || age > 7 ? 'WARN' : 'OK', Number.isFinite(age) && age >= 0 ? `last checked ${age.toFixed(1)} days ago` : 'last_checked_at invalid or in the future');
 } else add('Codex', 'version.json', 'INFO', 'not found or invalid JSON');
 add('Codex', 'MCP servers', 'INFO', codexMcp.length ? `${codexMcp.length} configured; live availability unchecked` : 'none configured');
-const codexSkills = countDirs(path.join(os.homedir(), '.codex', 'skills'));
+const codexSkills = countDirs(path.join(home, '.codex', 'skills'));
 add('Codex', 'skills', 'INFO', codexSkills == null ? 'skills directory not found' : `${codexSkills} installed`);
-const codexRules = countDirs(path.join(os.homedir(), '.codex', 'rules'));
+const codexRules = countDirs(path.join(home, '.codex', 'rules'));
 if (codexRules != null) add('Codex', 'rules', 'INFO', `${codexRules} installed`);
-section('6. Skills'); for (const [label, dir, detail] of [['CC Switch skills', path.join(os.homedir(), '.cc-switch', 'skills'), 'update via CC Switch workflow'], ['Claude local skills', path.join(os.homedir(), '.claude', 'skills'), ''], ['Codex skills', path.join(os.homedir(), '.codex', 'skills'), '']]) { const n=countDirs(dir); add('Skills', label, 'INFO', n == null ? 'not found' : `${n} installed${detail ? `; ${detail}` : ''}`); }
+section('6. Skills'); for (const [label, dir, detail] of [['CC Switch skills', path.join(home, '.cc-switch', 'skills'), 'update via CC Switch workflow'], ['Claude local skills', path.join(home, '.claude', 'skills'), ''], ['Codex skills', path.join(home, '.codex', 'skills'), '']]) { const n=countDirs(dir); add('Skills', label, 'INFO', n == null ? 'not found' : `${n} installed${detail ? `; ${detail}` : ''}`); }
+const localSkillsDir = path.join(home, '.gemini', 'config', 'skills');
+const localSkills = directories(localSkillsDir);
+add('Skills', 'Antigravity local skills', 'INFO', localSkills.length + ' directories on disk');
+const bundleStates = antigravityPlugins.map(plugin => bundleState(plugin, localSkillsDir));
+const externalDwCount = countSkillPackageEntries(localSkillsDir);
+if (bundleStates.some(item => item.kind === 'full')) {
+  add('Plugins', 'Antigravity plugins', 'OK',
+    antigravityPlugins.length + ' discovered; development-workflow full plugin bundle present'
+    + (externalDwCount === SKILL_IDS.length ? ' (with coexisting local skills)' : '') + '; UI overrides unchecked');
+} else if (bundleStates.some(item => item.kind === 'companion')) {
+  add('Plugins', 'Antigravity plugins', 'OK',
+    antigravityPlugins.length + ' discovered; development-workflow companion bundle present (hooks/rules coexisting with Antigravity local skills); UI overrides unchecked');
+} else {
+  const partialCompanion = bundleStates.find(item => item.kind === 'companion-missing-skills');
+  add('Plugins', 'Antigravity plugins', 'INFO', partialCompanion
+    ? antigravityPlugins.length + ' discovered; development-workflow companion runtime present, external local skills incomplete ('
+      + partialCompanion.present + '/' + SKILL_IDS.length + '); UI overrides unchecked'
+    : antigravityPlugins.length + ' discovered; development-workflow full plugin bundle not confirmed; UI overrides unchecked');
+}
 await checkRemote(deps);
 const summary = { command_backend: options.posixProcessGroup ? 'posix-process-group' : process.platform === 'win32' ? 'windows-job' : 'hold', escaped_descendants: process.platform === 'win32' ? 'job-bound' : 'unverified', generated_at: new Date().toISOString(), project_path: options.projectPath, check_remote: !options.noRemote, no_remote: options.noRemote, has_update: hasUpdate, has_warn: hasWarn, has_error: hasError, item_count: rows.length };
 let reportMessage = 'Report file skipped because --no-report was specified';

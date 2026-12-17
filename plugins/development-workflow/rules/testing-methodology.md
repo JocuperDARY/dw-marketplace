@@ -1,3 +1,7 @@
+---
+trigger: model_decision
+description: "Use when selecting test layers, fixtures, regression cases, or coverage criteria."
+---
 # 测试策略
 
 ## 核心原则

@@ -1,3 +1,7 @@
+---
+trigger: model_decision
+description: "Use when designing or reviewing agent tools, memory, delegation, and evaluation."
+---
 # AI Agent 开发
 
 ## 核心原则

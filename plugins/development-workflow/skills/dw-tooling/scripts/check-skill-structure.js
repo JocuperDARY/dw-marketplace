@@ -4,6 +4,7 @@
 const fs = require('fs');
 const path = require('path');
 const { ROUTES, SKILL_IDS } = require('../../../hooks/skill-router.js');
+const { inspectNativeHooksManifest } = require('../../../hooks/task-utils.js');
 const DEFAULT_ROOT = path.resolve(__dirname, '../../..');
 const COVERAGE_CATALOG = 'skills/dw-tooling/references/automation-coverage.json';
 // Include native and other source languages when new implementations are added.
@@ -24,18 +25,96 @@ function inside(root, target) {
   return relative === '' || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative));
 }
 
-function frontmatter(content) {
-  const match = content.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
-  const fields = {};
-  for (const line of (match ? match[1] : '').split(/\r?\n/)) {
-    const field = line.match(/^([a-z][a-z-]*):\s*(.*?)\s*$/);
-    if (field) fields[field[1]] = field[2].replace(/^(['"])(.*)\1$/, '$2');
-  }
-  return fields;
+function invalidYaml(line, reason) {
+  const error = new SyntaxError('Line ' + line + ': ' + reason);
+  error.code = 'SKILL_FRONTMATTER_YAML_INVALID';
+  error.line = line;
+  throw error;
 }
 
-function stripFencedCode(content) {
-  return content.replace(/^\s*(`{3,}|~{3,})[^\n]*\n[\s\S]*?^\s*\1\s*$/gm, '');
+// The supported subset must remain text in both YAML 1.1 and 1.2 readers.
+const INVALID_CHARACTER = /[\x00-\x08\x0a-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff\ufeff\ufffe\uffff]/u;
+function implicitYamlType(value) {
+  return /^(?:<<|=|~|null|true|false|yes|no|on|off|[-+]?\.(?:inf|nan))$/i.test(value)
+    || /^[-+]?(?:0x[\da-f_]+|0o[0-7_]+|0b[01_]+)$/i.test(value)
+    || /^[-+]?(?:\d[\d_]*(?:\.[\d_]*)?|\.[\d_]+)(?:e[-+]?\d[\d_]*)?$/i.test(value)
+    || /^[-+]?\d[\d_]*(?::[0-5]?\d)+(?:\.[\d_]*)?$/.test(value)
+    || /^\d{4}-\d{2}-\d{2}(?:[ Tt]|$)/.test(value)
+    || /^\d{4}-\d\d?-\d\d?(?:$|[Tt ]\d\d?:\d\d:\d\d)/.test(value);
+}
+
+// Skill metadata is a flat string map. Only quoted values may have a comment.
+function scalar(raw, line) {
+  let value;
+  if (raw.startsWith('"') || raw.startsWith("'")) {
+    const quoted = /^(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*')/.exec(raw);
+    if (!quoted) invalidYaml(line, 'Unclosed quoted scalar');
+    if (!/^(?: *| +#.*)$/.test(raw.slice(quoted[0].length))) {
+      invalidYaml(line, 'Expected whitespace before a trailing comment');
+    }
+    if (raw.startsWith('"')) {
+      // YAML readers need a Unicode scalar per escape. Skip escaped backslashes.
+      for (const escape of quoted[0].matchAll(/\\(?:u[\da-f]{4}|.)/gi)) {
+        if (/^\\u[dD][89a-fA-F]/.test(escape[0])) invalidYaml(line, 'Use a literal Unicode character');
+      }
+      try { value = JSON.parse(quoted[0]); }
+      catch { invalidYaml(line, 'Invalid JSON string or escape'); }
+    } else {
+      value = quoted[0].slice(1, -1).replace(/''/g, "'");
+    }
+  } else {
+    value = raw.replace(/ +$/, '');
+    if (implicitYamlType(value)) invalidYaml(line, 'Quote non-string YAML values');
+    if (/^[,\[\]{}>|*&!%@\x60]|^(?:[-?:]|\?-)(?:\s|$)|:(?:\s|$)|(?:^|\s)#/.test(value)) {
+      invalidYaml(line, 'Quote this scalar to avoid YAML indicators');
+    }
+  }
+  if (!value.trim()) invalidYaml(line, 'Expected a non-empty value');
+  if (INVALID_CHARACTER.test(value) || value.includes('\t')) invalidYaml(line, 'Invalid scalar character');
+  return value;
+}
+
+function frontmatter(content) {
+  if (content.startsWith('\uFEFF')) invalidYaml(1, 'Remove the UTF-8 BOM');
+  const lines = content.split(/\r?\n/);
+  if (lines[0] !== '---' || lines.length === 1) invalidYaml(1, 'Expected opening ---');
+  const fields = Object.create(null);
+  for (let i = 1; i < lines.length; i++) {
+    if (INVALID_CHARACTER.test(lines[i])) invalidYaml(i + 1, 'Invalid frontmatter character');
+    if (lines[i] === '---') {
+      if (i === 1) invalidYaml(2, 'Expected at least one field');
+      return fields;
+    }
+    const field = /^([a-z][a-z-]*): +([^ \t].*)$/.exec(lines[i]);
+    if (!field) invalidYaml(i + 1, 'Expected an unindented key: value');
+    const key = field[1];
+    if (implicitYamlType(key) || /^[yn]$/i.test(key)) invalidYaml(i + 1, 'Expected a string key');
+    if (Object.hasOwn(fields, key)) invalidYaml(i + 1, 'Duplicate key ' + key);
+    fields[key] = scalar(field[2], i + 1);
+  }
+  invalidYaml(lines.length + 1, 'Expected closing ---');
+}
+
+function stripFencedCode(content, auditLinks = false) {
+  let fence = '';
+  let anonymousStart = -1;
+  const prose = [];
+  const lines = content.split(/\r\n?|\n/);
+  for (const [index, line] of lines.entries()) {
+    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fence) {
+      if (marker && marker[1].startsWith(fence) && /^[ \t]*$/.test(marker[2])) fence = '';
+    } else if (marker && (marker[1][0] === '~' || !marker[2].includes('`'))) {
+      fence = marker[1];
+      anonymousStart = marker[2].trim() ? -1 : index;
+    } else {
+      prose.push(line);
+    }
+  }
+  // An unmatched bare delimiter can be a stray closer after inline code.
+  // Audit links in that ambiguous tail, but never count its headings.
+  if (auditLinks && fence && anonymousStart !== -1) return prose.concat(lines.slice(anonymousStart + 1)).join('\n');
+  return prose.join('\n');
 }
 
 function gfmHeadingSlug(raw) {
@@ -68,11 +147,12 @@ function extractHeadingAnchors(content) {
 }
 
 function markdownLinks(content) {
-  const prose = stripFencedCode(content);
+  // Four columns of indentation (including a tab stop) mark code samples.
+  const prose = stripFencedCode(content, true).replace(/^(?: {4}| {0,3}\t).*$/gm, '');
   const links = [];
   for (const match of prose.matchAll(/\[[^\]\n]*\]\(([^)\n]+)\)/g)) {
     const raw = match[1].trim().replace(/^<(.*)>$/, '$1');
-    if (/^[a-z][a-z0-9+.-]*:/i.test(raw)) continue;
+    if (/^[a-z][a-z0-9+.-]+:/i.test(raw) && !/^file:/i.test(raw)) continue;
     const hashIdx = raw.indexOf('#');
     const target = hashIdx === -1 ? raw : raw.slice(0, hashIdx);
     const rawAnchor = hashIdx === -1 ? '' : raw.slice(hashIdx + 1);
@@ -90,7 +170,7 @@ function markdownTargets(content) {
   return markdownLinks(content).map(link => link.target).filter(Boolean);
 }
 
-function checkSkillStructure({ pluginRoot = DEFAULT_ROOT, routes = ROUTES, skillIds = SKILL_IDS } = {}) {
+function checkSkillStructure({ pluginRoot = DEFAULT_ROOT, routes = ROUTES, skillIds = SKILL_IDS, companion = false } = {}) {
   const root = fs.realpathSync(pluginRoot);
   const issues = [];
   const files = [];
@@ -117,14 +197,18 @@ function checkSkillStructure({ pluginRoot = DEFAULT_ROOT, routes = ROUTES, skill
       else if (entry.isFile()) files.push(relative(target));
     }
   }
-  for (const directory of ['skills', 'hooks', 'rules', 'test']) {
+  if (companion && fs.existsSync(path.join(root, 'skills'))) {
+    add('COMPANION_SKILLS_PRESENT', 'skills', 'Companion bundle must not duplicate skills/');
+  }
+  const directories = companion ? ['hooks', 'rules'] : ['skills', 'hooks', 'rules', 'test'];
+  for (const directory of directories) {
     const target = path.join(root, directory);
     if (!fs.existsSync(target)) continue;
     if (fs.lstatSync(target).isSymbolicLink()) add('SYMLINK_NOT_INSPECTED', directory, 'Linked asset root');
     else walk(target);
   }
   const packageJson = json('package.json');
-  const manifest = json('test/test-manifest.json');
+  const manifest = companion ? null : json('test/test-manifest.json');
   const hooks = json('hooks/hooks.json');
   const declarations = Array.isArray(packageJson && packageJson.files) ? packageJson.files : [];
   // The allowlist is checked here; the package suite checks npm's actual archive selection.
@@ -134,22 +218,133 @@ function checkSkillStructure({ pluginRoot = DEFAULT_ROOT, routes = ROUTES, skill
     ));
     if (!included) add('ASSET_NOT_PACKAGED', file, 'Missing from package.json files declarations');
   }
-  const skillFiles = files.filter(file => /^skills\/[^/]+\/SKILL\.md$/.test(file));
+  const manifests = ['.claude-plugin/plugin.json', 'plugin.json', '.codex-plugin/plugin.json'];
+  const surfaces = [...manifests, 'hooks.json'];
+  if (companion || surfaces.some(file => fs.existsSync(path.join(root, file)))) {
+    surfaces.forEach(requirePackaged);
+    const allowed = new Set(['name', 'displayName', 'version', 'description', 'author', 'homepage', 'repository', 'suggestedPrompts']);
+    for (const file of manifests) {
+      const plugin = json(file);
+      for (const field of ['name', 'version', 'description']) {
+        if (typeof plugin?.[field] !== 'string' || !plugin[field].trim() || plugin[field] !== packageJson?.[field]) {
+          add('PLUGIN_MANIFEST_MISMATCH', file, field + ' must match package.json');
+        }
+      }
+      if (file === '.codex-plugin/plugin.json' && plugin?.skills !== './skills/') {
+        add('CODEX_SKILLS_INVALID', file, 'Expected ./skills/');
+      }
+      if (file !== 'plugin.json') continue;
+      for (const key of Object.keys(plugin || {})) {
+        if (!allowed.has(key)) add('ANTIGRAVITY_KEY_INVALID', file, key);
+      }
+      if (Object.hasOwn(plugin || {}, 'displayName') && (typeof plugin.displayName !== 'string' || !plugin.displayName.trim())) {
+        add('ANTIGRAVITY_METADATA_INVALID', file, 'displayName must be a non-empty string');
+      }
+      if (Object.hasOwn(plugin || {}, 'author')) {
+        const a = plugin.author;
+        const validAuthor = (typeof a === 'string' && a.trim().length > 0)
+          || (a && typeof a === 'object' && !Array.isArray(a) && typeof a.name === 'string' && a.name.trim().length > 0);
+        if (!validAuthor) add('ANTIGRAVITY_METADATA_INVALID', file, 'author must be a non-empty string or object with name');
+      }
+      if (Object.hasOwn(plugin || {}, 'repository') && (typeof plugin.repository !== 'string' || !plugin.repository.trim())) {
+        add('ANTIGRAVITY_METADATA_INVALID', file, 'repository must be a non-empty string');
+      }
+      if (Object.hasOwn(plugin || {}, 'homepage') && (typeof plugin.homepage !== 'string' || !plugin.homepage.trim())) {
+        add('ANTIGRAVITY_METADATA_INVALID', file, 'homepage must be a non-empty string');
+      }
+      const prompts = plugin?.suggestedPrompts;
+      if (!Array.isArray(prompts) || prompts.length < 1 || prompts.length > 3
+        || prompts.some(prompt => typeof prompt !== 'string' || !prompt.trim())) {
+        add('ANTIGRAVITY_PROMPTS_INVALID', file, 'Expected one to three non-empty strings');
+      }
+    }
+
+    const native = json('hooks.json');
+    try { inspectNativeHooksManifest(native); }
+    catch (error) { add('ANTIGRAVITY_HOOK_INVALID', 'hooks.json', error.message); }
+    const expected = [
+      ['dw-session-start', 'SessionStart', 'hooks/session-start.js', 'node ./hooks/session-start.js --host=antigravity', 10],
+      ['dw-skill-router', 'PreInvocation', 'hooks/skill-router.js', 'node ./hooks/skill-router.js --host=antigravity', 5],
+    ];
+    if (Object.keys(native || {}).length !== expected.length) add('ANTIGRAVITY_HOOK_INVALID', 'hooks.json', 'Expected two named groups');
+    for (const [name, event, script, command, timeout] of expected) {
+      const group = native?.[name];
+      const groupKeys = Object.keys(group || {}).filter(key => key !== 'enabled');
+      const enabledOk = !Object.hasOwn(group || {}, 'enabled') || typeof group.enabled === 'boolean';
+      const handlers = group?.[event];
+      const handler = handlers?.[0];
+      if (!enabledOk || groupKeys.length !== 1 || groupKeys[0] !== event || !Array.isArray(handlers) || handlers.length !== 1
+        || handler?.type !== 'command' || handler.command !== command || handler.timeout !== timeout
+        || Object.keys(handler).some(key => !['type', 'command', 'timeout'].includes(key))) {
+        add('ANTIGRAVITY_HOOK_INVALID', 'hooks.json', name + ' requires a flat ' + event + ' command array');
+      }
+      if (!files.includes(script)) add('HOOK_MISSING', 'hooks.json', script);
+      requirePackaged(script);
+    }
+  }
+
+  for (const file of files.filter(name => /^rules\/.+\.md$/i.test(name))) {
+    requirePackaged(file);
+    const content = read(file);
+    if (content === null) continue;
+    if (Buffer.byteLength(content) > 24000) add('RULE_SIZE_EXCEEDED', file, 'Maximum 24000 bytes');
+    if (!/^\uFEFF?[ \t]*---[ \t]*(?:\r?\n|$)/.test(content)) continue;
+    try {
+      const { trigger, description, globs } = frontmatter(content);
+      if (!['always_on', 'model_decision', 'glob', 'manual'].includes(trigger)) add('RULE_TRIGGER_INVALID', file, 'Unsupported trigger');
+      if (trigger === 'model_decision' && !description) add('RULE_DESCRIPTION_MISSING', file, 'Expected description');
+      if (trigger === 'glob') {
+        if (!globs) add('RULE_GLOBS_MISSING', file, 'Expected globs');
+        else if (globs.split(',').some(segment => !segment.trim())) add('RULE_GLOBS_INVALID', file, 'Empty glob segment');
+      }
+    } catch (error) {
+      add('RULE_FRONTMATTER_INVALID', file, error.message);
+    }
+  }
+  const skillFiles = companion ? [] : files.filter(file => /^skills\/[^/]+\/SKILL\.md$/.test(file));
   const skills = skillFiles.map(file => file.split('/')[1]).sort();
   for (const file of skillFiles) {
-    const fields = frontmatter(read(file) || '');
+    requirePackaged(file);
+    const content = read(file);
+    if (content === null) continue;
+    let fields;
+    try { fields = frontmatter(content); }
+    catch (error) {
+      if (error.code !== 'SKILL_FRONTMATTER_YAML_INVALID') throw error;
+      add('SKILL_FRONTMATTER_YAML_INVALID', file, error.message);
+      continue;
+    }
     if (fields.name !== file.split('/')[1]) add('SKILL_NAME_MISMATCH', file, 'Frontmatter name must match its directory');
     if (!fields.description) add('SKILL_DESCRIPTION_MISSING', file, 'Discovery description is required');
-    requirePackaged(file);
+    else {
+      const metadata = content.split(/\r?\n---(?:\r?\n|$)/, 1)[0];
+      if (!/^description: +"Use when (?:[^"\\\r\n]|\\.)+\)\."$/m.test(metadata)
+        || !/^Use when .+ \(.+\)\.$/.test(fields.description)) {
+        add('SKILL_DESCRIPTION_INVALID', file, 'Expected description: "Use when ... (...)."');
+      }
+    }
   }
   const registered = Array.isArray(skillIds) ? skillIds : [];
-  for (const name of registered) {
-    if (!skills.includes(name)) add('REGISTERED_SKILL_MISSING', 'hooks/skill-router.js', String(name));
-  }
-  for (const name of skills) {
-    if (!registered.includes(name)) add('SKILL_NOT_REGISTERED', `skills/${name}/SKILL.md`, 'Missing explicit-call registration');
+  if (!companion) {
+    for (const name of registered) {
+      if (!skills.includes(name)) add('REGISTERED_SKILL_MISSING', 'hooks/skill-router.js', String(name));
+    }
+    for (const name of skills) {
+      if (!registered.includes(name)) add('SKILL_NOT_REGISTERED', `skills/${name}/SKILL.md`, 'Missing explicit-call registration');
+    }
   }
   if (new Set(registered).size !== registered.length) add('DUPLICATE_SKILL_ID', 'hooks/skill-router.js', 'Skill IDs must be unique');
+  // existsSync alone accepts non-portable spelling on case-insensitive volumes.
+  const entries = new Map();
+  function exactSpelling(target) {
+    let current = root;
+    for (const part of path.relative(root, target).split(path.sep).filter(Boolean)) {
+      if (!entries.has(current)) entries.set(current, new Set(fs.readdirSync(current)));
+      if (!entries.get(current).has(part)) return false;
+      current = path.join(current, part);
+    }
+    return true;
+  }
   const anchorCache = new Map();
   function getAnchors(relMdFile) {
     if (!anchorCache.has(relMdFile)) {
@@ -166,10 +361,16 @@ function checkSkillStructure({ pluginRoot = DEFAULT_ROOT, routes = ROUTES, skill
         }
         continue;
       }
+      if (/^(?:[a-z]:|file:|[/\\])/i.test(target)) {
+        add('LINK_OUTSIDE_PLUGIN', file, target);
+        continue;
+      }
       const resolved = path.resolve(root, path.dirname(file), target);
       if (!inside(root, resolved)) add('LINK_OUTSIDE_PLUGIN', file, target);
+      else if (companion && relative(resolved).startsWith('skills/')) continue;
       else if (!fs.existsSync(resolved)) add('LINK_MISSING', file, target);
       else if (!inside(root, fs.realpathSync(resolved))) add('LINK_OUTSIDE_PLUGIN', file, target);
+      else if (!exactSpelling(resolved)) add('LINK_CASE_MISMATCH', file, target);
       else {
         const relResolved = relative(resolved);
         // A valid source link can still break after installation if its target is
@@ -181,23 +382,25 @@ function checkSkillStructure({ pluginRoot = DEFAULT_ROOT, routes = ROUTES, skill
       }
     }
   }
-  const hub = 'skills/development-workflow/SKILL.md';
-  const hubTargets = new Set(markdownTargets(read(hub) || '').map(target => path.resolve(root, path.dirname(hub), target)));
-  for (const name of skills.filter(name => name !== 'development-workflow')) {
-    if (!hubTargets.has(path.join(root, 'skills', name, 'SKILL.md'))) add('SKILL_NOT_IN_HUB', hub, name);
-  }
-  const routeIds = new Set();
-  for (const route of routes || []) {
-    if (routeIds.has(route.id)) add('DUPLICATE_ROUTE_ID', 'hooks/skill-router.js', route.id);
-    routeIds.add(route.id);
-    const named = [...String(route.context || '').matchAll(/development-workflow:([a-z0-9-]+)/g)].map(match => match[1]);
-    const targets = Array.isArray(route.skills) ? route.skills : named;
-    if (!targets.length) add('ROUTE_TARGET_MISSING', 'hooks/skill-router.js', `${route.id}: no declared target`);
-    if (Array.isArray(route.skills) && (named.some(name => !targets.includes(name)) || targets.some(name => !named.includes(name)))) {
-      add('ROUTE_TARGET_MISMATCH', 'hooks/skill-router.js', route.id);
+  if (!companion) {
+    const hub = 'skills/development-workflow/SKILL.md';
+    const hubTargets = new Set(markdownTargets(read(hub) || '').map(target => path.resolve(root, path.dirname(hub), target)));
+    for (const name of skills.filter(name => name !== 'development-workflow')) {
+      if (!hubTargets.has(path.join(root, 'skills', name, 'SKILL.md'))) add('SKILL_NOT_IN_HUB', hub, name);
     }
-    for (const name of new Set([...targets, ...named])) {
-      if (!skills.includes(name)) add('ROUTE_TARGET_MISSING', 'hooks/skill-router.js', `${route.id}: ${name}`);
+    const routeIds = new Set();
+    for (const route of routes || []) {
+      if (routeIds.has(route.id)) add('DUPLICATE_ROUTE_ID', 'hooks/skill-router.js', route.id);
+      routeIds.add(route.id);
+      const named = [...String(route.context || '').matchAll(/development-workflow:([a-z0-9-]+)/g)].map(match => match[1]);
+      const targets = Array.isArray(route.skills) ? route.skills : named;
+      if (!targets.length) add('ROUTE_TARGET_MISSING', 'hooks/skill-router.js', `${route.id}: no declared target`);
+      if (Array.isArray(route.skills) && (named.some(name => !targets.includes(name)) || targets.some(name => !named.includes(name)))) {
+        add('ROUTE_TARGET_MISMATCH', 'hooks/skill-router.js', route.id);
+      }
+      for (const name of new Set([...targets, ...named])) {
+        if (!skills.includes(name)) add('ROUTE_TARGET_MISSING', 'hooks/skill-router.js', `${route.id}: ${name}`);
+      }
     }
   }
   for (const groups of Object.values((hooks && hooks.hooks) || {})) {
@@ -211,60 +414,63 @@ function checkSkillStructure({ pluginRoot = DEFAULT_ROOT, routes = ROUTES, skill
       }
     }
   }
-  const all = manifest && manifest.suites && manifest.suites.all;
-  if (!all || !Array.isArray(all.tests)) add('ALL_SUITE_MISSING', 'test/test-manifest.json', 'An explicit complete suite is required');
-  const registeredTests = new Set((all && Array.isArray(all.tests) ? all.tests : []).flatMap(test => test && Array.isArray(test.args) ? test.args : []).filter(arg => typeof arg === 'string' && arg.endsWith('.test.js')));
-  const testFiles = files.filter(file => /^test\/[^/]+\.test\.js$/.test(file));
-  for (const file of testFiles) {
-    if (!registeredTests.has(file)) add('TEST_NOT_REGISTERED', file, 'Missing from the all suite');
-    requirePackaged(file);
-  }
-  for (const file of registeredTests) {
-    if (!testFiles.includes(file)) add('REGISTERED_TEST_MISSING', 'test/test-manifest.json', file);
-  }
   const scripts = files.filter(file => /^(?:hooks\/|skills\/[^/]+\/scripts\/).+\.(?:js|ps1)$/.test(file));
   const runtimeSources = files.filter(isProductionSource).sort();
-  runtimeSources.forEach(requirePackaged);
-  requirePackaged(COVERAGE_CATALOG);
-  const coverage = json(COVERAGE_CATALOG);
-  const validCatalog = coverage && typeof coverage === 'object' && !Array.isArray(coverage)
-    && coverage.schemaVersion === 1 && Array.isArray(coverage.entries);
-  if (!validCatalog) add('COVERAGE_CATALOG_INVALID', COVERAGE_CATALOG, 'Expected schemaVersion 1 and an entries array');
-  const covered = new Set();
-  const enforcementModes = new Set(['advisory', 'validation', 'opt-in-runtime']);
-  for (const [index, entry] of (validCatalog ? coverage.entries : []).entries()) {
-    const label = `entries[${index}]`;
-    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
-      add('COVERAGE_ENTRY_INVALID', COVERAGE_CATALOG, `${label}: expected an object`);
-      continue;
+  let testFiles = [];
+  if (!companion) {
+    const all = manifest && manifest.suites && manifest.suites.all;
+    if (!all || !Array.isArray(all.tests)) add('ALL_SUITE_MISSING', 'test/test-manifest.json', 'An explicit complete suite is required');
+    const registeredTests = new Set((all && Array.isArray(all.tests) ? all.tests : []).flatMap(test => test && Array.isArray(test.args) ? test.args : []).filter(arg => typeof arg === 'string' && arg.endsWith('.test.js')));
+    testFiles = files.filter(file => /^test\/[^/]+\.test\.js$/.test(file));
+    for (const file of testFiles) {
+      if (!registeredTests.has(file)) add('TEST_NOT_REGISTERED', file, 'Missing from the all suite');
+      requirePackaged(file);
     }
-    if (!isCanonicalRelativePath(entry.path)) {
-      add('COVERAGE_ENTRY_INVALID', COVERAGE_CATALOG, `${label}: expected a canonical relative source path`);
-    } else {
-      if (covered.has(entry.path)) add('COVERAGE_SOURCE_DUPLICATE', COVERAGE_CATALOG, entry.path);
-      covered.add(entry.path);
-      if (!runtimeSources.includes(entry.path)) add('COVERAGE_SOURCE_MISSING', COVERAGE_CATALOG, entry.path);
+    for (const file of registeredTests) {
+      if (!testFiles.includes(file)) add('REGISTERED_TEST_MISSING', 'test/test-manifest.json', file);
     }
-    if (typeof entry.owner !== 'string' || !skills.includes(entry.owner) || !registered.includes(entry.owner)) {
-      add('COVERAGE_OWNER_MISSING', COVERAGE_CATALOG, `${label}: owner must name a shipped, registered skill`);
-    }
-    if (!enforcementModes.has(entry.enforcement)) add('COVERAGE_ENTRY_INVALID', COVERAGE_CATALOG, `${label}: unknown enforcement`);
-    if (typeof entry.limits !== 'string' || !entry.limits.trim()) add('COVERAGE_ENTRY_INVALID', COVERAGE_CATALOG, `${label}: limits are required`);
-    if (!Array.isArray(entry.tests) || entry.tests.length === 0) {
-      add('COVERAGE_ENTRY_INVALID', COVERAGE_CATALOG, `${label}: at least one registered test is required`);
-      continue;
-    }
-    for (const test of entry.tests) {
-      if (!isCanonicalRelativePath(test)) {
-        add('COVERAGE_ENTRY_INVALID', COVERAGE_CATALOG, `${label}: invalid test path`);
+    runtimeSources.forEach(requirePackaged);
+    requirePackaged(COVERAGE_CATALOG);
+    const coverage = json(COVERAGE_CATALOG);
+    const validCatalog = coverage && typeof coverage === 'object' && !Array.isArray(coverage)
+      && coverage.schemaVersion === 1 && Array.isArray(coverage.entries);
+    if (!validCatalog) add('COVERAGE_CATALOG_INVALID', COVERAGE_CATALOG, 'Expected schemaVersion 1 and an entries array');
+    const covered = new Set();
+    const enforcementModes = new Set(['advisory', 'validation', 'opt-in-runtime']);
+    for (const [index, entry] of (validCatalog ? coverage.entries : []).entries()) {
+      const label = `entries[${index}]`;
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        add('COVERAGE_ENTRY_INVALID', COVERAGE_CATALOG, `${label}: expected an object`);
         continue;
       }
-      if (!testFiles.includes(test)) add('COVERAGE_TEST_MISSING', COVERAGE_CATALOG, `${label}: ${test}`);
-      if (!registeredTests.has(test)) add('COVERAGE_TEST_NOT_REGISTERED', COVERAGE_CATALOG, `${label}: ${test}`);
+      if (!isCanonicalRelativePath(entry.path)) {
+        add('COVERAGE_ENTRY_INVALID', COVERAGE_CATALOG, `${label}: expected a canonical relative source path`);
+      } else {
+        if (covered.has(entry.path)) add('COVERAGE_SOURCE_DUPLICATE', COVERAGE_CATALOG, entry.path);
+        covered.add(entry.path);
+        if (!runtimeSources.includes(entry.path)) add('COVERAGE_SOURCE_MISSING', COVERAGE_CATALOG, entry.path);
+      }
+      if (typeof entry.owner !== 'string' || !skills.includes(entry.owner) || !registered.includes(entry.owner)) {
+        add('COVERAGE_OWNER_MISSING', COVERAGE_CATALOG, `${label}: owner must name a shipped, registered skill`);
+      }
+      if (!enforcementModes.has(entry.enforcement)) add('COVERAGE_ENTRY_INVALID', COVERAGE_CATALOG, `${label}: unknown enforcement`);
+      if (typeof entry.limits !== 'string' || !entry.limits.trim()) add('COVERAGE_ENTRY_INVALID', COVERAGE_CATALOG, `${label}: limits are required`);
+      if (!Array.isArray(entry.tests) || entry.tests.length === 0) {
+        add('COVERAGE_ENTRY_INVALID', COVERAGE_CATALOG, `${label}: at least one registered test is required`);
+        continue;
+      }
+      for (const test of entry.tests) {
+        if (!isCanonicalRelativePath(test)) {
+          add('COVERAGE_ENTRY_INVALID', COVERAGE_CATALOG, `${label}: invalid test path`);
+          continue;
+        }
+        if (!testFiles.includes(test)) add('COVERAGE_TEST_MISSING', COVERAGE_CATALOG, `${label}: ${test}`);
+        if (!registeredTests.has(test)) add('COVERAGE_TEST_NOT_REGISTERED', COVERAGE_CATALOG, `${label}: ${test}`);
+      }
     }
-  }
-  for (const file of runtimeSources) {
-    if (!covered.has(file)) add('SOURCE_NOT_CATALOGED', file, 'Missing implementation/owner/test mapping');
+    for (const file of runtimeSources) {
+      if (!covered.has(file)) add('SOURCE_NOT_CATALOGED', file, 'Missing implementation/owner/test mapping');
+    }
   }
   return {
     ok: issues.length === 0,

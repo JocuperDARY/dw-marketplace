@@ -5,11 +5,50 @@ const childProcess = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { fileURLToPath } = require('url');
 
-const { outputHook } = require('./task-utils.js');
-const { buildRulesContext, detectProjectLanguages, isWithin } = require('./session-rules.js');
+const {
+  detectHookHost,
+  inspectNativeHooksManifest,
+  outputHook,
+  parseHookInput,
+  readStdinSafe,
+  resolveHome,
+} = require('./task-utils.js');
+const { assertNoLinkedAncestors, buildRulesContext, detectProjectLanguages, isWithin } = require('./session-rules.js');
 
 const SESSION_CONTEXT_BUDGET = 96 * 1024;
+const CONVERSATION_ID_PATTERN = /^[a-zA-Z0-9._-]{1,128}$/;
+const SESSION_STATE_FILE = '.dw-session-state.json';
+
+function sanitizeInline(value) {
+  return String(value ?? '').replace(/[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028\u2029\u202A-\u202E\u2066-\u2069<>]/g, ' ').trim();
+}
+
+function resolveWorkspaceCandidate(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (/^file:/i.test(trimmed)) {
+    try { return path.resolve(fileURLToPath(trimmed)); }
+    catch { return null; }
+  }
+  try { return path.resolve(trimmed); }
+  catch { return null; }
+}
+
+function selectAntigravityWorkspace(payload) {
+  const candidates = [
+    payload?.cwd,
+    ...(Array.isArray(payload?.workspacePaths) ? payload.workspacePaths : []),
+  ].map(resolveWorkspaceCandidate).filter(Boolean);
+  for (const candidate of candidates) {
+    try {
+      if (fs.statSync(candidate).isDirectory()) return candidate;
+    } catch { /* try next candidate */ }
+  }
+  return candidates[0] || null;
+}
 
 function normalizePath(value) {
   try {
@@ -19,7 +58,7 @@ function normalizePath(value) {
   }
 }
 
-function resolveProjectRoot(projectDir, home) {
+function resolveProjectRoot(projectDir, home, options = {}) {
   const requested = normalizePath(projectDir);
   const homeRoot = normalizePath(home || os.homedir());
   let gitRoot = '';
@@ -27,7 +66,7 @@ function resolveProjectRoot(projectDir, home) {
     gitRoot = childProcess.execFileSync(
       'git',
       ['rev-parse', '--show-toplevel'],
-      { cwd: requested, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 1500, windowsHide: true },
+      { cwd: requested, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: options.gitTimeoutMs || 1500, windowsHide: true },
     ).trim();
   } catch {
     return { root: requested, git: false, boundaryFallback: false };
@@ -42,37 +81,43 @@ function resolveProjectRoot(projectDir, home) {
   return { root: resolvedGitRoot, git: true, boundaryFallback: false };
 }
 
-function getGitSummary(project) {
+function getGitSummary(project, options = {}) {
   if (!project.git) return { branch: 'not-a-repository', dirtyFiles: null };
   try {
     const branch = childProcess.execFileSync(
       'git', ['rev-parse', '--abbrev-ref', 'HEAD'],
-      { cwd: project.root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 1500, windowsHide: true },
+      { cwd: project.root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: options.gitTimeoutMs || 1500, windowsHide: true },
     ).trim();
     const status = childProcess.execFileSync(
-      'git', ['status', '--porcelain'],
-      { cwd: project.root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000, windowsHide: true },
+      'git', ['--no-optional-locks', 'status', '--porcelain'],
+      { cwd: project.root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: options.gitTimeoutMs || 2000, windowsHide: true },
     );
-    return { branch: branch || 'detached', dirtyFiles: status.split(/\r?\n/).filter(Boolean).length };
+    return { branch: sanitizeInline(branch) || 'detached', dirtyFiles: status.split(/\r?\n/).filter(Boolean).length };
   } catch {
     return { branch: 'unavailable', dirtyFiles: null };
   }
 }
 
-function registeredHookHealth(pluginRoot) {
-  const manifestPath = path.join(pluginRoot, 'hooks', 'hooks.json');
+function registeredHookHealth(pluginRoot, options = {}) {
+  const native = options.host === 'antigravity';
+  const manifestPath = path.join(pluginRoot, native ? '' : 'hooks', 'hooks.json');
   try {
     const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-    const scripts = [];
-    for (const groups of Object.values(manifest.hooks || {})) {
-      for (const group of groups || []) {
-        for (const hook of group.hooks || []) {
-          const match = String(hook.command || '').match(/\/hooks\/([^"/]+\.js)/);
-          if (match) scripts.push(match[1]);
+    let unique;
+    if (native) {
+      unique = inspectNativeHooksManifest(manifest);
+    } else {
+      const scripts = [];
+      for (const groups of Object.values((manifest && manifest.hooks) || {})) {
+        for (const group of groups) {
+          for (const hook of group.hooks || [group]) {
+            const match = String(hook.command || '').match(/\/hooks\/([^"\s/]+\.js)/);
+            if (match) scripts.push(match[1]);
+          }
         }
       }
+      unique = [...new Set(scripts)];
     }
-    const unique = [...new Set(scripts)];
     const missing = unique.filter(script => !fs.existsSync(path.join(pluginRoot, 'hooks', script)));
     return { registered: unique, missing, manifestValid: true };
   } catch (error) {
@@ -106,14 +151,19 @@ function technologyLabel(languages) {
 function buildSessionContext(options) {
   const pluginRoot = normalizePath(options.pluginRoot);
   const home = normalizePath(options.home);
-  const requestedProject = normalizePath(options.projectDir);
-  const project = resolveProjectRoot(requestedProject, home);
-  const detection = detectProjectLanguages(project.root);
-  const git = getGitSummary(project);
-  const health = registeredHookHealth(pluginRoot);
+  const hasProject = typeof options.projectDir === 'string' && options.projectDir.trim().length > 0;
+  const project = hasProject
+    ? resolveProjectRoot(normalizePath(options.projectDir), home, { gitTimeoutMs: options.gitTimeoutMs })
+    : { root: null, git: false, boundaryFallback: false };
+  const detection = project.root
+    ? detectProjectLanguages(project.root)
+    : { languages: ['common'], visitedEntries: 0 };
+  const git = getGitSummary(project, { gitTimeoutMs: options.gitTimeoutMs });
+  const health = registeredHookHealth(pluginRoot, options);
   const rules = buildRulesContext({
     home,
     projectDir: project.root,
+    host: options.host,
     maxBytes: 90 * 1024,
   });
 
@@ -121,14 +171,16 @@ function buildSessionContext(options) {
   const healthText = health.manifestValid
     ? `${health.registered.length} registered, ${health.missing.length} missing`
     : `manifest unreadable: ${health.error}`;
+  const boundaryName = options.host === 'antigravity' ? 'the workspace directory' : 'CLAUDE_PROJECT_DIR';
   const boundary = project.boundaryFallback
-    ? '\nBoundary note: ignored a home-level repository and kept CLAUDE_PROJECT_DIR as the project boundary.'
+    ? `\nBoundary note: ignored a home-level repository and kept ${boundaryName} as the project boundary.`
     : '';
+  const projectRootLabel = project.root ? sanitizeInline(project.root) : 'none (no active workspace)';
   const header = [
     '<dw-session>',
-    `Project root: ${project.root}`,
+    `Project root: ${projectRootLabel}`,
     `Technology: ${technologyLabel(detection.languages)}`,
-    `Git branch: ${git.branch}`,
+    `Git branch: ${sanitizeInline(git.branch) || 'unavailable'}`,
     `Dirty files: ${dirty}`,
     `DW hook health: ${healthText}`,
     `Registered hooks: ${health.registered.join(', ') || 'none'}`,
@@ -144,23 +196,126 @@ function buildSessionContext(options) {
   return { context, project, detection, git, health, rules };
 }
 
-function main() {
-  const home = process.env.HOME || process.env.USERPROFILE || os.homedir();
-  const projectDir = process.env.CLAUDE_PROJECT_DIR || process.cwd();
-  const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT || path.resolve(__dirname, '..');
+function resolveSessionMarkerPath(payload, home) {
+  const conversationId = typeof payload?.conversationId === 'string' ? payload.conversationId : '';
+  if (!CONVERSATION_ID_PATTERN.test(conversationId)) return null;
+  const artifactDir = resolveWorkspaceCandidate(payload?.artifactDirectoryPath);
+  if (!artifactDir) return null;
+
+  const homeRoot = normalizePath(home || resolveHome());
+  const homeGemini = path.join(homeRoot, '.gemini');
+  const homeGeminiConfig = path.join(homeGemini, 'config');
+  if (isWithin(homeGeminiConfig, artifactDir) || isWithin(artifactDir, homeGeminiConfig)) {
+    return null;
+  }
+
+  const allowedRoots = [{ root: homeGemini, kind: 'home' }];
+  const wsCandidates = [
+    payload?.cwd,
+    ...(Array.isArray(payload?.workspacePaths) ? payload.workspacePaths : []),
+  ].map(resolveWorkspaceCandidate).filter(Boolean);
+  for (const ws of wsCandidates) {
+    allowedRoots.push({ root: path.join(ws, '.gemini'), kind: 'workspace' });
+  }
+
+  const matched = allowedRoots.find(
+    ({ root }) => isWithin(root, artifactDir) && artifactDir.toLowerCase() !== root.toLowerCase(),
+  );
+  if (!matched) return null;
+
+  const exists = matched.kind === 'home'
+    ? (fs.existsSync(artifactDir) || fs.existsSync(path.dirname(artifactDir)))
+    : fs.existsSync(artifactDir);
+  if (!exists) return null;
+
+  const scratchDir = path.join(artifactDir, 'scratch');
+  const markerFile = path.join(scratchDir, SESSION_STATE_FILE);
   try {
-    const result = buildSessionContext({ home, projectDir, pluginRoot });
-    outputHook('SessionStart', result.context);
+    assertNoLinkedAncestors(path.parse(markerFile).root, markerFile);
+    const deepestExisting = fs.existsSync(scratchDir)
+      ? scratchDir
+      : (fs.existsSync(artifactDir) ? artifactDir : path.dirname(artifactDir));
+    const realRoot = fs.realpathSync(matched.root);
+    const realDeepest = fs.realpathSync(deepestExisting);
+    if (!isWithin(realRoot, realDeepest)) return null;
+    if (fs.existsSync(homeGeminiConfig)) {
+      const realConfig = fs.realpathSync(homeGeminiConfig);
+      if (isWithin(realConfig, realDeepest) || isWithin(realDeepest, realConfig)) return null;
+    } else if (isWithin(homeGeminiConfig, realDeepest) || isWithin(realDeepest, homeGeminiConfig)) {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+  return { conversationId, artifactDir, scratchDir, markerFile };
+}
+
+function claimSessionMarker(markerInfo, source) {
+  if (!markerInfo) return false;
+  try {
+    const boundary = path.parse(markerInfo.markerFile).root;
+    assertNoLinkedAncestors(boundary, markerInfo.markerFile);
+    fs.mkdirSync(markerInfo.scratchDir, { recursive: true, mode: 0o700 });
+    assertNoLinkedAncestors(boundary, markerInfo.markerFile);
+    const record = { schemaVersion: 1, conversationId: markerInfo.conversationId, source };
+    fs.writeFileSync(markerInfo.markerFile, JSON.stringify(record) + '\n', {
+      encoding: 'utf8',
+      mode: 0o600,
+      flag: 'wx',
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function renderSessionOutput({ home, projectDir, pluginRoot, host, gitTimeoutMs }) {
+  try {
+    const result = buildSessionContext({ home, projectDir, pluginRoot, host, gitTimeoutMs });
+    return result.context;
   } catch (error) {
-    const fallback = [
+    return [
       '<dw-session>',
-      `Project root: ${normalizePath(projectDir)}`,
-      `DW session initialization degraded: ${error.message}`,
+      `Project root: ${projectDir ? sanitizeInline(normalizePath(projectDir)) : 'none (no active workspace)'}`,
+      `DW session initialization degraded: ${sanitizeInline(error.message)}`,
       'No files were modified by this hook.',
       '</dw-session>',
     ].join('\n');
-    outputHook('SessionStart', fallback);
   }
+}
+
+function maybeBuildLazySessionContext(payload, env = process.env) {
+  const home = resolveHome(env);
+  const marker = resolveSessionMarkerPath(payload, home);
+  if (!marker) return null;
+  try {
+    if (fs.existsSync(marker.markerFile)) return null;
+  } catch {
+    return null;
+  }
+  const projectDir = selectAntigravityWorkspace(payload);
+  const pluginRoot = env.PLUGIN_ROOT || path.resolve(__dirname, '..');
+  const context = renderSessionOutput({ home, projectDir, pluginRoot, host: 'antigravity', gitTimeoutMs: 1000 });
+  if (!claimSessionMarker(marker, 'PreInvocation')) return null;
+  return context;
+}
+
+function main() {
+  const home = resolveHome();
+  const payload = parseHookInput(readStdinSafe());
+  const host = detectHookHost(payload, process.env, process.argv);
+  const projectDir = host === 'antigravity'
+    ? selectAntigravityWorkspace(payload)
+    : process.env.CLAUDE_PROJECT_DIR || process.cwd();
+  const pluginRoot = host === 'antigravity'
+    ? (process.env.PLUGIN_ROOT || path.resolve(__dirname, '..'))
+    : (process.env.CLAUDE_PLUGIN_ROOT || process.env.PLUGIN_ROOT || path.resolve(__dirname, '..'));
+  const context = renderSessionOutput({ home, projectDir, pluginRoot, host });
+  if (host === 'antigravity') {
+    const marker = resolveSessionMarkerPath(payload, home);
+    if (marker) claimSessionMarker(marker, 'SessionStart');
+  }
+  outputHook('SessionStart', context, null, { host });
 }
 
 if (require.main === module) main();
@@ -168,8 +323,14 @@ if (require.main === module) main();
 module.exports = {
   SESSION_CONTEXT_BUDGET,
   buildSessionContext,
+  claimSessionMarker,
   getGitSummary,
+  maybeBuildLazySessionContext,
   registeredHookHealth,
+  renderSessionOutput,
   resolveProjectRoot,
+  resolveSessionMarkerPath,
+  sanitizeInline,
+  selectAntigravityWorkspace,
   technologyLabel,
 };

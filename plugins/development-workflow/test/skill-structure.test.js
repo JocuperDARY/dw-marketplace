@@ -4,7 +4,7 @@ const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { checkSkillStructure } = require('../skills/dw-tooling/scripts/check-skill-structure.js');
+const { checkSkillStructure, frontmatter, markdownTargets } = require('../skills/dw-tooling/scripts/check-skill-structure.js');
 const catalogPath = 'skills/dw-tooling/references/automation-coverage.json';
 
 function coverageEntry(overrides = {}) {
@@ -24,8 +24,8 @@ function fixture() {
     fs.writeFileSync(target, typeof value === 'string' ? value : JSON.stringify(value));
   };
   put('package.json', { files: ['skills/', 'hooks/', 'rules/', 'test/'] });
-  put('skills/development-workflow/SKILL.md', '---\nname: development-workflow\ndescription: Use when coordinating work.\n---\n[Writing](../dw-writing/SKILL.md)\n');
-  put('skills/dw-writing/SKILL.md', '---\nname: dw-writing\ndescription: Use when writing.\n---\n[Hub](../development-workflow/SKILL.md)\n');
+  put('skills/development-workflow/SKILL.md', '---\nname: development-workflow\ndescription: "Use when coordinating work (workflow)."\n---\n[Writing](../dw-writing/SKILL.md)\n');
+  put('skills/dw-writing/SKILL.md', '---\nname: dw-writing\ndescription: "Use when writing (prose)."\n---\n[Hub](../development-workflow/SKILL.md)\n');
   put('hooks/hooks.json', { hooks: { SessionStart: [{ hooks: [{ type: 'command', command: 'node "${CLAUDE_PLUGIN_ROOT}/hooks/session-start.js"' }] }] } });
   put('hooks/session-start.js', "'use strict';\n");
   put('test/sample.test.js', "'use strict';\n");
@@ -39,7 +39,185 @@ function fixture() {
   return { root, put, options };
 }
 
+const verificationDescription = 'Use when 准备声称变更完成、修复有效、行为等价或性能提升，或需要按一致性、完整性和正确性评估证据 (3C verification: Consistency, Completeness, Correctness, functional equivalence, and evidence audit).';
+const header = body => '---\n' + body + '\n---';
+const invalidCode = 'SKILL_FRONTMATTER_YAML_INVALID';
+
+function hosts(put) {
+  const meta = { name: 'development-workflow', version: '1.0.0', description: 'Fixture' };
+  put('package.json', { ...meta, files: ['skills/', 'hooks/', 'rules/', 'test/', 'plugin.json', '.claude-plugin/', '.codex-plugin/', 'hooks.json'] });
+  put('.claude-plugin/plugin.json', meta);
+  put('.codex-plugin/plugin.json', { ...meta, skills: './skills/' });
+  const plugin = { ...meta, displayName: 'Development Workflow', suggestedPrompts: ['验证'] };
+  put('plugin.json', plugin);
+  const hooks = {
+    'dw-session-start': { SessionStart: [{ type: 'command', command: 'node ./hooks/session-start.js --host=antigravity', timeout: 10 }] },
+    'dw-skill-router': { PreInvocation: [{ type: 'command', command: 'node ./hooks/skill-router.js --host=antigravity', timeout: 5 }] },
+  };
+  put('hooks.json', hooks);
+  put('hooks/skill-router.js', '');
+  put(catalogPath, catalog([coverageEntry(), coverageEntry({ path: 'hooks/skill-router.js' })]));
+  return { plugin, hooks };
+}
+
 const cases = [
+  ['any native surface activates host parity and package checks', ({ put, options }) => {
+    for (const file of ['plugin.json', 'hooks.json', '.codex-plugin/plugin.json', '.claude-plugin/plugin.json']) {
+      put(file, {});
+      assert(checkSkillStructure(options).issues.some(i => i.code === 'ASSET_NOT_PACKAGED' && i.file === file));
+    }
+    const { plugin } = hosts(put);
+    assert.deepStrictEqual(checkSkillStructure(options).issues, []);
+    for (const change of [{ version: '0' }, { name: 'other' }, { description: 'wrong' }, { skills: './skills/' },
+      { displayName: '' }, { displayName: 123 }, { author: 42 }, { repository: [] },
+      { repository: { url: 'https://example.com' } },
+      { suggestedPrompts: [] }, { suggestedPrompts: ['a', 'b', 'c', 'd'] }, { suggestedPrompts: [null] }]) {
+      put('plugin.json', { ...plugin, ...change });
+      assert(checkSkillStructure(options).issues.some(i => i.file === 'plugin.json'), JSON.stringify(change));
+    }
+  }],
+  ['native hook arrays have known events and local packaged commands', ({ put, options }) => {
+    const { hooks } = hosts(put);
+    put('hooks.json', { ...hooks, 'dw-session-start': { enabled: true, ...hooks['dw-session-start'] } });
+    assert.deepStrictEqual(checkSkillStructure(options).issues, []);
+    for (const group of [{ Stop: [] }, { SessionStart: [] }, { SessionStart: [{ hooks: [] }] },
+      { enabled: 'yes', ...hooks['dw-session-start'] },
+      { SessionStart: [{ type: 'command', command: 'node ./hooks/missing.js --host=antigravity', timeout: 10 }] }]) {
+      put('hooks.json', { ...hooks, 'dw-session-start': group });
+      assert(checkSkillStructure(options).issues.some(i => i.file === 'hooks.json'));
+    }
+  }],
+  ['rule headers are optional but validated recursively and limited by UTF-8 byte count', ({ put, options }) => {
+    const file = 'rules/example.md';
+    for (const text of ['字'.repeat(8000), header('trigger: glob\nglobs: "**/*.js, **/*.ts"'), header('trigger: manual')]) {
+      put(file, text);
+      assert.deepStrictEqual(checkSkillStructure(options).issues, []);
+    }
+    put(file, '字'.repeat(8000) + 'x');
+    assert(checkSkillStructure(options).issues.some(i => i.code === 'RULE_SIZE_EXCEEDED'));
+    put(file, 'ok');
+    put('rules/sub/oversize.md', 'x'.repeat(24001));
+    assert(checkSkillStructure(options).issues.some(i => i.code === 'RULE_SIZE_EXCEEDED' && i.file === 'rules/sub/oversize.md'));
+    put('rules/sub/oversize.md', 'ok');
+    put('rules/bad-indent.md', ' ---\ntrigger: bogus\n---\n');
+    assert(checkSkillStructure(options).issues.some(i => i.code === 'RULE_FRONTMATTER_INVALID' && i.file === 'rules/bad-indent.md'));
+    put('rules/bad-indent.md', 'ok');
+    for (const text of ['trigger: model_decision', 'trigger: glob', 'trigger: glob\nglobs: "*.js, "', 'trigger: never', 'trigger: manual\ntrigger: manual']) {
+      put(file, header(text));
+      assert(checkSkillStructure(options).issues.some(i => i.file === file), text);
+    }
+  }],
+  ['rejects raw control characters and line separators even inside comments', () => {
+    for (const char of ['\uFEFF', '\0', '\x08', '\x0b', '\x0c', '\x0e', '\x1f', '\x7f', '\x80',
+      '\u0085', '\u0092', '\x9f', '\r', '\u2028', '\u2029', '\ufffe', '\uffff', '\ud800', '\udfff']) {
+      for (const line of ['name: "a' + char + 'b"', 'name: "ok" # a' + char + 'b']) {
+        assert.throws(() => frontmatter(header(line)), { code: invalidCode, line: 2 }, JSON.stringify(line));
+      }
+    }
+  }],
+  ['rejects tabs as YAML separators and escaped UTF-16 surrogate pairs', () => {
+    for (const line of ['name:\tok', 'name: \tok', 'name: "ok"\t# comment', "name: 'ok' \t# comment",
+      'name: "\\uD83D\\uDE00"', 'name: "x\\ud800\\udc00"', 'name: "\\u0085"']) {
+      assert.throws(() => frontmatter(header(line)), { code: invalidCode, line: 2 }, line);
+    }
+    assert.strictEqual(frontmatter(header('name: "\\\\uD800"')).name, '\\uD800');
+  }],
+  ['requires strings even when a YAML scalar looks like a word or a number', () => {
+    for (const raw of ['null', 'NULL', '~', 'True', 'false', 'FALSE', 'yes', 'off', '0', '-12', '+3.1',
+      '1e3', '.5', '0x11', '0o71', '0b10', '1_000', '.NaN', '-.inf', '12:34', '2026-12-17']) {
+      assert.throws(() => frontmatter(header('name: ' + raw)), { code: invalidCode, line: 2 }, raw);
+      assert.strictEqual(frontmatter(header('name: "' + raw + '"')).name, raw);
+    }
+  }],
+  ['rejects plain YAML merge/default tokens and date or timestamp prefixes', () => {
+    for (const raw of ['<<', '=', '2026-12-17  01:02:03', '2026-12-17T12:34', '2026-12-17t12:34']) {
+      assert.throws(() => frontmatter(header('name: ' + raw)), { code: invalidCode, line: 2 }, raw);
+      assert.strictEqual(frontmatter(header('name: "' + raw + '"')).name, raw);
+    }
+  }],
+  ['rejects non-string YAML mapping keys', () => {
+    for (const key of ['on', 'off', 'yes', 'no', 'y', 'n', 'true', 'false', 'null', 'Off', 'YES', 'NuLl']) {
+      assert.throws(() => frontmatter(header(key + ': text')), { code: invalidCode, line: 2 }, key);
+    }
+  }],
+  ['enforces the discovery description contract in the structure check itself', ({ put, options }) => {
+    for (const value of ['Use when writing (prose).', "'Use when writing (prose).'", '"Use when writing."',
+      '"Write (prose)."', '"Use when writing (prose)"', '"Use when writing (prose)." # comment',
+      '"Use when writing (prose)." # decoy (prose)."']) {
+      put('skills/dw-writing/SKILL.md', header('name: dw-writing\ndescription: ' + value)
+        + '\ndescription: "Use when body (decoy)."\n');
+      const { issues } = checkSkillStructure(options);
+      assert(issues.some(issue => issue.code === 'SKILL_DESCRIPTION_INVALID'), value);
+    }
+  }],
+  ['rejects local schemes, drive paths and incorrect filesystem case', ({ put, options }) => {
+    for (const target of ['C:/outside.md', 'C:\\outside.md', 'file:///C:/outside.md', 'FILE:relative.md',
+      '../skills/dw-writing/skill.md', '../skills/DW-WRITING/SKILL.md']) {
+      put('rules/test.md', '[bad](' + target + ')\n[ok](https://example.com/)\n');
+      const issues = checkSkillStructure(options).issues.filter(issue => issue.code.startsWith('LINK_'));
+      assert.strictEqual(issues.length, 1, target);
+      assert.strictEqual(issues[0].detail, target);
+    }
+  }],
+  ['ignores indented code links and still audits adjacent prose', ({ put, options }) => {
+    put('rules/test.md', 'Sample\n\n    [sample](missing.md)\n\t[tab](missing.md)\n\n   [real](broken.md)\n');
+    const issues = checkSkillStructure(options).issues.filter(issue => issue.code.startsWith('LINK_'));
+    assert.deepStrictEqual(issues.map(issue => [issue.code, issue.detail]), [['LINK_MISSING', 'broken.md']]);
+  }],
+  ['recognizes longer matching fences, inline spans, indentation and unclosed blocks', () => {
+    const outside = '[c](../../outside.md)';
+    const targets = (...lines) => markdownTargets(lines.join('\n'));
+    assert.deepStrictEqual(targets('```md', 'x', '````', outside, '```'), ['../../outside.md']);
+    assert.deepStrictEqual(targets('f ```md', 'x', '````', outside, '```', ' '), ['../../outside.md']);
+    assert.deepStrictEqual(targets('```eval``` is forbidden.', outside, '```'), ['../../outside.md']);
+    assert.deepStrictEqual(targets('    ```', outside, '    ```'), ['../../outside.md']);
+    assert.deepStrictEqual(targets('   ~~~~md', '~~~', '````', '~~~~ text', outside, '   ~~~~~ \t'), []);
+    assert.deepStrictEqual(targets('```md', outside), []);
+    assert.deepStrictEqual(targets('````', '```', outside, '````'), []);
+  }],
+  ['rejects malformed flat YAML with a one-based source line', () => {
+    const invalid = [
+      [header('name: dw-verification\ndescription: ' + verificationDescription), 3],
+      ['\uFEFF' + header('name: ok'), 1], [' ---\nname: ok\n---', 1],
+      ['---\nname: ok', 3], ['---\nname: ok\n ---', 3], ['---\nname: ok\n--- tail', 3],
+      [header('name: a\r\nname: b'), 3], [header('constructor: a\nconstructor: b'), 3],
+      ...['', ' ', ' name: a', 'Name: a', '# note', 'name:"val"', 'name:', 'name: \t']
+        .map(line => [header(line), 2]),
+      ...[',foo', '[a]', ']x', '{a}', '}x', '>', '|', '*alias', '&a', '!tag', '%x', '@x', '\x60x',
+        '-', '- item', '?', '? key', '?- ', ':', ': item', 'a:', 'a:\tb', '#comment', 'a #comment',
+        '"a"junk', '"a"#c', "'a'#c", "'a' junk", '"open', "'open", '"bad\\', '"\\x41"', '"\\q"',
+        '"\\u123"', '"\\uD800"', '"\\uDC00"', '"\\uD800x"', '"\\r"', '"\\n"', '"\\t"', '"\\f"',
+        '"\\b"', '"\\u0000"', '"\\u007f"', "'a\tb'", 'a\u007fb', 'a\ud800', 'a\u000b', 'a\u000c', '""', "'  '"]
+        .map(value => [header('description: ' + value), 2]),
+    ];
+    for (const [input, line] of invalid) {
+      assert.throws(() => frontmatter(input), error => error instanceof SyntaxError
+        && error.code === invalidCode && error.line === line && Boolean(error.message), JSON.stringify(input));
+    }
+  }],
+  ['decodes single-line scalars and accepts comments only after separated closing quotes', () => {
+    for (const [raw, expected] of [
+      [JSON.stringify(verificationDescription), verificationDescription],
+      ["'It''s ok'", "It's ok"], ["'a\\b'  # trailing", 'a\\b'],
+      ['"quoted: ok # fine" # trailing', 'quoted: ok # fine'],
+      ['"a\\"b\\\\c\\/d\\u0041😀"', 'a"b\\c/dA😀'],
+      ['https://example.org/url#frag  ', 'https://example.org/url#frag'],
+      ['C# foo:bar', 'C# foo:bar'], ['-ok', '-ok'], ['?ok', '?ok'], [':ok', ':ok'],
+    ]) {
+      const input = header('description: ' + raw).replace(/\n/g, '\r\n') + '\r\n# Body';
+      assert.strictEqual(frontmatter(input).description, expected, raw);
+    }
+  }],
+  ['collects YAML errors per file and continues validating other assets', ({ put, options }) => {
+    const files = ['skills/development-workflow/SKILL.md', 'skills/dw-writing/SKILL.md'];
+    for (const file of files) put(file, header('name: a\ndescription: 3C verification: Consistency'));
+    put('rules/missing.md', '[broken](absent.md)');
+    const { issues } = checkSkillStructure(options);
+    const errors = issues.filter(issue => issue.code === invalidCode);
+    assert.deepStrictEqual(errors.map(issue => issue.file).sort(), files);
+    for (const issue of errors) assert.match(issue.detail, /line 3\b/i);
+    assert(issues.some(issue => issue.code === 'LINK_MISSING'));
+  }],
   ['accepts valid structure without modifying files', ({ root, options }) => {
     const before = fs.readFileSync(path.join(root, 'skills/dw-writing/SKILL.md'));
     const result = checkSkillStructure(options);
@@ -77,7 +255,7 @@ const cases = [
     assert(issues.some(issue => issue.code === 'ASSET_NOT_PACKAGED' && issue.file === 'hooks/session-start.js'));
   }],
   ['requires a linked skill reference to be included in the package', ({ put, options }) => {
-    put('skills/dw-writing/SKILL.md', '---\nname: dw-writing\ndescription: Use when writing.\n---\n[Guide](references/progress.md)\n');
+    put('skills/dw-writing/SKILL.md', '---\nname: dw-writing\ndescription: "Use when writing (prose)."\n---\n[Guide](references/progress.md)\n');
     put('skills/dw-writing/references/progress.md', 'Report observed progress.\n');
     put('package.json', { files: ['skills/development-workflow/', 'skills/dw-writing/SKILL.md', 'hooks/', 'rules/', 'test/'] });
     assert(checkSkillStructure(options).issues.some(issue => issue.code === 'ASSET_NOT_PACKAGED' && issue.file === 'skills/dw-writing/references/progress.md'));
@@ -85,8 +263,8 @@ const cases = [
     assert.strictEqual(checkSkillStructure(options).ok, true);
   }],
   ['detects stale names, missing navigation and missing registered hooks', ({ put, options, root }) => {
-    put('skills/dw-writing/SKILL.md', '---\nname: wrong-name\ndescription: Use when writing.\n---\n');
-    put('skills/development-workflow/SKILL.md', '---\nname: development-workflow\ndescription: Use when coordinating work.\n---\n');
+    put('skills/dw-writing/SKILL.md', '---\nname: wrong-name\ndescription: "Use when writing (prose)."\n---\n');
+    put('skills/development-workflow/SKILL.md', '---\nname: development-workflow\ndescription: "Use when coordinating work (workflow)."\n---\n');
     fs.unlinkSync(path.join(root, 'hooks/session-start.js'));
     const issues = checkSkillStructure(options).issues;
     assert(issues.some(issue => issue.code === 'SKILL_NAME_MISMATCH'));
@@ -165,7 +343,7 @@ const cases = [
       [
         '---',
         'name: dw-writing',
-        'description: Use when writing.',
+        'description: "Use when writing (prose)."',
         '---',
         '[Hub](../development-workflow/SKILL.md)',
         '[cjk-ok](references/guide.md#正式书面语零基础铺垫与风格类比边界)',
@@ -178,6 +356,36 @@ const cases = [
     assert.strictEqual(anchorIssues.length, 2, JSON.stringify(anchorIssues));
     assert(anchorIssues.some(issue => issue.file === 'skills/dw-writing/SKILL.md' && issue.detail === 'references/guide.md#missing-anchor'));
     assert(anchorIssues.some(issue => issue.file === 'skills/dw-writing/references/guide.md' && issue.detail === '#does-not-exist'));
+  }],
+  ['companion mode validates manifests, hooks, rules without skills/ and rejects bundled skills', ({ root, put, options }) => {
+    hosts(put);
+    const companionRoot = fs.mkdtempSync(path.join(path.dirname(root), 'dw-comp-'));
+    try {
+      for (const file of ['.claude-plugin/plugin.json', '.codex-plugin/plugin.json', 'plugin.json', 'package.json', 'hooks.json']) {
+        fs.mkdirSync(path.dirname(path.join(companionRoot, file)), { recursive: true });
+        fs.copyFileSync(path.join(root, file), path.join(companionRoot, file));
+      }
+      fs.cpSync(path.join(root, 'hooks'), path.join(companionRoot, 'hooks'), { recursive: true });
+      fs.mkdirSync(path.join(companionRoot, 'rules'), { recursive: true });
+      // Add a valid rule referencing ../skills/ to confirm companion allows external skill links
+      fs.writeFileSync(
+        path.join(companionRoot, 'rules/development-workflow.md'),
+        '---\ntrigger: always_on\n---\n# DW\n[Hub](../skills/development-workflow/SKILL.md)\n',
+      );
+      assert.deepStrictEqual(checkSkillStructure({ ...options, pluginRoot: companionRoot, companion: true }).issues, []);
+      // Broken non-skill link in companion rule still fails
+      fs.writeFileSync(
+        path.join(companionRoot, 'rules/development-workflow.md'),
+        '---\ntrigger: always_on\n---\n# DW\n[Missing](nonexistent.md)\n',
+      );
+      assert(checkSkillStructure({ ...options, pluginRoot: companionRoot, companion: true }).issues.some(i => i.code === 'LINK_MISSING'));
+      // Companion mode rejects present skills/ directory
+      fs.mkdirSync(path.join(companionRoot, 'skills/dw-writing'), { recursive: true });
+      fs.writeFileSync(path.join(companionRoot, 'skills/dw-writing/SKILL.md'), '---\nname: dw-writing\ndescription: "Use when x (y)."\n---\n');
+      assert(checkSkillStructure({ ...options, pluginRoot: companionRoot, companion: true }).issues.some(i => i.code === 'COMPANION_SKILLS_PRESENT'));
+    } finally {
+      fs.rmSync(companionRoot, { recursive: true, force: true });
+    }
   }],
 ];
 
@@ -200,8 +408,8 @@ if (!current.ok) {
   console.error(JSON.stringify(current.issues, null, 2));
   process.exitCode = 1;
 } else {
-  assert.strictEqual(current.scripts.length, 28, 'Inventory includes command dispatch, platform clients and todo-plan CLI');
-  assert.strictEqual(current.runtimeSources.length, 32, 'Inventory includes Windows native, POSIX supervisor, todo-plan and file-governance sources');
+  assert.strictEqual(current.scripts.length, 29, 'Inventory includes command dispatch, platform clients and todo-plan CLI');
+  assert.strictEqual(current.runtimeSources.length, 33, 'Inventory includes Windows native, POSIX supervisor, todo-plan and file-governance sources');
   console.log('ok - current plugin has no missing skills, references, route targets or test registrations');
 }
 if (!process.exitCode) console.log(`${cases.length + 1}/${cases.length + 1} skill structure tests passed`);

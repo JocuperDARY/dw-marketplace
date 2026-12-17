@@ -432,6 +432,256 @@ test('tool inventory reports only discovered capabilities and writes no cache by
   assert(!fs.existsSync(path.join(home, '.claude', '.cache')), 'on-demand inventory must not create cache files');
 });
 
+test('Antigravity session prefers cwd then workspace and wraps context in protojson', () => {
+  const home = makeTempRoot();
+  const project = path.join(home, 'app');
+  writeFile(path.join(project, 'app.py'), '');
+  writeFile(path.join(home, '.gemini/config/rules-store/python/example.md'), 'Python marker');
+  const before = snapshotTree(home);
+  for (const location of [{ cwd: project, workspacePaths: [home] }, { workspacePaths: [project] }]) {
+    const result = runScript('session-start.js', { conversationId: 'conv-agy-01', ...location }, { home, projectDir: home });
+    assert.strictEqual(result.status, 0, result.stderr);
+    const context = JSON.parse(result.stdout).injectSteps[0].systemMessage.systemMessage;
+    assert.strictEqual(result.stdout, JSON.stringify({ injectSteps: [{ systemMessage: { systemMessage: context } }] }) + '\n');
+    assert(context.includes('Project root: ' + project));
+    assert.match(context, /2 registered, 0 missing/);
+    assert.match(context, /Python marker/);
+  }
+  assert.deepStrictEqual(snapshotTree(home), before);
+});
+
+test('PreInvocation debounces numeric and string-digit invocations and translates all routes', () => {
+  const { ROUTES, formatRouteContext, handleHookInput, routePrompt, readPrompt } = require('../hooks/skill-router');
+  const prompt = '请修复这个 bug';
+  const payload = { hookEventName: 'PreInvocation', lastUserInput: prompt, invocationNum: 0 };
+  const route = routePrompt(prompt);
+  const context = route.context.replaceAll('development-workflow:', '') + ' Load the matching SKILL.md from <skills>.';
+  const message = '<dw-route id="repair">\n' + context + '\n</dw-route>';
+  const expected = JSON.stringify({ injectSteps: [{ systemMessage: { systemMessage: message } }] }) + '\n';
+  assert.strictEqual(readPrompt(JSON.stringify(payload)), prompt);
+  assert.strictEqual(runScript('skill-router.js', payload, { args: ['--host=antigravity'] }).stdout, expected);
+  assert.strictEqual(handleHookInput(JSON.stringify({ ...payload, invocationNum: '0' })), expected);
+  assert.strictEqual(handleHookInput(JSON.stringify({ ...payload, invocationNum: '1' })), '{}\n');
+  assert.strictEqual(handleHookInput(JSON.stringify({ ...payload, invocationNum: '1e0' })), '{}\n');
+  assert.strictEqual(runScript('skill-router.js', { ...payload, invocationNum: 1 }, { args: ['--host=antigravity'] }).stdout, '{}\n');
+  assert.strictEqual(handleHookInput('{"lastUserInput":"hi"}'), '{}\n');
+  assert.strictEqual(handleHookInput('{', { PLUGIN_ROOT: pluginRoot }), '{}\n');
+  assert.strictEqual(handleHookInput('{', { CLAUDE_PLUGIN_ROOT: pluginRoot }, ['node', 'skill-router.js', '--host=antigravity']), '{}\n');
+  assert.strictEqual(handleHookInput('{}', {}), '');
+  assert.strictEqual(handleHookInput(JSON.stringify({ prompt }), {}), JSON.stringify({
+    hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: '<dw-route id="repair">\n' + route.context + '\n</dw-route>' },
+  }) + '\n');
+  for (const item of ROUTES) {
+    const formatted = formatRouteContext(item.context, 'antigravity');
+    assert(!formatted.includes('development-workflow:'), `route ${item.id} leaked Claude prefix: ${formatted}`);
+  }
+  const handoffOut = JSON.parse(handleHookInput(JSON.stringify({
+    hookEventName: 'PreInvocation',
+    lastUserInput: '请整理交接文档',
+    invocationNum: 0,
+  })));
+  assert(!handoffOut.injectSteps[0].systemMessage.systemMessage.includes('development-workflow:'));
+});
+
+test('Antigravity session handles no-workspace, file URI, Claude rule body fallback and linked .claude', () => {
+  const { pathToFileURL } = require('url');
+  const root = makeTempRoot();
+  const home = path.join(root, 'home');
+  const project = path.join(root, 'py-app');
+  const outside = path.join(root, 'outside-claude');
+  writeFile(path.join(project, 'main.py'), 'print(1)\n');
+  writeFile(path.join(home, '.gemini/config/rules-store/common/base.md'), 'COMMON-AGY-BASE');
+  writeFile(path.join(home, '.claude/rules/python/cl.md'), 'CLAUDE-ACTIVE-FALLBACK-BODY');
+
+  // 1) No active workspace: must NOT fall back to pluginRoot/process.cwd()
+  const noWs = childProcess.spawnSync(node, [path.join(pluginRoot, 'hooks', 'session-start.js'), '--host=antigravity'], {
+    input: JSON.stringify({ conversationId: 'conv-empty', workspacePaths: [] }),
+    encoding: 'utf8',
+    cwd: pluginRoot,
+    timeout: 10000,
+    windowsHide: true,
+    env: { ...process.env, HOME: home, USERPROFILE: home, CLAUDE_PLUGIN_ROOT: path.join(root, 'wrong-plugin'), CLAUDE_PROJECT_DIR: project },
+  });
+  assert.strictEqual(noWs.status, 0, noWs.stderr);
+  const noWsCtx = JSON.parse(noWs.stdout).injectSteps[0].systemMessage.systemMessage;
+  assert(noWsCtx.includes('Project root: none (no active workspace)'), noWsCtx);
+  assert(noWsCtx.includes('Technology: Unknown'), noWsCtx);
+  assert(noWsCtx.includes('Git branch: not-a-repository'), noWsCtx);
+  assert(noWsCtx.includes('2 registered, 0 missing'), noWsCtx);
+  assert(noWsCtx.includes('COMMON-AGY-BASE'), noWsCtx);
+
+  // 2) file:// URI workspace + fallback to ~/.claude/rules injects body (not autoLoaded)
+  const uriRes = childProcess.spawnSync(node, [path.join(pluginRoot, 'hooks', 'session-start.js'), '--host=antigravity'], {
+    input: JSON.stringify({ conversationId: 'conv-uri', workspacePaths: [pathToFileURL(project).href] }),
+    encoding: 'utf8',
+    cwd: pluginRoot,
+    timeout: 10000,
+    windowsHide: true,
+    env: { ...process.env, HOME: home, USERPROFILE: home, GIT_CEILING_DIRECTORIES: root },
+  });
+  assert.strictEqual(uriRes.status, 0, uriRes.stderr);
+  const uriCtx = JSON.parse(uriRes.stdout).injectSteps[0].systemMessage.systemMessage;
+  assert(uriCtx.includes('Project root: ' + project), uriCtx);
+  assert(uriCtx.includes('CLAUDE-ACTIVE-FALLBACK-BODY'), uriCtx);
+  assert(uriCtx.includes('Active rules already auto-loaded: 0'), uriCtx);
+
+  // 3) Linked ~/.claude must NOT break Antigravity ~/.gemini/config/rules-store
+  const homeLinked = path.join(root, 'home-linked');
+  writeFile(path.join(homeLinked, '.gemini/config/rules-store/python/g.md'), 'GEMINI-SURVIVES-LINKED-CLAUDE');
+  writeFile(path.join(outside, 'rules/python/evil.md'), 'EVIL-OUTSIDE-CLAUDE');
+  fs.symlinkSync(outside, path.join(homeLinked, '.claude'), process.platform === 'win32' ? 'junction' : 'dir');
+  const linkedRes = childProcess.spawnSync(node, [path.join(pluginRoot, 'hooks', 'session-start.js'), '--host=antigravity'], {
+    input: JSON.stringify({ conversationId: 'conv-linked', workspacePaths: [project] }),
+    encoding: 'utf8',
+    cwd: pluginRoot,
+    timeout: 10000,
+    windowsHide: true,
+    env: { ...process.env, HOME: homeLinked, USERPROFILE: homeLinked, GIT_CEILING_DIRECTORIES: root },
+  });
+  assert.strictEqual(linkedRes.status, 0, linkedRes.stderr);
+  const linkedCtx = JSON.parse(linkedRes.stdout).injectSteps[0].systemMessage.systemMessage;
+  assert(!linkedCtx.includes('degraded'), linkedCtx);
+  assert(linkedCtx.includes('GEMINI-SURVIVES-LINKED-CLAUDE'), linkedCtx);
+  assert(!linkedCtx.includes('EVIL-OUTSIDE-CLAUDE'), linkedCtx);
+});
+
+test('Antigravity PreInvocation lazily backfills session context once for pre-existing conversations and skips after SessionStart', () => {
+  const root = makeTempRoot();
+  const home = path.join(root, 'home');
+  const project = path.join(root, 'py-app');
+  writeFile(path.join(project, 'main.py'), 'print(1)\n');
+  writeFile(path.join(home, '.gemini/config/rules-store/python/lazy.md'), 'LAZY-PYTHON-RULE');
+
+  const runAgyHook = (script, payload) => childProcess.spawnSync(
+    node,
+    [path.join(pluginRoot, 'hooks', script), '--host=antigravity'],
+    {
+      input: JSON.stringify(payload),
+      encoding: 'utf8',
+      cwd: pluginRoot,
+      timeout: 10000,
+      windowsHide: true,
+      env: { ...process.env, HOME: home, USERPROFILE: home, PLUGIN_ROOT: pluginRoot, GIT_CEILING_DIRECTORIES: root },
+    },
+  );
+
+  // (a) Pre-existing conversation, ordinary non-routed prompt
+  const oldArtifact1 = path.join(home, '.gemini/antigravity/brain/conv-old-1');
+  fs.mkdirSync(oldArtifact1, { recursive: true });
+  const oldPayload1 = {
+    hookEventName: 'PreInvocation',
+    conversationId: 'conv-old-1',
+    artifactDirectoryPath: oldArtifact1,
+    workspacePaths: [project],
+    lastUserInput: '继续刚才的分析',
+    invocationNum: 0,
+  };
+  const oldRes1 = runAgyHook('skill-router.js', oldPayload1);
+  assert.strictEqual(oldRes1.status, 0, oldRes1.stderr);
+  const oldOut1 = JSON.parse(oldRes1.stdout);
+  assert.strictEqual(oldOut1.injectSteps.length, 1);
+  const oldMsg1 = oldOut1.injectSteps[0].systemMessage.systemMessage;
+  assert(oldMsg1.includes('<dw-session>'), oldMsg1);
+  assert(oldMsg1.includes('Project root: ' + project), oldMsg1);
+  assert(oldMsg1.includes('LAZY-PYTHON-RULE'), oldMsg1);
+  const marker1 = path.join(oldArtifact1, 'scratch', '.dw-session-state.json');
+  assert(fs.existsSync(marker1), 'expected scratch marker file');
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(marker1, 'utf8')), {
+    schemaVersion: 1,
+    conversationId: 'conv-old-1',
+    source: 'PreInvocation',
+  });
+  // Second turn on same pre-existing conversation must not duplicate <dw-session>
+  const oldRes1Again = runAgyHook('skill-router.js', oldPayload1);
+  assert.strictEqual(oldRes1Again.status, 0, oldRes1Again.stderr);
+  assert.strictEqual(oldRes1Again.stdout, '{}\n');
+
+  // (b) Pre-existing conversation, routable prompt -> [session, route], then [route]
+  const oldArtifact2 = path.join(home, '.gemini/antigravity/brain/conv-old-2');
+  fs.mkdirSync(oldArtifact2, { recursive: true });
+  const oldPayload2 = {
+    hookEventName: 'PreInvocation',
+    conversationId: 'conv-old-2',
+    artifactDirectoryPath: oldArtifact2,
+    workspacePaths: [project],
+    lastUserInput: '请修复这个 bug',
+    invocationNum: 0,
+  };
+  const oldRes2 = runAgyHook('skill-router.js', oldPayload2);
+  assert.strictEqual(oldRes2.status, 0, oldRes2.stderr);
+  const oldOut2 = JSON.parse(oldRes2.stdout);
+  assert.strictEqual(oldOut2.injectSteps.length, 2);
+  const firstStep = oldOut2.injectSteps[0].systemMessage.systemMessage;
+  const secondStep = oldOut2.injectSteps[1].systemMessage.systemMessage;
+  assert(firstStep.startsWith('<dw-session>') && firstStep.includes('LAZY-PYTHON-RULE'), firstStep);
+  assert(secondStep.startsWith('<dw-route id="repair">'), secondStep);
+  const oldRes2Again = runAgyHook('skill-router.js', oldPayload2);
+  assert.strictEqual(oldRes2Again.status, 0, oldRes2Again.stderr);
+  const oldOut2Again = JSON.parse(oldRes2Again.stdout);
+  assert.strictEqual(oldOut2Again.injectSteps.length, 1);
+  assert(oldOut2Again.injectSteps[0].systemMessage.systemMessage.startsWith('<dw-route id="repair">'));
+
+  // (c) New conversation: SessionStart writes marker, subsequent PreInvocation emits only route
+  const brainParent = path.join(home, '.gemini/antigravity/brain');
+  fs.mkdirSync(brainParent, { recursive: true });
+  const newArtifact = path.join(brainParent, 'conv-new-1');
+  const startRes = runAgyHook('session-start.js', {
+    hookEventName: 'SessionStart',
+    conversationId: 'conv-new-1',
+    artifactDirectoryPath: newArtifact,
+    workspacePaths: [project],
+  });
+  assert.strictEqual(startRes.status, 0, startRes.stderr);
+  const startOut = JSON.parse(startRes.stdout);
+  assert(startOut.injectSteps[0].systemMessage.systemMessage.includes('<dw-session>'));
+  const newMarker = path.join(newArtifact, 'scratch', '.dw-session-state.json');
+  assert.strictEqual(JSON.parse(fs.readFileSync(newMarker, 'utf8')).source, 'SessionStart');
+  const newPreRes = runAgyHook('skill-router.js', {
+    hookEventName: 'PreInvocation',
+    conversationId: 'conv-new-1',
+    artifactDirectoryPath: newArtifact,
+    workspacePaths: [project],
+    lastUserInput: '请修复这个 bug',
+    invocationNum: 0,
+  });
+  assert.strictEqual(newPreRes.status, 0, newPreRes.stderr);
+  const newPreOut = JSON.parse(newPreRes.stdout);
+  assert.strictEqual(newPreOut.injectSteps.length, 1);
+  assert(newPreOut.injectSteps[0].systemMessage.systemMessage.startsWith('<dw-route id="repair">'));
+
+  // (d) Boundary & symlink rejection (fail-open, zero writes)
+  const badConfigArtifact = path.join(home, '.gemini/config/plugins/bad');
+  fs.mkdirSync(badConfigArtifact, { recursive: true });
+  const outsideArtifact = path.join(root, 'outside-dir');
+  fs.mkdirSync(outsideArtifact, { recursive: true });
+  const symlinkedArtifact = path.join(brainParent, 'conv-symlink-1');
+  const symlinkTarget = path.join(root, 'symlink-outside');
+  fs.mkdirSync(symlinkedArtifact, { recursive: true });
+  fs.mkdirSync(symlinkTarget, { recursive: true });
+  fs.symlinkSync(symlinkTarget, path.join(symlinkedArtifact, 'scratch'), process.platform === 'win32' ? 'junction' : 'dir');
+
+  for (const [convId, artDir] of [
+    ['conv-bad-cfg', badConfigArtifact],
+    ['conv-outside', outsideArtifact],
+    ['../evil', path.join(brainParent, 'conv-trav-1')],
+    ['conv-symlink-1', symlinkedArtifact],
+  ]) {
+    if (convId === '../evil') fs.mkdirSync(artDir, { recursive: true });
+    const rejected = runAgyHook('skill-router.js', {
+      hookEventName: 'PreInvocation',
+      conversationId: convId,
+      artifactDirectoryPath: artDir,
+      workspacePaths: [project],
+      lastUserInput: '继续',
+      invocationNum: 0,
+    });
+    assert.strictEqual(rejected.status, 0, rejected.stderr);
+    assert.strictEqual(rejected.stdout, '{}\n', convId);
+    assert(!fs.existsSync(path.join(artDir, 'scratch', '.dw-session-state.json')), convId);
+  }
+  assert(!fs.existsSync(path.join(symlinkTarget, '.dw-session-state.json')));
+});
+
 (async () => {
   let passed = 0;
   try {

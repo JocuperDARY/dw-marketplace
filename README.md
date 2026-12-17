@@ -6,13 +6,19 @@ Development Workflow 工具集 —— AI 编程助手的开发方法、GPT 桥�
 
 | 插件 | 版本 | 说明 |
 |------|------|------|
-| [development-workflow](./plugins/development-workflow/) | 5.15.0 | 按任务风险调整计划、实现、验证与协作，含四层技能架构、文件治理与槽位级租约脱水、分层 TODO 计划管理、泛化团队选模、红蓝紫对抗编组、人机配合、方案质询、自动化覆盖清单、Windows 命令资源适配与测试进程回收、16个 Skill（1个总纲 + 15个子 Skill）、2 个 hooks 和 8 组规则 |
+| [development-workflow](./plugins/development-workflow/) | 5.16.0 | 按任务风险调整计划、实现、验证与协作，原生适配 Antigravity、Codex 与 Claude Code 三端，含四层技能架构、文件治理与槽位级租约脱水、分层 TODO 计划管理、泛化团队选模、红蓝紫对抗编组、人机配合、方案质询、自动化覆盖清单、Windows 命令资源适配与测试进程回收、16个 Skill（1个总纲 + 15个子 Skill）、2 个 hooks 和 8 组规则 |
 | [gpt-bridge](./plugins/gpt-bridge/) | 4.2.0 | MCP Server：基于 `codex app-server` 的持续 GPT 子智能体、Swarm 写域隔离、持久 `taskKey` 与 `thread/fork` 分叉桥接 |
 | [deepseek-harness-bridge](./plugins/deepseek-harness-bridge/) | 4.0.0 | Codex MCP：持续子智能体、持久约束与运行中通信 |
 
 **gpt-bridge 4.2.0**：新增本地原子持久任务索引 `taskKey`（[task-store.js](./plugins/gpt-bridge/src/task-store.js)，支持在 `gpt_spawn_agent` / `gpt_followup` 中按任务名跨 `gpt_close_agent` 与跨 MCP 重启自动记忆并恢复 `threadId`，支持 `resetTask` 与 `forgetTask`）；新增 `gpt_fork_agent` 工具接入官方 `thread/fork`，允许从已预热父线程按 `sourceAgentId` / `sourceThreadId` / `sourceTaskKey` 分叉出多个平行子分支复用对话历史与前缀缓存；并在 `thread/resume` / `thread/fork` 中未显式覆盖时省略 `sandbox`/`model`/`cwd`/`developerInstructions` 以最大限度保留 Prompt Cache 前缀。
 
 **gpt-bridge 4.1.0**：放开 `reasoningEffort` / `effort` 枚举上限以支持模型实时目录中的 `max`、`ultra`、`persistent` 等高阶推理档位；`gpt_spawn_agent` 默认改为 `ephemeral: false`（持久落盘）与 `mode: "rw"`（`balanced`/`max` 预设默认工作区可写，仍受 `WORKSPACE_BUSY` 写域隔离保护；并发只读审查可传 `mode: "ro"`）；并在 `gpt_spawn_agent` 与 `gpt_followup` 中接入 `thread/resume`，支持凭 `threadId` 跨 MCP / `app-server` 重启恢复完整长会话上下文及跨轮 `mode` 切换。
+
+**development-workflow 5.16.0**（方法论总纲 [development-workflow](./plugins/development-workflow/skills/development-workflow/SKILL.md) v3.18）：
+- **原生 Antigravity + Codex + Claude Code 三端适配**：补齐根目录 `plugin.json` 与 `.codex-plugin/plugin.json` 并保留 `.claude-plugin/plugin.json` 三清单版本对齐；根目录 `hooks.json` 接入 `SessionStart`/`PreInvocation` `protojson` 双协议（`hooks/session-start.js` 与 `hooks/skill-router.js` 按宿主协议输出，Antigravity 每轮首次调用提示技能，并在旧对话缺失会话标记时通过 `PreInvocation` 一次性自动补齐 `<dw-session>` 上下文）；全部 8 组 `rules/*.md` 配置渐进式 `trigger` 前置头部（常驻、按需与手动加载）并校验体量上限；`hooks/tool-inventory.js` 与 `check-updates.js` 扩展多宿主扫描（区分磁盘发现与实际可用性，识别伴生共存包）；新增 `npm run install:antigravity`（默认干跑预览，支持 `--skills-mode companion` 仅装 `plugin.json`/`hooks`/`rules` 以与 `cc-switch` 管理的散装技能零冲突共存，也支持独立完整包、`--workspace` 登记与显式 `--dedupe-loose-skills`）。
+- **YAML 前置修复、链接围栏与清单边界加固**：全部 16 个 `SKILL.md` 的 `description` 统一使用单行 JSON 双引号字符串，修复 [dw-verification](./plugins/development-workflow/skills/dw-verification/SKILL.md) 中未加引号的 `: ` 引发的解析错误。`check-skill-structure.js` 以零依赖方式严格校验 YAML 子集，仅支持扁平映射和单行字符串，超出该范围会报告 `SKILL_FRONTMATTER_YAML_INVALID`。`file-governance.test.js` 保留标准库检查，并在 PyYAML 可用时额外核对全部 16 个描述。设置 `DW_REQUIRE_PYYAML=1` 可强制执行该审计。链接检查覆盖 Windows 盘符、`file://`、围栏与缩进代码块。`hooks/tool-inventory.js` 支持双引号描述，并在 `--write-cache` 前检查祖先路径上的重解析点。
+- **验证路由补全与 ReDoS/语义边界加固**：在 `hooks/skill-router.js` 扩展 `verification` 路由（覆盖三 C 验证、完成前验证、验收检查、证据核验、功能等价验证与 `evidence audit` 等请求），消除 UC16 空白回溯 ReDoS，并加固跨子句优先级、条件句、疑问/否定/定语及无围栏字面块边界。
+- **v3.18 中英双语定位与简明低开销重构**：为全部 16 个 `SKILL.md` 统一双语定位头与简洁短句表达（含 [dw-collaboration](./plugins/development-workflow/skills/dw-collaboration/SKILL.md) 节级中文速览、常驻英文规则 `rules/development-workflow.md` 与 `references/changelog.md` 同步更新），在完整保留跨文件 `#anchor` 与所有技术约束的前提下显著降低篇幅与理解成本。技能 ID 与脚本契约完全兼容，真实宿主激活验证继续暂缓。
 
 **development-workflow 5.15.0**（方法论总纲 [development-workflow](./plugins/development-workflow/skills/development-workflow/SKILL.md) v3.17）：
 - **内存态 I/O 正交选型、溢出租约绑定与验证盲区门禁**：在 [dw-optimization](./plugins/development-workflow/skills/dw-optimization/SKILL.md)、[dw-verification](./plugins/development-workflow/skills/dw-verification/SKILL.md) 与 [dw-file-governance](./plugins/development-workflow/skills/dw-file-governance/SKILL.md) 明确透明猴子补丁单测替身（`pyfakefs`）与显式内存目录树/零拷贝缓冲（`morefs.DictFS`、`fsspec`、`PyArrow Buffer`、`io.BytesIO.getbuffer()`）的职责正交边界，规范未知大小流通过 `SpooledTemporaryFile` 绑定受管临时租约目录，并要求原生 C/C++/Rust 扩展、嵌入式数据库、重解析点与字节范围锁路径保留真实文件系统验证。

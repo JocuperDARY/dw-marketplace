@@ -24,14 +24,18 @@ function readJsonSafe(filePath) {
   }
 }
 
+function resolveHome(env = process.env) {
+  return path.resolve(env.HOME || env.USERPROFILE || os.homedir());
+}
+
 function isWithin(root, candidate) {
   const relative = path.relative(path.resolve(root), path.resolve(candidate));
-  return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
+  return relative === '' || (relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative));
 }
 
 function findProjectRoot(startDirectory, options = {}) {
   const start = path.resolve(startDirectory || process.cwd());
-  const home = path.resolve(options.home || process.env.HOME || process.env.USERPROFILE || os.homedir());
+  const home = path.resolve(options.home || resolveHome());
   let current = start;
   for (let depth = 0; depth < 20; depth += 1) {
     if (fs.existsSync(path.join(current, '.git'))) {
@@ -46,11 +50,87 @@ function findProjectRoot(startDirectory, options = {}) {
   return start;
 }
 
-function outputHook(eventName, additionalContext, extra) {
+function parseHookInput(raw) {
+  try {
+    const payload = JSON.parse(raw);
+    return payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : null;
+  } catch { return null; }
+}
+
+function readStdinSafe(fd = 0) {
+  try { return process.stdin?.isTTY && fd === 0 ? '' : fs.readFileSync(fd, 'utf8'); }
+  catch { return ''; }
+}
+
+function detectHookHost(payload, env = process.env, argv = process.argv) {
+  if (Array.isArray(argv)) {
+    if (argv.includes('--host=antigravity')) return 'antigravity';
+    if (argv.includes('--host=claude')) return 'claude';
+  }
+  const markers = ['hookEventName', 'conversationId', 'workspacePaths', 'artifactDirectoryPath', 'lastUserInput'];
+  if (payload && markers.some(key => Object.hasOwn(payload, key))) return 'antigravity';
+  return !payload?.hook_event_name && !env.CLAUDE_PLUGIN_ROOT && !env.CLAUDE_PROJECT_DIR && env.PLUGIN_ROOT
+    ? 'antigravity' : 'claude';
+}
+
+function inspectNativeHooksManifest(manifest) {
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
+    throw new Error('Expected a JSON object for hooks.json');
+  }
+  const scripts = [];
+  for (const [groupName, group] of Object.entries(manifest)) {
+    if (!group || typeof group !== 'object' || Array.isArray(group)) {
+      throw new Error(`Invalid hook group: ${groupName}`);
+    }
+    if (Object.hasOwn(group, 'enabled')) {
+      if (typeof group.enabled !== 'boolean') {
+        throw new Error(`Hook group ${groupName} enabled must be a boolean`);
+      }
+      if (group.enabled === false) continue;
+    }
+    for (const [eventName, entries] of Object.entries(group)) {
+      if (eventName === 'enabled') continue;
+      if (!Array.isArray(entries)) {
+        throw new Error(`Hook group ${groupName}.${eventName} must be an array`);
+      }
+      for (const entry of entries) {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+          throw new Error(`Invalid hook entry in ${groupName}.${eventName}`);
+        }
+        const hooks = Object.hasOwn(entry, 'hooks') ? entry.hooks : [entry];
+        if (!Array.isArray(hooks)) {
+          throw new Error(`Invalid nested hooks array in ${groupName}.${eventName}`);
+        }
+        for (const hook of hooks) {
+          if (!hook || typeof hook !== 'object' || Array.isArray(hook)) {
+            throw new Error(`Invalid hook handler in ${groupName}.${eventName}`);
+          }
+          const match = String(hook.command || '').match(/\/hooks\/([^"\s/]+\.js)/);
+          if (match) scripts.push(match[1]);
+        }
+      }
+    }
+  }
+  return [...new Set(scripts)];
+}
+
+function serializeHook(eventName, additionalContext, extra, options = {}) {
+  const messages = Array.isArray(additionalContext)
+    ? additionalContext.filter(item => typeof item === 'string' && item.length > 0)
+    : (additionalContext ? [additionalContext] : []);
+  if (options.host === 'antigravity') {
+    return messages.length
+      ? JSON.stringify({ injectSteps: messages.map(msg => ({ systemMessage: { systemMessage: msg } })) }) + '\n'
+      : '{}\n';
+  }
   const hookSpecificOutput = { hookEventName: eventName };
-  if (additionalContext) hookSpecificOutput.additionalContext = additionalContext;
+  if (messages.length) hookSpecificOutput.additionalContext = messages.join('\n');
   if (extra && typeof extra === 'object') Object.assign(hookSpecificOutput, extra);
-  process.stdout.write(`${JSON.stringify({ hookSpecificOutput })}\n`);
+  return JSON.stringify({ hookSpecificOutput }) + '\n';
+}
+
+function outputHook(eventName, additionalContext, extra, options = {}) {
+  process.stdout.write(serializeHook(eventName, additionalContext, extra, options));
 }
 
 function detectTechStack(root) {
@@ -77,7 +157,7 @@ function getGitInfo(root) {
       timeout: 1500,
       windowsHide: true,
     }).trim();
-    const status = childProcess.execFileSync('git', ['status', '--porcelain'], {
+    const status = childProcess.execFileSync('git', ['--no-optional-locks', 'status', '--porcelain'], {
       cwd: root,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
@@ -97,6 +177,12 @@ function verifyHookScripts() {
 }
 
 module.exports = {
+  detectHookHost,
+  inspectNativeHooksManifest,
+  parseHookInput,
+  readStdinSafe,
+  resolveHome,
+  serializeHook,
   detectTechStack,
   findProjectRoot,
   getGitInfo,

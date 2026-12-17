@@ -44,7 +44,7 @@ const IGNORED_DIRECTORIES = new Set([
 
 function isWithin(root, candidate) {
   const relative = path.relative(path.resolve(root), path.resolve(candidate));
-  return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
+  return relative === '' || (relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative));
 }
 
 // Check the supplied home and every existing component below it. This rejects
@@ -160,24 +160,50 @@ function collectMarkdownFiles(directory, baseDirectory, depth = 0, output = []) 
   return output;
 }
 
-function selectRuleFiles(home, languages) {
+function selectRuleFiles(home, languages, options = {}) {
+  const host = options.host === 'antigravity' ? 'antigravity' : 'claude';
   const claudeRoot = path.join(home, '.claude');
   const activeRoot = path.join(claudeRoot, 'rules');
   const storeRoot = path.join(claudeRoot, 'rules-store');
-  assertNoLinkedAncestors(home, activeRoot);
-  assertNoLinkedAncestors(home, storeRoot);
+  const geminiStoreRoot = path.join(home, '.gemini', 'config', 'rules-store');
+  const sources = [];
+  if (host === 'antigravity') {
+    for (const entry of [
+      ['gemini-rules-store', geminiStoreRoot],
+      ['rules', activeRoot],
+      ['rules-store', storeRoot],
+    ]) {
+      try {
+        assertNoLinkedAncestors(home, entry[1]);
+        sources.push(entry);
+      } catch {
+        // Skip an unsafe store independently so a linked fallback never breaks healthy stores.
+      }
+    }
+  } else {
+    assertNoLinkedAncestors(home, activeRoot);
+    assertNoLinkedAncestors(home, storeRoot);
+    sources.push(['rules', activeRoot], ['rules-store', storeRoot]);
+    try {
+      assertNoLinkedAncestors(home, geminiStoreRoot);
+      sources.push(['gemini-rules-store', geminiStoreRoot]);
+    } catch {
+      // Ignore an unsafe optional store without disrupting Claude's rule selection.
+    }
+  }
   const selected = [];
 
   for (const language of languages) {
-    for (const [source, sourceRoot] of [['rules', activeRoot], ['rules-store', storeRoot]]) {
+    for (const [source, sourceRoot] of sources) {
       const languageRoot = path.join(sourceRoot, language);
       if (!isWithin(sourceRoot, languageRoot) || !fs.existsSync(languageRoot)) continue;
       const files = collectMarkdownFiles(languageRoot, languageRoot);
+      if ((sourceRoot === geminiStoreRoot || host === 'antigravity') && !files.length) continue;
       for (const file of files) {
         selected.push({
           language,
           source,
-          autoLoaded: source === 'rules',
+          autoLoaded: host === 'claude' && source === 'rules',
           file,
           relative: path.relative(languageRoot, file).replace(/\\/g, '/'),
         });
@@ -202,11 +228,13 @@ function takeUtf8(value, maxBytes) {
 }
 
 function buildRulesContext(options) {
-  const projectDir = path.resolve(options.projectDir);
+  const projectDir = options.projectDir ? path.resolve(options.projectDir) : null;
   const home = path.resolve(options.home);
   const maxBytes = Math.max(4096, Number(options.maxBytes) || DEFAULT_RULE_BUDGET);
-  const detection = detectProjectLanguages(projectDir);
-  const candidates = selectRuleFiles(home, detection.languages);
+  const detection = projectDir
+    ? detectProjectLanguages(projectDir)
+    : { languages: ['common'], visitedEntries: 0 };
+  const candidates = selectRuleFiles(home, detection.languages, options);
   const loaded = [];
   const autoLoaded = [];
   const deferred = [];
@@ -229,9 +257,18 @@ function buildRulesContext(options) {
     }
     let content;
     try {
+      const stat = fs.statSync(candidate.file);
+      if (!stat.isFile()) {
+        deferred.push(`${label} (unreadable)`);
+        continue;
+      }
+      if (stat.size > DEFAULT_RULE_BUDGET || stat.size > maxBytes) {
+        deferred.push(`${label} (budget)`);
+        continue;
+      }
       content = fs.readFileSync(candidate.file, 'utf8');
     } catch {
-      deferred.push(`${candidate.language}/${candidate.relative} (unreadable)`);
+      deferred.push(`${label} (unreadable)`);
       continue;
     }
     const text = `--- rule: ${label} [${candidate.source}] ---\n${content}\n\n`;

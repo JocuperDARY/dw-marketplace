@@ -1,0 +1,20 @@
+{
+  "dw-session-start": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ./hooks/session-start.js --host=antigravity",
+        "timeout": 10
+      }
+    ]
+  },
+  "dw-skill-router": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./hooks/skill-router.js --host=antigravity",
+        "timeout": 5
+      }
+    ]
+  }
+}

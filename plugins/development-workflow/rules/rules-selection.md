@@ -1,12 +1,23 @@
+---
+trigger: manual
+description: "Select language rules and preview a safe migration of Claude rules."
+---
 # DW 规则选择与安全迁移
 
-## 运行时契约
+## Antigravity
+
+核心规则以 `always_on` 常驻，六份领域规则由 `model_decision` 按描述选取，本页用 `manual` 手动加载。
+会话启动时按 `cwd`、首个可用 `workspacePaths`（兼容 `file://` URI）选择项目；无活跃工作区时不回落插件目录，仅加载 `common` 规则。
+每种语言优先使用 `~/.gemini/config/rules-store/<language>/` 中的 Markdown 文件；无匹配文件时回退读取 `~/.claude/rules/<language>/` 与 `~/.claude/rules-store/<language>/` 并直接注入正文（Antigravity 不会自动加载 `~/.claude/rules`），任一目录为符号链接/Junction 时独立跳过且不阻断其他健康目录。
+两种宿主共用扫描深度、90 KiB 预算以及读取前按文件字节数跳过超限规则的保护。
+
+## Claude Code 运行时契约
 
 DW 5.0 的 `session-start.js` 会调用 `session-rules.js`，根据
 `CLAUDE_PROJECT_DIR` 中实际出现的语言、框架文件和根目录 `package.json`
 选择规则。运行时选择器遵守以下约束：
 
-- 只读取 `~/.claude/rules/<language>/` 与 `~/.claude/rules-store/<language>/`
+- 按顺序检查 `~/.claude/rules/<language>/` 与 `~/.claude/rules-store/<language>/`，仅在两者都不存在时回退到 Gemini 规则库
 - 活跃目录优先；其规则只列入索引而不重复注入，因为 Claude 已自动加载它们
 - 仅当对应活跃目录不存在时，才从 `rules-store` 读取并注入规则正文
 - 不复制、不移动、不删除、不恢复规则，也不写状态或缓存

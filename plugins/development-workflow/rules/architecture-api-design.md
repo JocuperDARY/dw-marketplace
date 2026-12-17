@@ -1,3 +1,7 @@
+---
+trigger: model_decision
+description: "Use when designing service boundaries, API contracts, and compatibility changes."
+---
 # API 设计
 
 ## 核心原则

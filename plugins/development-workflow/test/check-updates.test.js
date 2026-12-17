@@ -28,10 +28,30 @@ function audit(overrides = {}, args = []) {
   fs.mkdirSync(path.join(home, '.codex'));
   fs.writeFileSync(path.join(home, '.codex/config.toml'), '');
   fs.writeFileSync(path.join(home, '.codex/version.json'), JSON.stringify({ latest_version: '1.0.0', last_checked_at: overrides.cacheDate || new Date().toISOString() }));
+  if (overrides.antigravity) {
+    const config = path.join(home, '.gemini/config');
+    const plugin = path.join(config, 'plugins/development-workflow');
+    fs.mkdirSync(path.join(config, 'skills/custom'), { recursive: true });
+    fs.mkdirSync(path.join(config, 'skills/.git'), { recursive: true });
+    fs.mkdirSync(plugin, { recursive: true });
+    fs.writeFileSync(path.join(plugin, 'plugin.json'), '{"name":"development-workflow"}');
+    fs.writeFileSync(path.join(config, 'config.json'), '{"canary":true}');
+    fs.writeFileSync(path.join(config, 'mcp_config.json'), JSON.stringify({ mcpServers: { codegraph: {}, agyOnly: { env: { TOKEN: secret } } } }));
+    fs.writeFileSync(path.join(plugin, 'mcp_config.json'), '{"mcpServers":{"openspec":{}}}');
+  }
   const preloader = path.join(home, 'external-command-fixture.cjs');
   fs.writeFileSync(preloader, `
+    const fs = require('fs');
     const path = require('path');
     const fixture = ${JSON.stringify(overrides)};
+    const origReadFileSync = fs.readFileSync;
+    fs.readFileSync = function(target, ...rest) {
+      if (typeof target === 'string' && path.basename(target).toLowerCase() === 'config.json'
+        && target.toLowerCase().includes('.gemini')) {
+        throw new Error('FORBIDDEN_CONFIG_JSON_READ: ' + target);
+      }
+      return origReadFileSync.call(this, target, ...rest);
+    };
     // Only this isolated test child simulates the dispatch platform. All
     // external commands below are fakes; no native POSIX backend runs.
     Object.defineProperty(process, 'platform', { value: ${JSON.stringify(fixturePlatform)} });
@@ -98,6 +118,141 @@ function audit(overrides = {}, args = []) {
   const spawnCalls = JSON.parse(fs.readFileSync(path.join(home, 'spawn-count.json'), 'utf8'));
   return { result, report, home, files, spawnCalls };
 }
+
+test('Antigravity disk checks add no commands or warnings and keep Claude provenance', () => {
+  for (const antigravity of [false, true]) {
+    const { report, spawnCalls, result } = audit({ antigravity });
+    assert.strictEqual(spawnCalls, 7);
+    assert.strictEqual(report.summary.has_warn, false);
+    const row = (label, category) => report.items.find(item => item.Component === label && (!category || category === item.Category));
+    for (const label of ['Antigravity local skills', 'Antigravity plugins', 'Antigravity MCP servers']) {
+      assert(['OK', 'INFO'].includes(row(label).Status));
+    }
+    for (const category of ['CodeGraph', 'OpenSpec']) {
+      assert.strictEqual(row('Antigravity MCP registration', category).Status, antigravity ? 'OK' : 'INFO');
+    }
+    assert.match(row('Claude MCP servers').Detail, /^1 configured/);
+    assert.match(row('Antigravity plugins').Detail, /development-workflow.*full plugin bundle/);
+    if (antigravity) {
+      assert.match(result.stdout, /agyOnly/);
+      assert.match(row('Antigravity local skills').Detail, /^1 /);
+      assert.match(row('Antigravity plugins').Detail, /not confirmed/);
+    }
+    assert(!JSON.stringify(report).includes(secret));
+  }
+});
+
+test('check-updates discovers workspace .agents/plugins.json full bundle without extra spawns or config.json reads', () => {
+  const ws = fs.mkdtempSync(path.join(root, 'ws-bundle-'));
+  const relParent = path.join(ws, 'local-plugins');
+  const bundle = path.join(relParent, 'development-workflow');
+  fs.mkdirSync(bundle, { recursive: true });
+  for (const asset of ['plugin.json', 'hooks.json', '.claude-plugin', '.codex-plugin', 'hooks', 'rules', 'skills']) {
+    fs.cpSync(path.join(pluginRoot, asset), path.join(bundle, asset), { recursive: true });
+  }
+  fs.mkdirSync(path.join(ws, '.agents'), { recursive: true });
+  fs.writeFileSync(path.join(ws, '.agents/plugins.json'), JSON.stringify({
+    entries: [{ path: './local-plugins', include_only: ['development-workflow'] }],
+  }));
+  const { report, spawnCalls } = audit({ antigravity: true }, ['--project-path', ws]);
+  assert.strictEqual(spawnCalls, 7);
+  assert.strictEqual(report.summary.has_warn, false);
+  const row = report.items.find(item => item.Component === 'Antigravity plugins');
+  assert.strictEqual(row.Status, 'OK');
+  assert.match(row.Detail, /full plugin bundle present/);
+  // Missing version in plugin.json or empty hooks.json must downgrade full bundle status
+  const origPluginJson = fs.readFileSync(path.join(bundle, 'plugin.json'), 'utf8');
+  const origHooksJson = fs.readFileSync(path.join(bundle, 'hooks.json'), 'utf8');
+  fs.writeFileSync(path.join(bundle, 'plugin.json'), JSON.stringify({ name: 'development-workflow' }));
+  const noVer = audit({}, ['--project-path', ws]);
+  assert.strictEqual(noVer.spawnCalls, 7);
+  assert.strictEqual(noVer.report.summary.has_warn, false);
+  assert.strictEqual(noVer.report.items.find(item => item.Component === 'Antigravity plugins').Status, 'INFO');
+  fs.writeFileSync(path.join(bundle, 'plugin.json'), origPluginJson);
+  fs.writeFileSync(path.join(bundle, 'hooks.json'), '{}');
+  const emptyHooks = audit({}, ['--project-path', ws]);
+  assert.strictEqual(emptyHooks.spawnCalls, 7);
+  assert.strictEqual(emptyHooks.report.items.find(item => item.Component === 'Antigravity plugins').Status, 'INFO');
+  fs.writeFileSync(path.join(bundle, 'hooks.json'), origHooksJson);
+  // Removing hooks/task-utils.js must downgrade full bundle status
+  fs.rmSync(path.join(bundle, 'hooks/task-utils.js'));
+  const incomplete = audit({}, ['--project-path', ws]);
+  assert.strictEqual(incomplete.spawnCalls, 7);
+  const row2 = incomplete.report.items.find(item => item.Component === 'Antigravity plugins');
+  assert.strictEqual(row2.Status, 'INFO');
+  assert.match(row2.Detail, /full plugin bundle not confirmed/);
+
+  // Companion bundle (without bundled skills/) + all 16 local skills is OK
+  const compWs = fs.mkdtempSync(path.join(root, 'ws-companion-'));
+  const compBundle = path.join(compWs, 'local-plugins/development-workflow');
+  fs.mkdirSync(compBundle, { recursive: true });
+  for (const asset of ['plugin.json', 'hooks.json', '.claude-plugin', '.codex-plugin', 'hooks', 'rules']) {
+    fs.cpSync(path.join(pluginRoot, asset), path.join(compBundle, asset), { recursive: true });
+  }
+  fs.mkdirSync(path.join(compWs, '.agents'), { recursive: true });
+  fs.writeFileSync(path.join(compWs, '.agents/plugins.json'), JSON.stringify({
+    entries: [{ path: './local-plugins', include_only: ['development-workflow'] }],
+  }));
+  // Preload helper injects local ~/.gemini/config/skills only when populated inside the returned home,
+  // so verify partial companion vs full companion via an isolated script run with real temp HOME.
+  const compHome = fs.mkdtempSync(path.join(root, 'home-comp-'));
+  const compBin = path.join(compHome, 'bin');
+  fs.mkdirSync(compBin);
+  for (const name of ['npm', 'python', 'claude', 'codex', 'codegraph', 'openspec']) {
+    fs.writeFileSync(path.join(compBin, `${name}.cmd`), 'fixture only');
+  }
+  fs.mkdirSync(path.join(compHome, '.claude'));
+  fs.writeFileSync(path.join(compHome, '.claude/settings.json'), '{}');
+  fs.writeFileSync(path.join(compHome, '.claude.json'), JSON.stringify({ mcpServers: { codegraph: {} } }));
+  fs.mkdirSync(path.join(compHome, '.codex'));
+  fs.writeFileSync(path.join(compHome, '.codex/config.toml'), '');
+  fs.writeFileSync(path.join(compHome, '.codex/version.json'), JSON.stringify({ latest_version: '1.0.0', last_checked_at: new Date().toISOString() }));
+  const { SKILL_IDS } = require(path.join(pluginRoot, 'hooks/skill-router'));
+  const userSkillsDir = path.join(compHome, '.gemini/config/skills');
+  for (const id of SKILL_IDS.slice(0, -1)) {
+    fs.mkdirSync(path.join(userSkillsDir, id), { recursive: true });
+    fs.writeFileSync(path.join(userSkillsDir, id, 'SKILL.md'), `---\nname: ${id}\n---\n`);
+  }
+  const compGlobalTarget = path.join(compHome, '.gemini/config/plugins/development-workflow');
+  fs.cpSync(compBundle, compGlobalTarget, { recursive: true });
+  const preloaderComp = path.join(compHome, 'preload.cjs');
+  fs.writeFileSync(preloaderComp, `
+    const path = require('path');
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    require('os').homedir = () => ${JSON.stringify(compHome)};
+    require('child_process').spawnSync = (command, args, options) => {
+      if (args.some(v => String(v).endsWith('bounded-command-windows.ps1'))) {
+        const req = JSON.parse(options.input);
+        const tgt = path.basename(req.executable).replace(/\\.cmd$/i, '');
+        const out = tgt === 'npm' ? (req.args.includes('outdated') ? '{}' : '{"dependencies":{"@openai/codex":{"version":"1.0.0"}}}')
+          : tgt === 'python' ? 'Version: 1.0.0' : tgt + ' 1.0.0';
+        return { status: 0, stdout: JSON.stringify({ status: 'completed', cleanup: 'verified_absent', exitCode: 0, stdout: out, stderr: '' }), stderr: '' };
+      }
+      return { status: 0, stdout: '', stderr: '' };
+    };
+  `);
+  const partialRes = childProcess.spawnSync(process.execPath, [
+    '--require', preloaderComp, checker, '--no-remote', '--report-directory', path.join(compHome, 'reports-1'), '--project-path', compWs,
+  ], { cwd: pluginRoot, env: { ...process.env, HOME: compHome, USERPROFILE: compHome, PATH: compBin }, encoding: 'utf8', windowsHide: true, timeout: 20000 });
+  assert.strictEqual(partialRes.status, 0, partialRes.stderr);
+  const partialReport = JSON.parse(fs.readFileSync(path.join(compHome, 'reports-1', fs.readdirSync(path.join(compHome, 'reports-1'))[0]), 'utf8'));
+  const partialRow = partialReport.items.find(item => item.Component === 'Antigravity plugins');
+  assert.strictEqual(partialRow.Status, 'INFO');
+  assert.match(partialRow.Detail, /external local skills incomplete \(15\/16\)/);
+
+  const lastId = SKILL_IDS[SKILL_IDS.length - 1];
+  fs.mkdirSync(path.join(userSkillsDir, lastId), { recursive: true });
+  fs.writeFileSync(path.join(userSkillsDir, lastId, 'SKILL.md'), `---\nname: ${lastId}\n---\n`);
+  const fullCompRes = childProcess.spawnSync(process.execPath, [
+    '--require', preloaderComp, checker, '--no-remote', '--report-directory', path.join(compHome, 'reports-2'), '--project-path', compWs,
+  ], { cwd: pluginRoot, env: { ...process.env, HOME: compHome, USERPROFILE: compHome, PATH: compBin }, encoding: 'utf8', windowsHide: true, timeout: 20000 });
+  assert.strictEqual(fullCompRes.status, 0, fullCompRes.stderr);
+  const fullCompReport = JSON.parse(fs.readFileSync(path.join(compHome, 'reports-2', fs.readdirSync(path.join(compHome, 'reports-2'))[0]), 'utf8'));
+  const compRow = fullCompReport.items.find(item => item.Component === 'Antigravity plugins');
+  assert.strictEqual(compRow.Status, 'OK');
+  assert.match(compRow.Detail, /companion bundle present/);
+  assert.strictEqual(fullCompReport.summary.has_warn, false);
+});
 
 test('CLI timeout is a warning in rows and summary, never a version', () => {
   const { report } = audit({ cliTimeout: 'codex' });
