@@ -7,7 +7,7 @@ description: "Use when 任务横跨诊断、规划、实现、验证、收尾中
 > **定位（L0）**：先确定目标、风险和验收证据，再选择需要的阶段与子技能。
 > **Scope**: Choose workflow stages, safeguards and evidence for the task at hand.
 
-**方法论版本**: 3.18
+**方法论版本**: 3.19
 
 Claude Code 在会话启动和提交提示时提供建议。Antigravity 在会话启动时读取项目上下文，在每轮首次调用时按需提示加载对应的 `SKILL.md`。Codex 从插件的 `skills/` 发现技能。按当前宿主实际提供的能力执行，安装和核验见 [dw-tooling](../dw-tooling/SKILL.md#安装-antigravity-插件)。
 
@@ -130,7 +130,7 @@ L0 总控层提供两个入口。总纲说明跨阶段规则，[dw-reference](..
 
 ## 版本记录
 
-历史条目说明当时的设计；当前执行规则以本版本正文为准。`1.0–3.17` 的完整变更记录见 [references/changelog.md](references/changelog.md)。
+历史条目说明当时的设计；当前执行规则以本版本正文为准。完整历史变更记录见 [references/changelog.md](references/changelog.md)。
 
 | 版本 | 日期 | 变更说明 |
 |------|------|---------|
@@ -141,3 +141,4 @@ L0 总控层提供两个入口。总纲说明跨阶段规则，[dw-reference](..
 | 3.16 | 2026-12-08 | **[全链路安全、实证与表达加固（Waves A–D）]** ① **人机交互与协作调度**：补齐四级执行优先级、崩溃四态恢复与凭证隔离、全局反爬 `BLOCKED` 传播、故障闭环并发准入（`K=0` fail-closed）与非线程安全 FFI 进程隔离；② **规划、验证与优化严谨度**：新增 `closure-and-constraint-gates.md` 与 `experimental-and-fidelity-audit.md`（单变量消融预注册、反混淆对照、模型升级源码回溯、预沙箱 AST 门禁与 3 层 503 诊断）；③ **技术写作与离线可视化**：新增 `academic-and-scientific-papers.md`、`diagram-and-chart-geometry.md` 与严格离线 CSP/XSS `interactive-html.md`；④ **核心安全与槽位级租约脱水**：升级 `workspace_governance.py dehydrate` Gate 2 支持 `--leases-dir` / `alloc-temp --slot-path` 槽位级隔离、自/祖先 PID 剥离、fail-closed 租约与命令行进程探测、打开文件句柄拦截及硬链接物理回收去重，升级 `check-skill-structure.js` 校验 GFM `#anchor`，扩充脱敏与厂商中立回归门禁，并将 B6 不可恢复备份统一迁至 `artifacts/archive/backups/<backup_run_id>/` |
 | 3.17 | 2026-12-09 | **[I/O 并发实证防线与双层协同边界]** ① **VFS 正交选型、拦截盲区与租约绑定防溢出**：在 `dw-optimization`、`dw-verification` 与 `dw-file-governance` 区分透明猴子补丁单测替身（`pyfakefs`）与显式内存目录树/零拷贝缓冲（`morefs.DictFS`、`fsspec`、`PyArrow Buffer`），补齐 `SpooledTemporaryFile` 受管租约溢出绑定与 C 扩展/原生锁/重解析点真实文件系统验证门禁；② **Windows `spawn` 三项反模式与无 GIL/零拷贝分流**：拦截循环内 `start()` 后同步 `Pipe.recv()`/`join()`、顶层无条件重型导入与大数组默认 `pickle` 传参，优先释放 GIL 原生多线程或跨平台句柄顺序受控的 `SharedMemory`；③ **有状态并发池与常驻 `:memory:` 连接复用**：明确 `spawn` 平台常驻池（`keep_alive=True` / `loky`）、常驻内存分析连接与结构化并发门禁；④ **双层协作边界与发布校准**：在总纲、`dw-collaboration` 与 `dw-handoff` 确立同树实时编排 vs 跨独立顶层会话异步交接双层边界（禁假设跨顶层实时写注入通道），并校准嵌套打包自测超时余量 |
 | 3.18 | 2026-12-17 | 明确三 C 验证请求与证据边界，统一入口说明和单行 YAML 校验，精简跨阶段规则。 |
+| 3.19 | 2026-12-21 | 补齐角色级 `(model, effort, write_domain)` 显式指定与多席位按需激活、提示词缓存 `T_ttl` 与调用间隔 `Δt` 匹配、执行层习性分流与 `1-Strike` 同层改派、跨运行时双层复合席位、跨家族稀缺池三个阶段的配额安排、热前缀 `fork` / 探针三态 / 假测试三反模式检查，以及 `dw-diagnosis` 按 `Δt` 互斥区间分桶的缓存诊断。 |

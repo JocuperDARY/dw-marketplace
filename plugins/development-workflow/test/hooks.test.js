@@ -1128,6 +1128,383 @@ test('collaboration guidance defines vendor-neutral model tiers and team isolati
   }
 });
 
+test('v3.19 collaboration scheduling, composite seats, and cache-TTL diagnosis stay vendor-neutral and jargon-free', () => {
+  const collabSkill = fs.readFileSync(path.join(pluginRoot, 'skills', 'dw-collaboration', 'SKILL.md'), 'utf8');
+  const ordinary = fs.readFileSync(path.join(pluginRoot, 'skills', 'dw-collaboration', 'references', 'ordinary-collaboration.md'), 'utf8');
+  const diagnosis = fs.readFileSync(path.join(pluginRoot, 'skills', 'dw-diagnosis', 'SKILL.md'), 'utf8');
+  const hub = fs.readFileSync(path.join(pluginRoot, 'skills', 'development-workflow', 'SKILL.md'), 'utf8');
+  const changelog = fs.readFileSync(path.join(pluginRoot, 'skills', 'development-workflow', 'references', 'changelog.md'), 'utf8');
+  const packageJson = JSON.parse(fs.readFileSync(path.join(pluginRoot, 'package.json'), 'utf8'));
+
+  function selectBlock(text, startPattern, endPattern, label, { allowEOF = false, requireBodyAfterStart = false } = {}) {
+    const lines = text.split(/\r?\n/);
+    const starts = [];
+    for (let i = 0; i < lines.length; i += 1) {
+      if (startPattern.test(lines[i])) starts.push(i);
+    }
+    assert.strictEqual(starts.length, 1, `expected unique start line for ${label}, found ${starts.length}`);
+    let endIdx = -1;
+    if (endPattern) {
+      for (let i = starts[0] + 1; i < lines.length; i += 1) {
+        if (endPattern.test(lines[i])) {
+          endIdx = i;
+          break;
+        }
+      }
+    }
+    if (endIdx === -1) {
+      assert(allowEOF, `expected end boundary for ${label}`);
+      endIdx = lines.length;
+    }
+    const block = lines.slice(starts[0], endIdx).join('\n');
+    assert(block.trim().length > 0, `expected non-empty slice for ${label}`);
+    if (requireBodyAfterStart) {
+      const bodyAfterStart = lines.slice(starts[0] + 1, endIdx).join('\n');
+      assert(bodyAfterStart.trim().length > 0, `expected non-empty body after header for ${label}`);
+    }
+    return block;
+  }
+
+  assert.throws(
+    () => selectBlock('### 3.19\n', /^### 3\.19$/, /^### /, 'empty-body-check', { allowEOF: true, requireBodyAfterStart: true }),
+    /expected non-empty body after header/,
+  );
+
+  function selectUniqueLine(text, pattern, label) {
+    const matches = text.split(/\r?\n/).filter((line) => pattern.test(line));
+    assert.strictEqual(matches.length, 1, `expected unique line for ${label}, found ${matches.length}`);
+    return matches[0];
+  }
+
+  // R1: explicit (model, effort, write_domain) triple + on-demand activation + reverse regression on AGENTS.md
+  for (const [label, text] of [['dw-collaboration/SKILL.md', collabSkill], ['ordinary-collaboration.md', ordinary]]) {
+    assert(text.includes('(model, effort, write_domain)'), `${label} must require explicit (model, effort, write_domain)`);
+    assert(text.includes('`read-only`'), `${label} must define explicit read-only write_domain value`);
+    assert(text.includes('`AGENTS.md`'), `${label} must forbid storing multi-seat rosters in global AGENTS.md`);
+  }
+  assert.match(
+    collabSkill,
+    /reject missing \(`undefined`\), blank strings, empty collections \(`\[\]`\/`\{\}`\) and `null` \(numeric `0` is valid only when explicitly supported by the interface and matching requirements\)[\s\S]*verify write isolation before dispatch/i,
+  );
+  assert.match(collabSkill, /never omit parameters to rely on parent inheritance or default low-tier fallback/i);
+  assert.match(collabSkill, /on-demand skill or self-contained kickoff prompt[\s\S]*shared-board and plain-subagent fallback/i);
+  assert.match(ordinary, /拒绝缺失（`undefined`）、空字符串\/纯空白、空集合（`\[\]`\/`\{\}`）与 `null`[\s\S]*派发前核实写隔离/);
+  assert.match(ordinary, /严禁省略参数依赖父会话继承或默认低档回退/);
+  assert.match(ordinary, /按需技能文件或自包含启动提示词[\s\S]*共享看板集群与普通子代理双模式回退[\s\S]*不写入全局常驻 `AGENTS\.md`/);
+  assert(
+    !ordinary.includes('将团队规范写入项目 `AGENTS.md` 持续约束'),
+    'ordinary-collaboration.md must remove stale global AGENTS.md team-roster rule',
+  );
+
+  // R2: prompt-cache retention T_ttl vs inter-call interval Δt + A06 boundary & fallback
+  for (const [label, text] of [['dw-collaboration/SKILL.md', collabSkill], ['ordinary-collaboration.md', ordinary]]) {
+    assert(text.includes('`T_ttl`'), `${label} must define T_ttl`);
+    assert(text.includes('`Δt < T_ttl`'), `${label} must bound sprint seats to Δt < T_ttl`);
+    assert(text.includes('`Δt >= T_ttl`'), `${label} must address Δt >= T_ttl boundary`);
+    assert(text.includes('`monitor`'), `${label} must exclude monitor from short-T_ttl sprint models`);
+  }
+  assert.match(collabSkill, /never assume cache hits when `Δt >= T_ttl` or `T_ttl` is unknown/i);
+  assert.match(collabSkill, /has idled at or beyond `T_ttl`[\s\S]*switch it in place to a long-`T_ttl` model only when authorized and the host preserves conversation history/i);
+  assert.match(collabSkill, /resume via handoff materials or budget for uncached input[\s\S]*never silently alter the root session model/i);
+  assert.match(ordinary, /当 `Δt >= T_ttl` 或 `T_ttl` 未知时不得假定缓存命中/);
+  assert.match(ordinary, /仅在已获授权且宿主支持保留对话历史时，先原地切换为长 `T_ttl` 模型并核实实际生效结果/);
+  assert.match(ordinary, /改用交接材料续接或按未缓存输入计成本，绝不擅自改选根会话模型或违反用户指定限制/);
+
+  // R3: execution-tier profiles + 1-Strike horizontal reassignment + 2-Strike stop & escalate (A05)
+  for (const [label, text] of [['dw-collaboration/SKILL.md', collabSkill], ['ordinary-collaboration.md', ordinary]]) {
+    assert(text.includes('`file:symbol`'), `${label} must require file:symbol call-chain tracing`);
+    assert(text.includes('`1-Strike`'), `${label} must define 1-Strike rule`);
+    assert(text.includes('`2-Strike`'), `${label} must define 2-Strike rule`);
+  }
+  assert.match(collabSkill, /compressed fast-converging models[\s\S]*thorough steady models/i);
+  assert.match(collabSkill, /excluding expected TDD failing tests and successful reproductions[\s\S]*confirm the original seat released write ownership[\s\S]*reassign horizontally/i);
+  assert.match(collabSkill, /`2-Strike`[\s\S]*stop retrying, preserve evidence and escalate to root/i);
+  assert.match(collabSkill, /Neither execution profile replaces formal mid- or high-tier independent 3C verification/i);
+  assert.match(ordinary, /压缩快敛型与详尽稳健型/);
+  assert.match(ordinary, /仅将执行者非预期失误计入 `1-Strike`（排除 TDD 预期失败测试与成功复现问题）[\s\S]*先确认原执行者已释放写入权[\s\S]*同层改派/);
+  assert.match(ordinary, /`2-Strike`[\s\S]*一律先停止重试、保留证据并上报根会话，由根会话决定是否跨层升级/);
+  assert.match(ordinary, /均不替代中层或高层的正式独立三 C 复核/);
+
+  // R4: dual-layer Carrier-Kernel Composite Seat (A04, A07, A10)
+  for (const [label, text] of [['dw-collaboration/SKILL.md', collabSkill], ['ordinary-collaboration.md', ordinary]]) {
+    assert(text.includes('Carrier-Kernel Composite Seat'), `${label} must name Carrier-Kernel Composite Seat`);
+    assert(text.includes('(model, effort)'), `${label} must require explicit dual-layer (model, effort)`);
+    assert(text.includes('`file:line`'), `${label} must require local file:line verification`);
+    assert(text.includes('`cwd`'), `${label} must require writable kernel cwd binding`);
+    assert(text.includes('`[done]`'), `${label} must regulate pre-[done] handle closure`);
+  }
+  assert.strictEqual(
+    (ordinary.match(/Carrier-Kernel Composite Seat/g) || []).length,
+    1,
+    'ordinary-collaboration.md should introduce Carrier-Kernel Composite Seat only on first mention',
+  );
+  assert.match(collabSkill, /never block the root coordinator synchronously inside its own turn/i);
+  const collabCompositeLine = selectUniqueLine(collabSkill, /Carrier-Kernel Composite Seat/, 'dw-collaboration composite seat line');
+  assert.match(
+    collabCompositeLine,
+    /verify cited `file:line` claims against the identified candidate, and run builds or tests only when relevant, authorized and supported by an isolated execution environment after confirming external writes have stopped \(for read-only reviews, record checked evidence and unperformed checks/i,
+  );
+  assert.match(collabCompositeLine, /When the host lacks an independent carrier seat or required capability, use an authorized native task or report the unverified\/restricted portion instead/i);
+  assert.match(collabCompositeLine, /before reporting `\[done\]` \(a status message, not acceptance proof\)[\s\S]*explicitly close the external session handle[\s\S]*verify execution stopped and write ownership is released/i);
+  assert.match(
+    collabCompositeLine,
+    /Separate closing an active handle from retaining a recoverable task record[\s\S]*re-verify task identity, version, permissions, `write_domain` and actual settings[\s\S]*when switching from `read-only` to writable or changing `write_domain`, never inherit prior read-only exemptions, re-verifying exclusive isolated directory binding and write-lock status for the new `write_domain`/i,
+  );
+  assert.match(ordinary, /^### 跨运行时双层复合席位（Carrier-Kernel Composite Seat）$/m);
+  assert.match(ordinary, /若宿主不具备独立载体席位或所需能力，则改用已获授权的原生任务，或明确报告受限与未执行部分/);
+  assert.match(ordinary, /派发前整理必要背景[\s\S]*执行期间答复问题与同步接口[\s\S]*独立核实外部结果与隔离写域绑定[\s\S]*汇报前显式关闭外部会话句柄与状态分离/);
+  const ordinaryCompositeVerifyLine = selectUniqueLine(ordinary, /独立核实外部结果与隔离写域绑定/, 'ordinary composite verify line');
+  assert.match(
+    ordinaryCompositeVerifyLine,
+    /亲自核实其引用的 `file:line` 与受测版本；仅在任务需要、已获授权且具备相应隔离条件时，才在确认外部写入已停止后于独占隔离目录实跑构建与测试（纯只读审查记录已核实依据与未执行检查）/,
+  );
+  const ordinaryCompositeCloseLine = selectUniqueLine(ordinary, /汇报前显式关闭外部会话句柄与状态分离/, 'ordinary composite close line');
+  assert.match(ordinaryCompositeCloseLine, /`\[done\]` 仅为状态消息，不构成验收证明/);
+  assert.match(
+    ordinaryCompositeCloseLine,
+    /区分“关闭活跃句柄”与“保留可恢复任务记录”[\s\S]*续接前重核任务身份、版本、权限、写域与实际参数；跨轮由 `read-only` 切换为可写或变更 `write_domain` 时，不得沿用先前只读豁免，须按新 `write_domain` 重新核实独占隔离目录绑定与写锁状态/,
+  );
+
+  // R5: cross-family verification & scarce quota three stages (A05, NC-05)
+  for (const [label, text] of [['dw-collaboration/SKILL.md', collabSkill], ['ordinary-collaboration.md', ordinary]]) {
+    assert(text.includes('`K = 1`'), `${label} must set default scarce concurrency K = 1`);
+    assert(text.includes('`K <= 2`'), `${label} must cap orthogonal scarce concurrency at K <= 2`);
+  }
+  const collabScarceLine = selectUniqueLine(collabSkill, /When multiple model families are available/, 'dw-collaboration scarce pool line');
+  assert.match(collabScarceLine, /cross-family challenge and 3C final review/i);
+  assert.match(
+    collabScarceLine,
+    /re-verifying task identity, version, permissions, `write_domain` and actual settings before resuming; when switching from `read-only` to writable or changing `write_domain`, never inherit prior read-only exemptions—re-verify exclusive isolated directory binding and write-lock status for the new `write_domain`/i,
+  );
+  assert.match(collabScarceLine, /no member that participated in implementation may independently conduct final verification of its own work/i);
+  const collabQuotaLine = selectUniqueLine(collabSkill, /If quota runs out/, 'dw-collaboration quota line');
+  assert.match(collabQuotaLine, /when authorized and supported by the host/i);
+  const collabRecoverLine = selectUniqueLine(collabSkill, /Recover in order\./, 'dw-collaboration recovery line');
+  assert.match(collabRecoverLine, /revive existing `stopped` workers by `@name` on shared boards \(or by native task\/member identifier when supported\)/i);
+  assert.match(ordinary, /^### 跨家族交叉验真与稀缺池三个阶段的配额安排$/m);
+  assert.match(ordinary, /参与实现的成员不得独立终审自身成果，首轮独立复核不得继承实现讨论或其他复核者的结论/);
+  assert.match(ordinary, /充裕主力池[\s\S]*三个阶段[\s\S]*方案与算法压力测试[\s\S]*已获写权的执行角色负责解决最难的核心问题[\s\S]*跨家族盲区终审/);
+  const ordinaryScarceResumeLine = selectUniqueLine(ordinary, /通过持久任务键续接原会话或热前缀线程分叉复用提示词缓存/, 'ordinary scarce resume line');
+  assert.match(
+    ordinaryScarceResumeLine,
+    /续接前重核任务身份、版本、权限、写域与实际参数；跨轮由 `read-only` 切换为可写或变更 `write_domain` 时，不得沿用先前只读豁免，须按新 `write_domain` 重新核实独占隔离目录绑定与写锁状态/,
+  );
+
+  // R6A: capability-conditional fork, three-state probe, three fake-test anti-patterns, peer-to-peer comms (A07, A08)
+  for (const [label, text] of [['dw-collaboration/SKILL.md', collabSkill], ['ordinary-collaboration.md', ordinary]]) {
+    for (const token of ['`fork`', '`REPRODUCED`', '`BLOCKED_BY_GUARD`', '`UNVERIFIED`', '`sleep`', '`@name`', '`#seq`']) {
+      assert(text.includes(token), `${label} missing required token ${token}`);
+    }
+  }
+  assert.match(collabSkill, /if the host supports `fork`[\s\S]*otherwise provide each seat the same concise shared background separately/i);
+  assert.match(collabSkill, /three fake-test anti-patterns: mirror tautological assertions, distorted stub self-verification and brittle fixed-`sleep` timing assertions/i);
+  assert.match(collabSkill, /`BLOCKED_BY_GUARD` \(only with evidence that an intended guard blocked the target behavior, never for timeouts or environment failures\)/i);
+  assert.match(collabSkill, /for plain subagents use native task identifiers and parent–child receipts/i);
+  assert.match(ordinary, /若宿主支持 `fork`[\s\S]*若宿主不支持 `fork`/);
+  assert.match(ordinary, /三类假测试反模式：镜像同源断言、失真替身自证与脆弱固定 `sleep` 时序断言/);
+  assert.match(ordinary, /`BLOCKED_BY_GUARD`（须有证据证明预期防护阻断了目标行为，超时或环境故障不得归入此态）[\s\S]*与未执行时的受限态（`UNVERIFIED`\/`BLOCKED`）及紫队最终定级保持分离/);
+  assert.match(ordinary, /普通子代理通道则使用宿主原生的任务标识与父子回执/);
+
+  // R6B: dw-diagnosis cache-TTL Δt bucketing & B5 tri-state invariants (A01, A02)
+  for (const token of [
+    '`N`',
+    '`R`',
+    '`cache_read_tokens`',
+    '`N = input_tokens`',
+    '`N = input_tokens + cache_read_tokens`',
+    '`undefined`',
+    '`null`',
+    '`""`',
+    '`[]`',
+    '`{}`',
+    '`N = R = 0`',
+    '`R > N`',
+    '`ΣR / ΣN`',
+    '`R = 0`',
+    '`Δt`',
+    '`[0, 30]`',
+    '`(30, 90]`',
+    '`(90, 120]`',
+    '`(120, 180]`',
+    '`(180, 300]`',
+    '`(300, +∞)`',
+    '`T_ttl`',
+    '[dw-collaboration](../dw-collaboration/SKILL.md)',
+  ]) {
+    assert(diagnosis.includes(token), `dw-diagnosis/SKILL.md missing cache-diagnosis token ${token}`);
+  }
+  const diagFormulaLine = selectUniqueLine(diagnosis, /排查提示词缓存异常时/, 'dw-diagnosis formula line');
+  assert.match(
+    diagFormulaLine,
+    /仅当 `input_tokens` 已覆盖全部输入组成项（含 `cache_read_tokens` 及其他未另列的输入项）时直接取 `N = input_tokens`；若接口将缓存创建量等其他输入项另列且未计入 `input_tokens`，按定义各补计一次；若各项分列，按接口定义将互不重叠的未缓存 `input_tokens`、`cache_read_tokens` 与另列的缓存创建量各计一次（不含另列缓存创建量时即为 `N = input_tokens \+ cache_read_tokens`）。无法确定字段关系时保留未知/,
+  );
+  const diagAnomalyLine = selectUniqueLine(diagnosis, /必需字段缺失（`undefined`）标为未知/, 'dw-diagnosis anomaly line');
+  assert.match(diagAnomalyLine, /必需字段缺失（`undefined`）标为未知；空值（`null`、`""`、`\[\]`、`\{\}`）或已确认 `N = R = 0` 标为不适用；布尔值、负数、非有限值、非整数或 `R > N` 记录为数据异常/);
+  const diagRatioLine = selectUniqueLine(diagnosis, /按 `ΣR \/ ΣN` 计算/, 'dw-diagnosis ratio line');
+  assert.match(
+    diagRatioLine,
+    /对满足 `N > 0` 且 `0 ≤ R ≤ N` 的请求，按 `ΣR \/ ΣN` 计算缓存读取占输入总量的比例，按 `R = 0` 的有效请求数除以有效请求总数计算零缓存请求比例（实测 `R = 0` 为有效观测）。两项统计均列出样本数，分母为零时标为不适用/,
+  );
+  const diagSequenceLine = selectUniqueLine(diagnosis, /在同一服务范围、模型及版本、会话或任务分支及可区分的调用序列内/, 'dw-diagnosis sequence line');
+  assert.match(
+    diagSequenceLine,
+    /优先取上一轮调用结束至本轮调用开始的空闲间隔（日志仅记录单时间戳时，仅在确认为请求开始时间时按开始间隔换算并注明差异，结束时间或异步采集时间不得直接替代，无法可靠换算时单列）/,
+  );
+  assert.match(
+    diagSequenceLine,
+    /保留完整任务事件顺序，先算间隔再筛选用量有效请求；不同并发序列不得互作前序调用；缺少可靠关联标识、时序不明、调用重叠或出现负值及非有限 `Δt`（如时钟回拨）时单列，不计入非负区间/,
+  );
+  assert.match(diagnosis, /首轮调用单列，不将缺少前序记录的请求计入首个区间/);
+  assert.match(diagnosis, /首轮启动、跨模型交替、定时巡检或消息等待后唤醒、外部长耗时调用返回/);
+  assert.match(diagnosis, /证据不足时保留其他解释/);
+
+  // Version surfaces, slices, and scoped vendor-neutral / anti-jargon regression guards (NC-01, NC-08, NC-10)
+  const hubChangelogLinkLine = selectUniqueLine(hub, /完整历史变更记录见/, 'hub changelog link line');
+  const hubV319Row = selectUniqueLine(hub, /^\| 3\.19 \|/, 'hub v3.19 table row');
+  for (const token of ['(model, effort, write_domain)', '`T_ttl`', '`1-Strike`', '`dw-diagnosis`', '`Δt`']) {
+    assert(hubV319Row.includes(token), `hub v3.19 row missing summary token ${token}`);
+  }
+  const changelogV319 = selectBlock(changelog, /^### 3\.19$/, /^### /, 'changelog 3.19 section', {
+    allowEOF: true,
+    requireBodyAfterStart: true,
+  });
+  const changelogReleaseMatch = changelogV319.match(/插件发布版\s+(\d+\.\d+\.\d+)/);
+  assert(changelogReleaseMatch, 'changelog 3.19 must record its initial plugin release version');
+  const v319InitialRelease = changelogReleaseMatch[1];
+  for (const token of ['(model, effort, write_domain)', '`T_ttl`', '`1-Strike`', '六个互斥区间', '`[0, 30]`', '`(300, +∞)`', '纯只读审查记录已核实依据与未执行检查']) {
+    assert(changelogV319.includes(token), `changelog 3.19 section missing token ${token}`);
+  }
+  assert(!changelogV319.includes('六个左开右闭'), 'changelog 3.19 must not mislabel closed/open end intervals as left-open right-closed');
+
+  const vendorScopedTargets = [
+    ['dw-collaboration/SKILL.md', collabSkill],
+    ['ordinary-collaboration.md', ordinary],
+    ['dw-diagnosis/SKILL.md', diagnosis],
+    ['development-workflow/SKILL.md (L133 changelog link)', hubChangelogLinkLine],
+    ['development-workflow/SKILL.md (3.19 row)', hubV319Row],
+    ['changelog.md (3.19)', changelogV319],
+  ];
+
+  const jargonScopedTargets = [
+    ['dw-collaboration/SKILL.md', collabSkill],
+    ['dw-diagnosis/SKILL.md', diagnosis],
+    ['ordinary-collaboration.md (2A)', selectUniqueLine(ordinary, /禁止重复写入与跨阶段退回单人/, 'ordinary 2A line')],
+    ['ordinary-collaboration.md (2B)', selectUniqueLine(ordinary, /\(model, effort, write_domain\)/, 'ordinary 2B line')],
+    ['ordinary-collaboration.md (L51)', selectUniqueLine(ordinary, /巡检下放与配额平滑回退/, 'ordinary L51 line')],
+    ['ordinary-collaboration.md (2C)', selectBlock(ordinary, /提示词缓存留存时长/, /^## 工作包与依赖$/, 'ordinary 2C block')],
+    ['ordinary-collaboration.md (2D)', selectBlock(ordinary, /共享复杂背景的热前缀/, /^## 消息和等待$/, 'ordinary 2D block')],
+    ['ordinary-collaboration.md (2E)', selectBlock(ordinary, /在共享留言板通道中/, /^### 同树实时编排与跨顶层会话异步交接的双层边界$/, 'ordinary 2E block')],
+    ['ordinary-collaboration.md (L101)', selectUniqueLine(ordinary, /团队名册与成员唤醒/, 'ordinary L101 line')],
+    ['ordinary-collaboration.md (2F-116)', selectUniqueLine(ordinary, /红队：正交破壁组/, 'ordinary 2F L116 line')],
+    ['ordinary-collaboration.md (2F-124)', selectUniqueLine(ordinary, /复现证据优先与统一分级/, 'ordinary 2F L124 line')],
+    ['development-workflow/SKILL.md (L133 changelog link)', hubChangelogLinkLine],
+    ['development-workflow/SKILL.md (3.19 row)', hubV319Row],
+    ['changelog.md (3.19)', changelogV319],
+  ];
+
+  const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const readmeV319StartRe = new RegExp(`^\\*\\*development-workflow ${escapeRe(v319InitialRelease)}\\*\\*`);
+  const readmeNextPluginRe = /^\*\*[^\s*]+ \d+\.\d+\.\d+\*\*/;
+  const v319TokenRe = /\bv3\.19(?![.\d])/;
+  assert(v319TokenRe.test('v3.19）') && !v319TokenRe.test('v3.190 v3.19.1'));
+
+  // Guard against future same-methodology patch bumps (e.g. 5.16.2 v3.19) and next-methodology references (v3.20 inheriting v3.19), across CRLF & LF.
+  for (const [fixtureLabel, newline, upperHeader] of [
+    ['same-methodology patch bump (CRLF)', '\r\n', '**development-workflow 5.16.2**（方法论总纲 [development-workflow](./plugins/development-workflow/skills/development-workflow/SKILL.md) v3.19）：'],
+    ['next-methodology referencing v3.19 (LF)', '\n', '**development-workflow 5.17.0**（方法论总纲 [development-workflow](./plugins/development-workflow/skills/development-workflow/SKILL.md) v3.20，继承 v3.19）：'],
+  ]) {
+    const fixture = [
+      upperHeader,
+      '- 新增 Antigravity / Codex 常规条目。',
+      '',
+      `**development-workflow ${v319InitialRelease}**（方法论总纲 [development-workflow](./plugins/development-workflow/skills/development-workflow/SKILL.md) v3.19）：`,
+      '- 历史 v3.19 条目正文。',
+      '',
+      '**gpt-bridge 4.2.0**：不相关条目。',
+    ].join(newline);
+    const fixtureSlice = selectBlock(fixture, readmeV319StartRe, readmeNextPluginRe, fixtureLabel, {
+      requireBodyAfterStart: true,
+    });
+    assert(v319TokenRe.test(fixtureSlice.split(/\r?\n/)[0]), `${fixtureLabel} header must retain exact v3.19 token`);
+    assert(
+      fixtureSlice.includes('历史 v3.19 条目正文') && !fixtureSlice.includes('Antigravity') && !fixtureSlice.includes('gpt-bridge'),
+      `${fixtureLabel} must isolate the exact ${v319InitialRelease} v3.19 release note`,
+    );
+  }
+
+  if (isRepositoryCheckout) {
+    const readme = fs.readFileSync(path.join(repoRoot, 'README.md'), 'utf8');
+    const dwTableRow = selectUniqueLine(
+      readme,
+      /^\|\s*\[development-workflow\]\(\.\/plugins\/development-workflow\/\)\s*\|/,
+      'README plugin table row for development-workflow',
+    );
+    const dwTableCells = dwTableRow.split('|').map((cell) => cell.trim());
+    assert.strictEqual(
+      dwTableCells[2],
+      packageJson.version,
+      `README plugin table version cell (${dwTableCells[2]}) must equal package.json (${packageJson.version})`,
+    );
+    const readmeReleaseBlock = selectBlock(
+      readme,
+      readmeV319StartRe,
+      readmeNextPluginRe,
+      `README.md release note for development-workflow ${v319InitialRelease} (v3.19)`,
+      { requireBodyAfterStart: true },
+    );
+    assert(v319TokenRe.test(readmeReleaseBlock.split(/\r?\n/)[0]), 'README v3.19 release note header must reference exact v3.19');
+    assert(readmeReleaseBlock.includes('(model, effort, write_domain)'), 'README release note must mention explicit triple');
+    assert(readmeReleaseBlock.includes('`T_ttl`'), 'README release note must mention T_ttl');
+    assert(readmeReleaseBlock.includes('纯只读审查记录已核实依据与未执行检查'), 'README release note must preserve read-only review boundary');
+    assert(readmeReleaseBlock.includes('`[0, 30]`') && readmeReleaseBlock.includes('`(300, +∞)`'), 'README release note must mention Δt interval bounds');
+    assert(
+      readmeReleaseBlock.includes('本次保留现有技能 ID、路由与脚本接口。真实宿主激活验证继续暂缓。'),
+      'README release note must state accurate interface retention and deferred host verification',
+    );
+    vendorScopedTargets.push([`README.md (${v319InitialRelease} / v3.19)`, readmeReleaseBlock]);
+    jargonScopedTargets.push([`README.md (${v319InitialRelease} / v3.19)`, readmeReleaseBlock]);
+  }
+
+  const vendorModelRe = /(?:^|[^a-z0-9])(?:gemini|claude|gpt|openai|anthropic|deepseek|astra|sol|terra|luna|carbon|neon|helium|hydrogen|codex|antigravity|qwen|llama|sonnet|opus|grok)(?:\d+(?:\.\d+)*(?:[a-z][a-z0-9]*)?)?(?:$|[^a-z0-9])/i;
+  const proprietaryParamRe = /cc[\s_-]*switch|(?<![a-z0-9_])(?:(["'])workspace\1|workspace)\s*:\s*(?:(["'])(?:share|inherit|branch)\2|(?:share|inherit|branch)(?![a-z0-9_-]))|gpt_(?:spawn|fork|close)_agent|(?<![a-z0-9_])(?:post_message|read_board|swarm_wait|invoke_subagent|reasoningEffort)(?![a-z0-9_])/i;
+  const latexMathRe = /\$\$[\s\S]+?\$\$|\$(?!dw-[a-z0-9-]+\b[^$\r\n]*\$dw-[a-z0-9-]+)[^$`\r\n]+\$(?!(?:dw-[a-z0-9-]+|\d))/i;
+  const privateTelemetryRe = /(?<![\d.,])\d{2,}\s*(?:个)?\s*(?:历史|真实|实测)?\s*(?:会话|sessions?)(?![a-z0-9])|(?<![\d.,])\d{1,3}(?:,\d{3})+\s*(?:次)?\s*(?:历史|真实|实测|模型)?\s*(?:调用|calls?|请求|requests?)(?![a-z0-9])/i;
+  const bannedJargonRe = /(?:门禁|护栏|冻结|账本|统计口径|全量体检|闭环|抓手|赋能|高杠杆|看门狗|水位|兜底)/;
+  const jargonAdjacentRe = /(?:角色节拍|同层平切|核心瓶颈主刀|常规杂活|上下文预提纯|盘中追问答复|零信任本地复验|三节点集中调度)/;
+
+  // Verify negative-guard regex precision using synthetic fixtures only (NC-07, NC-11).
+  for (const leakSample of ['gpt4', 'gpt4o', 'claude3', 'claude3opus', 'gemini4', 'qwen', 'llama', 'sonnet', 'opus', 'grok']) {
+    assert(vendorModelRe.test(`use ${leakSample} here`), `vendorModelRe should catch ${leakSample}`);
+  }
+  assert(!vendorModelRe.test('isolated console solution absolute resolve'));
+  for (const propSample of ['CC Switch', '{"workspace":"share"}', "{'workspace':'inherit'}", 'workspace: "branch"', 'post_message', 'read_board', 'swarm_wait', 'invoke_subagent', 'reasoningEffort']) {
+    assert(proprietaryParamRe.test(`call ${propSample} now`), `proprietaryParamRe should catch ${propSample}`);
+  }
+  assert(!proprietaryParamRe.test('workspace: shared, workspace: share-code, and myworkspace: inherit'));
+  for (const mathSample of ['$T_ttl$', '$\\Delta t$', '$$R / N$$', '$dw-a + 1$', '$x$ms']) {
+    assert(latexMathRe.test(mathSample), `latexMathRe should catch ${mathSample}`);
+  }
+  assert(!latexMathRe.test('Run $dw-diagnosis and $dw-collaboration together'));
+  assert(!latexMathRe.test('Run `$dw-diagnosis` and `$dw-collaboration` together'));
+  assert(!latexMathRe.test('budget $5 to $10'));
+  for (const syntheticTelemetry of ['412 个会话', '120 sessions', '19,840 次调用', '12,500 calls']) {
+    assert(privateTelemetryRe.test(syntheticTelemetry), `privateTelemetryRe should catch synthetic ${syntheticTelemetry}`);
+  }
+  assert(!privateTelemetryRe.test('latency 120 ms, ratio 0.125, total 5,000 items, 100% pass'));
+
+  for (const [label, text] of vendorScopedTargets) {
+    assert.doesNotMatch(text, vendorModelRe, `${label} must remain free of vendor/model names`);
+    assert.doesNotMatch(text, proprietaryParamRe, `${label} must remain free of single-host proprietary parameters or tool names`);
+    assert.doesNotMatch(text, latexMathRe, `${label} must avoid raw LaTeX $...$/$$...$$ blocks`);
+    assert.doesNotMatch(text, privateTelemetryRe, `${label} must not embed private session telemetry counts`);
+  }
+
+  for (const [label, text] of jargonScopedTargets) {
+    assert.doesNotMatch(text, bannedJargonRe, `${label} must avoid banned broad jargon terms`);
+    assert.doesNotMatch(text, jargonAdjacentRe, `${label} must use plain prose instead of jargon-adjacent shorthand`);
+  }
+});
+
 test('hub organizes skills into four layers with bilingual policy and concise entrypoints', () => {
   const hub = fs.readFileSync(path.join(pluginRoot, 'skills', 'development-workflow', 'SKILL.md'), 'utf8');
   const reference = fs.readFileSync(path.join(pluginRoot, 'skills', 'dw-reference', 'SKILL.md'), 'utf8');
@@ -1332,6 +1709,7 @@ const retainedContractTests = new Set([
   'development-workflow package includes check-updates skill assets',
   'documentation states evidence boundaries and manager entry points',
   'collaboration guidance defines vendor-neutral model tiers and team isolation',
+  'v3.19 collaboration scheduling, composite seats, and cache-TTL diagnosis stay vendor-neutral and jargon-free',
   'hub organizes skills into four layers with bilingual policy and concise entrypoints',
   'check-updates defaults to remote checking and has explicit local-only opt-out',
   'task-utils does not export an automatic git commit helper',
