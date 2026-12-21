@@ -1070,6 +1070,73 @@ test('installer retries transient Windows rename locks and leaves no empty archi
   assert.deepStrictEqual(fs.readdirSync(customParent), ['development-workflow']);
 });
 
+test('installer falls back to verified in-place sync and rollback when subdirectory watchers lock target rename', () => {
+  const installer = require('../skills/dw-tooling/scripts/install-antigravity-plugin');
+  const home = temp();
+  const customParent = path.join(home, 'watched-plugins');
+  const customTarget = path.join(customParent, 'development-workflow');
+  const env = { ...process.env, HOME: home, USERPROFILE: home };
+
+  // Initial install (bundled), then mutate a tracked file and add an obsolete file
+  installer.run({ target: customTarget, dryRun: false, dedupe: false, skillsMode: 'bundled' }, env);
+  write(path.join(customTarget, 'hooks/session-start.js'), '// stale-v0\n');
+  write(path.join(customTarget, 'hooks/obsolete-helper.js'), '// remove-me\n');
+
+  // Hold a live subdirectory watcher on rules/ (blocks parent rename with EPERM on Windows);
+  // also wrap fs.renameSync so POSIX platforms deterministically exercise the same EPERM path.
+  const subWatcher = fs.watch(path.join(customTarget, 'rules'), () => {});
+  const origRename = fs.renameSync;
+  try {
+    fs.renameSync = function watchedRename(src, dst) {
+      if (path.resolve(src) === path.resolve(customTarget)) {
+        throw Object.assign(new Error(`EPERM: directory locked, rename '${src}' -> '${dst}'`), { code: 'EPERM' });
+      }
+      return origRename.call(this, src, dst);
+    };
+
+    // (a) Upgrade bundled -> companion in place under active subdirectory watcher lock
+    const upgraded = installer.run({ target: customTarget, dryRun: false, dedupe: false, skillsMode: 'companion' }, env);
+    assert.strictEqual(upgraded.replace, true);
+    assert(upgraded.previous && fs.existsSync(upgraded.previous), 'expected verified previous backup in archive');
+    assert.strictEqual(fs.readFileSync(path.join(upgraded.previous, 'hooks/session-start.js'), 'utf8'), '// stale-v0\n');
+    assert(fs.existsSync(path.join(upgraded.previous, 'hooks/obsolete-helper.js')));
+    assert.strictEqual(
+      fs.readFileSync(path.join(customTarget, 'hooks/session-start.js'), 'utf8'),
+      fs.readFileSync(path.resolve(__dirname, '../hooks/session-start.js'), 'utf8'),
+    );
+    assert(!fs.existsSync(path.join(customTarget, 'hooks/obsolete-helper.js')), 'obsolete file must be pruned');
+    assert(!fs.existsSync(path.join(customTarget, 'skills')), 'obsolete skills/ tree must be pruned in companion mode');
+
+    // (b) Rollback restores previous target contents cleanly if post-sync workspace manifest swap fails
+    write(path.join(customTarget, 'hooks/session-start.js'), '// pre-failure-sentinel\n');
+    const wsRollback = temp();
+    const wsManifest = path.join(wsRollback, '.agents/plugins.json');
+    write(wsManifest, JSON.stringify({ entries: [] }));
+    fs.renameSync = function failingManifestRename(src, dst) {
+      if (path.resolve(src) === path.resolve(customTarget)) {
+        throw Object.assign(new Error(`EPERM: directory locked, rename '${src}' -> '${dst}'`), { code: 'EPERM' });
+      }
+      if (path.resolve(dst) === path.resolve(wsManifest)) {
+        throw new Error('SYNTHETIC_MANIFEST_SWAP_FAIL');
+      }
+      return origRename.call(this, src, dst);
+    };
+    let rollbackErr = null;
+    try {
+      installer.run({ target: customTarget, workspace: wsRollback, dryRun: false, dedupe: false, skillsMode: 'companion' }, env);
+    } catch (err) {
+      rollbackErr = err;
+    }
+    assert(rollbackErr && /SYNTHETIC_MANIFEST_SWAP_FAIL/.test(rollbackErr.message));
+    assert.strictEqual(rollbackErr.details?.installed, false);
+    assert.strictEqual(rollbackErr.details?.rollbackComplete, true);
+    assert.strictEqual(fs.readFileSync(path.join(customTarget, 'hooks/session-start.js'), 'utf8'), '// pre-failure-sentinel\n');
+  } finally {
+    fs.renameSync = origRename;
+    subWatcher.close();
+  }
+});
+
 let failures = 0;
 try {
   for (const { name, fn } of tests) {

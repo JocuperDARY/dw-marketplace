@@ -220,6 +220,72 @@ function copyVerified(from, to, rows) {
   if (!same(snapshot(to), rows)) throw new Error('Staged file verification failed');
 }
 
+function cleanupInPlaceTemps(root, suffix) {
+  if (!fs.existsSync(root)) return;
+  const stat = fs.lstatSync(root);
+  if (stat.isSymbolicLink() || !stat.isDirectory()) return;
+  for (const entry of fs.readdirSync(root)) {
+    const full = path.join(root, entry);
+    const childStat = fs.lstatSync(full);
+    if (childStat.isSymbolicLink()) continue;
+    if (childStat.isDirectory()) cleanupInPlaceTemps(full, suffix);
+    else if (entry.endsWith(suffix)) {
+      try { fs.unlinkSync(full); } catch { /* best-effort temp cleanup */ }
+    }
+  }
+}
+
+function syncDirectoryInPlace(from, to, desiredRows, runId) {
+  const currentRows = snapshot(to);
+  const currentMap = new Map(currentRows.map(row => [row.path, row]));
+  const desiredMap = new Map(desiredRows.map(row => [row.path, row]));
+  const tmpSuffix = `.dw-tmp-${runId}`;
+
+  for (const row of desiredRows) {
+    if (!row.directory) continue;
+    const dirPath = path.join(to, row.path);
+    if (fs.existsSync(dirPath)) {
+      const st = fs.lstatSync(dirPath);
+      if (st.isSymbolicLink()) throw new Error('Linked entry refused');
+      if (!st.isDirectory()) fs.unlinkSync(dirPath);
+    }
+    fs.mkdirSync(dirPath, { recursive: true });
+  }
+
+  for (const row of desiredRows) {
+    if (row.directory) continue;
+    const existingRow = currentMap.get(row.path);
+    const dest = path.join(to, row.path);
+    if (existingRow && !existingRow.directory && existingRow.sha256 === row.sha256) continue;
+    if (existingRow && existingRow.directory && fs.existsSync(dest)) {
+      fs.rmSync(dest, { recursive: true, force: false, maxRetries: 5, retryDelay: 50 });
+    }
+    const tmpDest = dest + tmpSuffix;
+    fs.copyFileSync(path.join(from, row.path), tmpDest, fs.constants.COPYFILE_EXCL);
+    try {
+      renameSyncWithRetry(tmpDest, dest, { attempts: process.platform === 'win32' ? 5 : 1, baseDelayMs: 20 });
+    } catch (err) {
+      try { fs.unlinkSync(tmpDest); } catch { /* ignore */ }
+      throw err;
+    }
+  }
+
+  const obsoleteFiles = currentRows.filter(row => !row.directory && !desiredMap.has(row.path));
+  for (const row of obsoleteFiles) {
+    const filePath = path.join(to, row.path);
+    if (fs.existsSync(filePath)) fs.rmSync(filePath, { force: false, maxRetries: 5, retryDelay: 50 });
+  }
+  const obsoleteDirs = currentRows
+    .filter(row => row.directory && !desiredMap.has(row.path))
+    .sort((a, b) => b.path.length - a.path.length);
+  for (const row of obsoleteDirs) {
+    const dirPath = path.join(to, row.path);
+    if (fs.existsSync(dirPath)) fs.rmSync(dirPath, { recursive: true, force: false, maxRetries: 5, retryDelay: 50 });
+  }
+
+  if (!same(snapshot(to), desiredRows)) throw new Error('In-place file verification failed');
+}
+
 function validateStagedBundle(stagedRoot, skillsMode = 'bundled') {
   const required = skillsMode === 'companion' ? REQUIRED_COMPANION_FILES : REQUIRED_BUNDLED_FILES;
   for (const rel of required) {
@@ -500,8 +566,12 @@ function run({ target: rawTarget, workspace: rawWorkspace, dryRun, dedupe, skill
   const next = path.join(stage, 'next');
   const temp = update && update.file + '.' + runId;
   let archiveStage = null;
+  let backupRunDir = null;
   let old = null;
+  let existingRows = null;
   let moved = false;
+  let backedUpInPlace = false;
+  let inPlaceMutated = false;
   let installed = false;
   let committed = false;
   let stagedManifest = false;
@@ -555,14 +625,32 @@ function run({ target: rawTarget, workspace: rawWorkspace, dryRun, dedupe, skill
     );
 
     if (existing) {
-      const backupRunDir = path.join(pluginsArchive, runId);
+      existingRows = snapshot(target);
+      backupRunDir = path.join(pluginsArchive, runId);
       fs.mkdirSync(backupRunDir, { recursive: true, mode: 0o700 });
       old = path.join(backupRunDir, 'previous');
-      renameSyncWithRetry(target, old);
-      moved = true;
+      try {
+        renameSyncWithRetry(target, old, { attempts: process.platform === 'win32' ? 3 : 1, baseDelayMs: 25 });
+        moved = true;
+      } catch (renameErr) {
+        if (!RETRYABLE_RENAME_CODES.has(renameErr?.code)) throw renameErr;
+        // Active host directory watchers on subdirectories (e.g. rules/ or hooks/ on Windows)
+        // block parent directory rename with EPERM/EBUSY while permitting verified backup
+        // copying and atomic per-file replacement in place.
+        fs.mkdirSync(old, { recursive: true, mode: 0o700 });
+        copyVerified(target, old, existingRows);
+        backedUpInPlace = true;
+      }
     }
-    renameSyncWithRetry(next, target);
-    installed = true;
+    if (backedUpInPlace) {
+      inPlaceMutated = true;
+      syncDirectoryInPlace(next, target, sourceRows, runId);
+      validateStagedBundle(target, skillsMode);
+      installed = true;
+    } else {
+      renameSyncWithRetry(next, target);
+      installed = true;
+    }
 
     if (update) {
       const current = fs.existsSync(update.file) ? fs.readFileSync(update.file, 'utf8') : null;
@@ -572,7 +660,7 @@ function run({ target: rawTarget, workspace: rawWorkspace, dryRun, dedupe, skill
     }
 
     committed = true;
-    if (moved) plan.previous = old;
+    if (moved || backedUpInPlace) plan.previous = old;
 
     const { dedupeComplete, failedSkills } = dedupeLooseSkills({ skills, target, archive: plan.archive || null });
     plan.dedupeComplete = dedupeComplete;
@@ -590,13 +678,30 @@ function run({ target: rawTarget, workspace: rawWorkspace, dryRun, dedupe, skill
     primaryError = error;
   } finally {
     if (!committed) {
-      if (installed) {
-        try { renameSyncWithRetry(target, next); installed = false; }
-        catch (err) { rollbackComplete = false; rollbackErrors.push('restore-next: ' + err.message); }
+      if (backedUpInPlace && inPlaceMutated && old && existingRows) {
+        try {
+          cleanupInPlaceTemps(target, `.dw-tmp-${runId}`);
+          inspect([], [target, old]);
+          syncDirectoryInPlace(old, target, existingRows, `${runId}-rb`);
+          installed = false;
+          inPlaceMutated = false;
+        } catch (err) {
+          rollbackComplete = false;
+          rollbackErrors.push('restore-inplace: ' + err.message);
+        }
+      } else {
+        if (installed) {
+          try { renameSyncWithRetry(target, next); installed = false; }
+          catch (err) { rollbackComplete = false; rollbackErrors.push('restore-next: ' + err.message); }
+        }
+        if (moved && old) {
+          try { renameSyncWithRetry(old, target); moved = false; }
+          catch (err) { rollbackComplete = false; rollbackErrors.push('restore-previous: ' + err.message); }
+        }
       }
-      if (moved && old) {
-        try { renameSyncWithRetry(old, target); moved = false; }
-        catch (err) { rollbackComplete = false; rollbackErrors.push('restore-previous: ' + err.message); }
+      if (backupRunDir && rollbackComplete && !moved) {
+        try { fs.rmSync(backupRunDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
+        catch { /* best-effort rolled-back backup cleanup */ }
       }
     }
     if (stagedManifest && temp) {
@@ -609,7 +714,7 @@ function run({ target: rawTarget, workspace: rawWorkspace, dryRun, dedupe, skill
     }
     try { fs.rmSync(stage, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
     catch (err) { rollbackErrors.push('cleanup-stage: ' + err.message); }
-    if (!archivePreexisted && !moved) {
+    if (!archivePreexisted && ((!committed && rollbackComplete && !moved) || (!moved && !backedUpInPlace))) {
       try {
         if (fs.existsSync(pluginsArchive) && fs.readdirSync(pluginsArchive).length === 0) {
           fs.rmdirSync(pluginsArchive);
@@ -623,7 +728,7 @@ function run({ target: rawTarget, workspace: rawWorkspace, dryRun, dedupe, skill
       installed,
       rollbackComplete,
       rollbackErrors,
-      previous: moved ? old : (plan.previous || null),
+      previous: (moved || (backedUpInPlace && !rollbackComplete)) ? old : (plan.previous || null),
       archive: plan.archive || null,
       failedSkills: [],
       ...(primaryError.details || {}),
