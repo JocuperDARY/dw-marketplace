@@ -1,4 +1,6 @@
-# DeepSeek Harness Bridge 4.0.0
+# DeepSeek Harness Bridge 5.0.0
+
+5.0.0 将插件许可协议由 `Apache-2.0` 切换为 `MIT + NO CLAUDE License (MITNC-1.0)`（`SPDX-License-Identifier: LicenseRef-MITNC-1.0`，清单字段 `"license": "SEE LICENSE IN LICENSE"`），新增随包分发的 `NOTICE` 声明，更新插件清单、锁文件顶层与根包字段、`src/server.js` 版本常量及打包归档 `LICENSE`/`NOTICE` 校验；运行时 MCP 工具、protocol 4 契约与安全边界不变。
 
 4.0.0 新增持续子智能体接口：`dsh_spawn_agent`、`dsh_send_message`、`dsh_followup_task`、`dsh_interrupt_agent`、`dsh_wait_agents`、`dsh_list_agents`。父级约束独立持久保存，运行中可插话，空闲消息不自动唤醒，问题和结果分别回传，支持任务级中断后续接及持久事件游标。升级到 protocol 4 需要显式迁移并等待旧任务清理完成；旧快照、历史用量及结果保留。详见[持续工作者与通信](docs/agent-communication.md)与[验证范围和限制](docs/verification-4.0.md)。
 
@@ -217,3 +219,7 @@ npm test
 测试覆盖任务持久化和幂等、并发限制、续接、超时/取消、失败清理、路径边界、预算账本及检查点恢复。编排集成测试使用真实 MCP 与官方 SDK 运行时、本地合成模型流，并在子进程禁止网络连接；其模拟请求计数不代表真实付费请求。其余测试使用假运行时或无推理初始化，均不调用真实模型。应分别记录付费 Flash 调用、真实 Codex 安装/加载和各操作系统的验证结果。
 
 设计契约见 [docs/design.md](docs/design.md)。官方参考：[Harness SDK](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/sdk/client/README.md)、[SDK 协议](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/sdk/protocol/README.md)、[Codex 插件打包](https://developers.openai.com/plugins/build/plugins)、[本地 MCP 插件](https://developers.openai.com/plugins/deploy/desktop-only)。
+
+## 许可
+
+本插件采用 **MIT + NO CLAUDE License (`MITNC-1.0`)**（`SPDX-License-Identifier: LicenseRef-MITNC-1.0`），详见 [LICENSE](./LICENSE)、商标与上游归属声明 [NOTICE](./NOTICE) 及仓库贡献者再授权协议 [CONTRIBUTING.md](https://github.com/JocuperDARY/dw-marketplace/blob/master/CONTRIBUTING.md)。锁文件中引用的第三方外部依赖保留各自上游许可证；`5.0.0` 之前按 `Apache-2.0` 发布的既有版本沿用其原发布条款。

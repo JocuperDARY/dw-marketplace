@@ -6,9 +6,11 @@ Development Workflow 工具集 —— AI 编程助手的开发方法、GPT 桥�
 
 | 插件 | 版本 | 说明 |
 |------|------|------|
-| [development-workflow](./plugins/development-workflow/) | 5.16.1 | 按任务风险调整计划、实现、验证与协作，原生适配 Antigravity、Codex 与 Claude Code 三端，含四层技能架构、文件治理与槽位级租约脱水、分层 TODO 计划管理、泛化团队选模、红蓝紫对抗编组、人机配合、方案质询、自动化覆盖清单、Windows 命令资源适配与测试进程回收、16个 Skill（1个总纲 + 15个子 Skill）、2 个 hooks 和 8 组规则 |
-| [gpt-bridge](./plugins/gpt-bridge/) | 4.2.0 | MCP Server：基于 `codex app-server` 的持续 GPT 子智能体、Swarm 写域隔离、持久 `taskKey` 与 `thread/fork` 分叉桥接 |
-| [deepseek-harness-bridge](./plugins/deepseek-harness-bridge/) | 4.0.0 | Codex MCP：持续子智能体、持久约束与运行中通信 |
+| [development-workflow](./plugins/development-workflow/) | 6.0.0 | 按任务风险调整计划、实现、验证与协作，原生适配 Antigravity、Codex 与 Claude Code 三端，含四层技能架构、文件治理与槽位级租约脱水、分层 TODO 计划管理、泛化团队选模、红蓝紫对抗编组、人机配合、方案质询、自动化覆盖清单、Windows 命令资源适配与测试进程回收、16个 Skill（1个总纲 + 15个子 Skill）、2 个 hooks 和 8 组规则 |
+| [gpt-bridge](./plugins/gpt-bridge/) | 5.0.0 | MCP Server：基于 `codex app-server` 的持续 GPT 子智能体、Swarm 写域隔离、持久 `taskKey` 与 `thread/fork` 分叉桥接 |
+| [deepseek-harness-bridge](./plugins/deepseek-harness-bridge/) | 5.0.0 | Codex MCP：持续子智能体、持久约束与运行中通信 |
+
+**development-workflow 6.0.0 / gpt-bridge 5.0.0 / deepseek-harness-bridge 5.0.0**：全仓完成不兼容的分目录协议切换并按版本策略递增各插件 MAJOR 版本号。`development-workflow`（方法论总纲保持 v3.19）及仓库其余第一方文件（含根目录、`.claude-plugin/**` 与共享文档配置）默认适用源码可用协议 `Development Workflow Source-Available License 1.0`（`LicenseRef-DW-SAL-1.0-10K`），包含针对 Anthropic, PBC 及其系统的 `No Claude` 排除条款、累计 `10,000 USD` 免授权项目衍生商业营收上限（企业仅在内部研发流程中使用且未对外售卖或收费托管本作品及其衍生作品的无关主营收入不计入）、关联方合并反规避条款、入站贡献再授权条款，以及随包分发的 `LICENSE` 与 `NOTICE`；`gpt-bridge` 与 `deepseek-harness-bridge` 适用上游原文 `MIT + NO CLAUDE License (MITNC-1.0)`（`LicenseRef-MITNC-1.0`）并随包分发 `LICENSE` 与 `NOTICE`。同步新增根仓 [NOTICE](./NOTICE) 商标与归属声明、[CONTRIBUTING.md](./CONTRIBUTING.md) 外部贡献者再授权协议（CLA），并对齐全部插件清单、锁文件顶层及根包字段与打包校验。此前按 `Apache-2.0` 发布的历史版本沿用其原发布条款；各插件运行时功能、技能 ID、路由与 MCP 接口保持不变。
 
 **gpt-bridge 4.2.0**：新增本地原子持久任务索引 `taskKey`（[task-store.js](./plugins/gpt-bridge/src/task-store.js)，支持在 `gpt_spawn_agent` / `gpt_followup` 中按任务名跨 `gpt_close_agent` 与跨 MCP 重启自动记忆并恢复 `threadId`，支持 `resetTask` 与 `forgetTask`）；新增 `gpt_fork_agent` 工具接入官方 `thread/fork`，允许从已预热父线程按 `sourceAgentId` / `sourceThreadId` / `sourceTaskKey` 分叉出多个平行子分支复用对话历史与前缀缓存；并在 `thread/resume` / `thread/fork` 中未显式覆盖时省略 `sandbox`/`model`/`cwd`/`developerInstructions` 以最大限度保留 Prompt Cache 前缀。
 
@@ -261,7 +263,15 @@ Windows 运行会记录 `LIFECYCLE_RAN` 或 `SKIP_NOT_APPLICABLE`。Windows 平�
 
 ## 许可
 
-Apache License 2.0
+本仓库按目录适用不同源码可用协议，详见根目录总纲 [LICENSE](./LICENSE)、商标与归属声明 [NOTICE](./NOTICE) 以及贡献者再授权协议 [CONTRIBUTING.md](./CONTRIBUTING.md)：
+
+| 目录 / 插件 | 协议 | SPDX 标识 | 正文与声明 |
+| --- | --- | --- | --- |
+| 仓库全部第一方文件默认适用（含 `plugins/development-workflow/**`、根目录、`.claude-plugin/**` 与共享配置文档，下述目录例外） | Development Workflow Source-Available License 1.0（`No-Claude` 排除 + 累计 `10,000 USD` 免授权商业营收上限） | `LicenseRef-DW-SAL-1.0-10K` | [LICENSE](./plugins/development-workflow/LICENSE) / [NOTICE](./plugins/development-workflow/NOTICE) |
+| `plugins/gpt-bridge/**`（目录优先例外） | MIT + NO CLAUDE License (`MITNC-1.0`) | `LicenseRef-MITNC-1.0` | [LICENSE](./plugins/gpt-bridge/LICENSE) / [NOTICE](./plugins/gpt-bridge/NOTICE) |
+| `plugins/deepseek-harness-bridge/**`（目录优先例外） | MIT + NO CLAUDE License (`MITNC-1.0`) | `LicenseRef-MITNC-1.0` | [LICENSE](./plugins/deepseek-harness-bridge/LICENSE) / [NOTICE](./plugins/deepseek-harness-bridge/NOTICE) |
+
+第三方外部依赖（见 `package-lock.json` 与 `npm-shrinkwrap.json`）继续适用其各自上游许可证。此前按 `Apache-2.0` 发布的历史版本（`development-workflow` 早于 `6.0.0`、两桥接插件早于 `5.0.0`）继续按其原发布条款存续。向本仓库提交贡献须遵循 [CONTRIBUTING.md](./CONTRIBUTING.md) 中的分目录对外许可与再授权条款。
 
 
 5.3.0 合并了 dw-handoff 与 dw-collaboration。当前交接说明覆盖目标、起点、过程、结果与 TODO；协作按任务需要选择宿主工具或完整资源管理协议。

@@ -1,5 +1,10 @@
 # Changelog
 
+## 5.0.0 — 2026-12-23
+
+- Switch package license from `Apache-2.0` to `MIT + NO CLAUDE License (MITNC-1.0)` (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`), setting `"license": "SEE LICENSE IN LICENSE"` across `package.json`, `npm-shrinkwrap.json` (root package metadata only), `plugin.json`, `.claude-plugin/plugin.json`, `.codex-plugin/plugin.json`, and marketplace metadata.
+- Increment MAJOR version to `5.0.0` (including `src/server.js` `VERSION`) to reflect the incompatible license change, ship `NOTICE` alongside `LICENSE`, and require both `LICENSE` and `NOTICE` in `scripts/test-package.js` archive verification. Runtime tools, protocol 4 semantics, and third-party dependency entries are unchanged.
+
 ## 4.0.0 — 2026-10-27
 
 - Add persistent worker operations: spawn, message, followup, interrupt, multi-agent wait and list. Bind control to the existing task capability; preserve original workspace, permissions and totals across activities and connections.

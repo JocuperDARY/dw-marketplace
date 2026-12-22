@@ -1,9 +1,9 @@
 {
   "name": "deepseek-harness-bridge",
-  "version": "4.0.0",
+  "version": "5.0.0",
   "description": "A Codex MCP plugin delegating bounded tasks to an independent DeepSeek Harness worker",
   "type": "module",
-  "license": "Apache-2.0",
+  "license": "SEE LICENSE IN LICENSE",
   "engines": { "node": ">=24.18.0" },
   "scripts": {
     "start": "node index.js",
@@ -11,7 +11,7 @@
     "test:package": "node --test test/package.test.js && node scripts/test-package.js",
     "doctor": "node index.js --doctor"
   },
-  "files": ["plugin.json", "mcp.json", "index.js", "launch.js", "src", "scripts", "skills", "docs", "test", ".codex-plugin", ".claude-plugin", ".mcp.json", "npm-shrinkwrap.json", "README.md", "CHANGELOG.md", "LICENSE"],
+  "files": ["plugin.json", "mcp.json", "index.js", "launch.js", "src", "scripts", "skills", "docs", "test", ".codex-plugin", ".claude-plugin", ".mcp.json", "npm-shrinkwrap.json", "README.md", "CHANGELOG.md", "LICENSE", "NOTICE"],
   "dependencies": {
     "@deepseek-ai/dsh-llm": "0.2.1-rc.2",
     "@deepseek-ai/dsh-sdk-client": "0.2.1-rc.2",

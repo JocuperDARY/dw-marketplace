@@ -1,6 +1,6 @@
 {
   "name": "gpt-bridge",
-  "version": "4.2.0",
+  "version": "5.0.0",
   "description": "MCP Server supporting persistent Codex app-server GPT subagents, Swarm-isolated workers, and legacy synchronous gpt calls",
   "type": "module",
   "main": "index.js",
@@ -16,7 +16,9 @@
     ".mcp.json",
     ".claude-plugin/",
     ".codex-plugin/",
-    "README.md"
+    "README.md",
+    "LICENSE",
+    "NOTICE"
   ],
   "scripts": {
     "doctor": "node index.js --doctor",
@@ -30,5 +32,5 @@
     "glob": "^11.0.0"
   },
   "author": "JocuperDARY",
-  "license": "Apache-2.0"
+  "license": "SEE LICENSE IN LICENSE"
 }

@@ -1,0 +1,45 @@
+DW Marketplace
+Copyright 2026 JocuperDARY. All rights reserved except as expressly granted in LICENSE.
+
+This product includes software, workflow methodology documents, skills, rulesets,
+and bridge components developed by JocuperDARY (https://github.com/JocuperDARY/dw-marketplace).
+
+TRADEMARKS, PROJECT NAMES, AND OFFICIAL ATTRIBUTION
+
+The project names, package identifiers, repository identifiers, and official
+branding—"dw-marketplace", "development-workflow", "gpt-bridge", and
+"deepseek-harness-bridge"—are exclusively owned by JocuperDARY in their
+capacity as trademarks and official source identifiers for this repository and
+its official distributions. Neither the repository licenses nor this NOTICE
+file grant permission to use these names, marks, or branding in a manner that
+impersonates official releases, claims official status, or implies endorsement,
+sponsorship, or affiliation by JocuperDARY without prior written consent.
+Nothing in this notice restricts reasonable and customary factual descriptive
+reference to the origin or compatibility of the software.
+
+HISTORICAL RELEASES
+
+Prior versions of this repository and its plugins published under the Apache
+License, Version 2.0 remain governed by the terms under which they were
+originally distributed. The directory-scoped source-available licenses in
+LICENSE apply starting with development-workflow 6.0.0, gpt-bridge 5.0.0,
+deepseek-harness-bridge 5.0.0, and subsequent repository modifications.
+
+UPSTREAM LICENSE TEMPLATE ATTRIBUTIONS
+
+1. Apache License, Version 2.0 (January 2004), Apache Software Foundation.
+   The structure of Part I (Development Workflow Source-Available License 1.0,
+   LicenseRef-DW-SAL-1.0-10K) is derived from the Apache License, Version 2.0.
+   This repository and its plugins are NOT licensed under the Apache License
+   2.0, are NOT OSI-approved Open Source, and are NOT affiliated with or
+   endorsed by the Apache Software Foundation.
+
+2. MIT + NO CLAUDE License (MITNC-1.0), Copyright (c) 2026 The Shop
+   (https://github.com/the-shop/mitnc).
+   Used verbatim as Part II (LicenseRef-MITNC-1.0) for plugins/gpt-bridge and
+   plugins/deepseek-harness-bridge, and referenced for the No-Claude exclusion
+   concept in Part I.
+
+3. Apache-2.0-NC (https://github.com/ThomsenDrake/Apache-2.0-NC).
+   Referenced independently for the Apache-style No-Claude exclusion and
+   Section 10(d) AI agent notice adaptation in Part I.

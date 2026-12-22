@@ -1,6 +1,12 @@
-# gpt-bridge (`4.2.0`)
+# gpt-bridge (`5.0.0`)
 
 Persistent **Codex `app-server`** subagent bridge for **Antigravity**, **Claude Code**, and **Codex**, with **Swarm** write-domain isolation, durable disk threads, `taskKey` continuity, and `thread/fork` cache-sharing branches.
+
+## What `5.0.0` Changes
+
+- **License Switch to `MIT + NO CLAUDE License (MITNC-1.0)`**:
+  - Switched package license from `Apache-2.0` to `MIT + NO CLAUDE License (MITNC-1.0)` (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`, `"license": "SEE LICENSE IN LICENSE"`).
+  - Bundled [`LICENSE`](./LICENSE) and [`NOTICE`](./NOTICE) in `package.json` `files` and aligned version metadata across `package.json`, `package-lock.json`, `plugin.json`, `.claude-plugin/plugin.json`, `.codex-plugin/plugin.json`, and marketplace registration. Runtime MCP tools and behavior are unchanged.
 
 ## What `4.2.0` Adds
 
@@ -46,3 +52,7 @@ npm run doctor
 ```
 
 Note: `npm test` runs offline tests with local fake Codex fixtures; `npm run doctor` performs a zero-model `initialize` / `getAuthStatus` / `model/list` handshake against your local Codex CLI without consuming inference tokens.
+
+## License
+
+Licensed under the **MIT + NO CLAUDE License (`MITNC-1.0`)** (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`). See [`LICENSE`](./LICENSE) for full terms, [`NOTICE`](./NOTICE) for trademark and upstream attribution notices, and [`CONTRIBUTING.md`](https://github.com/JocuperDARY/dw-marketplace/blob/master/CONTRIBUTING.md) for inbound contributor re-licensing terms. Prior versions released before `5.0.0` remain under the Apache License 2.0 terms under which they were originally distributed.

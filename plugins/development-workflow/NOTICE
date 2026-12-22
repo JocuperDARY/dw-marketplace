@@ -1,0 +1,39 @@
+development-workflow (DW Marketplace)
+Copyright 2026 JocuperDARY. All rights reserved except as expressly granted in LICENSE.
+
+This package includes workflow methodology documents, skills, rulesets, hooks,
+and test harnesses developed by JocuperDARY (https://github.com/JocuperDARY/dw-marketplace).
+
+TRADEMARKS, PROJECT NAMES, AND OFFICIAL ATTRIBUTION
+
+The project names, package identifiers, repository identifiers, and official
+branding—"dw-marketplace", "development-workflow", "gpt-bridge", and
+"deepseek-harness-bridge"—are exclusively owned by JocuperDARY in their
+capacity as trademarks and official source identifiers for this package and its
+official distributions. Neither the package LICENSE nor this NOTICE file grant
+permission to use these names, marks, or branding in a manner that impersonates
+official releases, claims official status, or implies endorsement, sponsorship,
+or affiliation by JocuperDARY without prior written consent. Nothing in this
+notice restricts reasonable and customary factual descriptive reference to the
+origin or compatibility of the software.
+
+HISTORICAL RELEASES
+
+Prior versions of development-workflow published under the Apache License,
+Version 2.0 (versions prior to 6.0.0) remain governed by the terms under which
+they were originally distributed.
+
+UPSTREAM LICENSE TEMPLATE ATTRIBUTIONS
+
+1. Apache License, Version 2.0 (January 2004), Apache Software Foundation.
+   The structure of the Development Workflow Source-Available License 1.0
+   (LicenseRef-DW-SAL-1.0-10K) is derived from the Apache License, Version 2.0.
+   This package is NOT licensed under the Apache License 2.0, is NOT
+   OSI-approved Open Source, and is NOT affiliated with or endorsed by the
+   Apache Software Foundation.
+
+2. MIT + NO CLAUDE License (MITNC-1.0), Copyright (c) 2026 The Shop
+   (https://github.com/the-shop/mitnc), and Apache-2.0-NC
+   (https://github.com/ThomsenDrake/Apache-2.0-NC).
+   Referenced as independent upstream templates for the No-Claude exclusion and
+   Section 10(d) AI agent notice adapted in Section 10 of LICENSE.

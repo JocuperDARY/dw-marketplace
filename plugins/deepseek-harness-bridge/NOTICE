@@ -1,0 +1,31 @@
+deepseek-harness-bridge (DW Marketplace)
+Copyright 2026 JocuperDARY. All rights reserved except as expressly granted in LICENSE.
+
+This package includes MCP bridge software, skills, and documentation developed
+by JocuperDARY (https://github.com/JocuperDARY/dw-marketplace).
+
+TRADEMARKS, PROJECT NAMES, AND OFFICIAL ATTRIBUTION
+
+The project names, package identifiers, and official branding—
+"deepseek-harness-bridge", "gpt-bridge", "development-workflow", and
+"dw-marketplace"—are exclusively owned by JocuperDARY in their capacity as
+trademarks and official source identifiers for this package and its official
+distributions. Neither LICENSE nor this NOTICE file grant permission to use
+these names, marks, or branding in a manner that impersonates official
+releases, claims official status, or implies endorsement, sponsorship, or
+affiliation by JocuperDARY without prior written consent. Nothing in this
+notice restricts reasonable and customary factual descriptive reference to the
+origin or compatibility of the software.
+
+HISTORICAL RELEASES
+
+Prior versions of deepseek-harness-bridge published under the Apache License,
+Version 2.0 (versions prior to 5.0.0) remain governed by the terms under which
+they were originally distributed.
+
+UPSTREAM LICENSE ATTRIBUTION
+
+This package is licensed under the MIT + NO CLAUDE License (MITNC-1.0,
+SPDX-License-Identifier: LicenseRef-MITNC-1.0), adapted from the upstream
+MITNC-1.0 license template, Copyright (c) 2026 The Shop
+(https://github.com/the-shop/mitnc).
