@@ -148,6 +148,23 @@ function technologyLabel(languages) {
   return values.length ? [...new Set(values)].join(' + ') : 'Unknown';
 }
 
+const COMPACT_TRIGGER = 'Session trigger: compact — re-anchor to live disk, git HEAD, active roster, and explicit authorization; never rely on summary memory alone.';
+const SUMMARY_REANCHOR = 'Summary context detected — re-anchor to live disk, git HEAD, active roster/handles, and explicit authorization.';
+
+function buildCompactReanchorContext() {
+  return ['<dw-session>', COMPACT_TRIGGER, '</dw-session>'].join('\n');
+}
+
+function buildSummaryReanchorContext() {
+  return ['<dw-session>', SUMMARY_REANCHOR, '</dw-session>'].join('\n');
+}
+
+function antiDriftLines(source) {
+  const lines = ['Anti-drift reminder: after context compaction or resume, re-verify live git state, active roster/handles, and authorization before writing, merging, tagging, pushing, or benchmarking; mark unverified items UNVERIFIED.'];
+  if (source === 'compact') lines.push(COMPACT_TRIGGER);
+  return lines;
+}
+
 function buildSessionContext(options) {
   const pluginRoot = normalizePath(options.pluginRoot);
   const home = normalizePath(options.home);
@@ -185,6 +202,7 @@ function buildSessionContext(options) {
     `DW hook health: ${healthText}`,
     `Registered hooks: ${health.registered.join(', ') || 'none'}`,
     'Hook policy: advisory and read-only at session start; workflow enforcement remains in the DW skills.',
+    ...antiDriftLines(options.source),
     boundary,
     '</dw-session>',
     '',
@@ -269,9 +287,9 @@ function claimSessionMarker(markerInfo, source) {
   }
 }
 
-function renderSessionOutput({ home, projectDir, pluginRoot, host, gitTimeoutMs }) {
+function renderSessionOutput({ home, projectDir, pluginRoot, host, gitTimeoutMs, source }) {
   try {
-    const result = buildSessionContext({ home, projectDir, pluginRoot, host, gitTimeoutMs });
+    const result = buildSessionContext({ home, projectDir, pluginRoot, host, gitTimeoutMs, source });
     return result.context;
   } catch (error) {
     return [
@@ -279,6 +297,7 @@ function renderSessionOutput({ home, projectDir, pluginRoot, host, gitTimeoutMs 
       `Project root: ${projectDir ? sanitizeInline(normalizePath(projectDir)) : 'none (no active workspace)'}`,
       `DW session initialization degraded: ${sanitizeInline(error.message)}`,
       'No files were modified by this hook.',
+      ...antiDriftLines(source),
       '</dw-session>',
     ].join('\n');
   }
@@ -295,7 +314,7 @@ function maybeBuildLazySessionContext(payload, env = process.env) {
   }
   const projectDir = selectAntigravityWorkspace(payload);
   const pluginRoot = env.PLUGIN_ROOT || path.resolve(__dirname, '..');
-  const context = renderSessionOutput({ home, projectDir, pluginRoot, host: 'antigravity', gitTimeoutMs: 1000 });
+  const context = renderSessionOutput({ home, projectDir, pluginRoot, host: 'antigravity', gitTimeoutMs: 1000, source: payload?.source });
   if (!claimSessionMarker(marker, 'PreInvocation')) return null;
   return context;
 }
@@ -310,7 +329,7 @@ function main() {
   const pluginRoot = host === 'antigravity'
     ? (process.env.PLUGIN_ROOT || path.resolve(__dirname, '..'))
     : (process.env.CLAUDE_PLUGIN_ROOT || process.env.PLUGIN_ROOT || path.resolve(__dirname, '..'));
-  const context = renderSessionOutput({ home, projectDir, pluginRoot, host });
+  const context = renderSessionOutput({ home, projectDir, pluginRoot, host, source: payload?.source });
   if (host === 'antigravity') {
     const marker = resolveSessionMarkerPath(payload, home);
     if (marker) claimSessionMarker(marker, 'SessionStart');
@@ -322,6 +341,9 @@ if (require.main === module) main();
 
 module.exports = {
   SESSION_CONTEXT_BUDGET,
+  antiDriftLines,
+  buildCompactReanchorContext,
+  buildSummaryReanchorContext,
   buildSessionContext,
   claimSessionMarker,
   getGitSummary,

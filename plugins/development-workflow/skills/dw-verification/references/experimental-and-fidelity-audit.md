@@ -76,3 +76,9 @@
 2. **离线单文件网页安全与功能回归**（细则见 [interactive-html.md](../../dw-writing/references/interactive-html.md)）：
    - 校验零外部网络依赖（`EXT_LEAKS=0`、`REL_HTML_LINKS=0`）、内嵌严格内容安全策略（CSP：`default-src 'none'; base-uri 'none'; form-action 'none'; connect-src 'none'; object-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline';`）、日志与动态输出 HTML 实体转义、内嵌 JSON 防 `</script>` 逃逸、`href`/`xlink:href` 白名单、全局 DOM ID 唯一性及 `document.getElementById` 安全锚点查表。
    - 重跑语法检查（`node --check`）、SVG XML 解析、表格对齐（`TBL_ERR=0`）、词表完整性（`MISSING_TERMS=0`）、数学公式零漏编（`corpus_leaks == 0`）、零私有算力积分（`PROPRIETARY_CREDITS=0`）、零隐私与零占位符（`PII=0`、`PLACEHOLDERS=0`）、DOM 导航状态模拟及真实浏览器零控制台报错、零水平溢出验证。
+
+## 6. 端到端链路保真、零侧信道与长基准前置校验
+
+- **零内存侧信道**：不只核对总开销等于分量之和，须逐字段确认消费端使用的全部发送端数据均经真实序列化、计入开销，并在与发送端内存对象隔离的环境下由真实字节流反序列化逐字段独立重建，禁止暗传未序列化的内存引用或旁路字段。
+- **全链路成本核算**：二次往返、重试或补传路径产生的帧头、元数据及解码或推理耗时，均须完整计入总开销并同步反馈给下游预算与拥塞控制逻辑，不得只计首轮主路径成本。
+- **长耗时基准前置快检与代码哈希输入落定**：启动长耗时全量基准前，先用快速单测或小样本核验上游单调性与预设方向，防止参数倒置空耗算力；启动前确认全部参与代码哈希计算的文件已落定，任一代码、配置或基准输入变更即令既有基准哈希证据自动失效，确保发布 `HEAD` 与实测报告哈希一致。

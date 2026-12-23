@@ -151,8 +151,189 @@ function powerShellRuntimes() {
   return runtimes;
 }
 
-function skipTest(reason) {
+let currentTestName = null;
+let currentTestSkips = [];
+let currentTestPureSkip = false;
+const skipRecords = [];
+let childSkipCount = 0;
+
+function skipTest(reason, { pure = false } = {}) {
+  skipRecords.push({ test: currentTestName || '(setup)', reason, pure });
+  currentTestSkips.push(reason);
+  if (pure) currentTestPureSkip = true;
   console.log(`# SKIP ${reason}`);
+}
+
+function parsePackageTestSkipFlag(rawValue) {
+  if (rawValue === undefined || rawValue === '' || rawValue === '0') return false;
+  if (rawValue === '1') return true;
+  throw new Error(`Invalid DW_PACKAGE_TEST value ${JSON.stringify(rawValue)}: expected '1', '0', or unset`);
+}
+
+function extractChildSkipLines(stdout, stderr) {
+  return `${stdout || ''}\n${stderr || ''}`
+    .split(/\r?\n/)
+    .filter(line => /^(?:# SKIP |SKIP_NOT_APPLICABLE:)/.test(line));
+}
+
+function classifyTestOutcome({ failed = false, skips = 0, pureSkip = false, childSkips = 0 }) {
+  if (failed) return 'failed';
+  if (pureSkip && childSkips === 0) return 'pure-skip';
+  if (skips > 0 || childSkips > 0) return 'partial-with-skips';
+  return 'complete';
+}
+
+function createRunStats() {
+  return {
+    total: 0,
+    passed: 0,
+    complete: 0,
+    partialWithSkips: 0,
+    pureSkips: 0,
+    failed: 0,
+    skips: 0,
+    childSkips: 0,
+  };
+}
+
+function recordTestOutcome(stats, { failed = false, skips = 0, pureSkip = false, childSkips = 0 }) {
+  stats.total += 1;
+  stats.skips += skips;
+  stats.childSkips += childSkips;
+  const outcome = classifyTestOutcome({ failed, skips, pureSkip, childSkips });
+  if (outcome === 'failed') {
+    stats.failed += 1;
+  } else if (outcome === 'pure-skip') {
+    stats.pureSkips += 1;
+  } else if (outcome === 'partial-with-skips') {
+    stats.partialWithSkips += 1;
+  } else {
+    stats.complete += 1;
+    stats.passed += 1;
+  }
+  return outcome;
+}
+
+function formatRunSummary(stats) {
+  assert.strictEqual(stats.passed, stats.complete, 'stats.passed must strictly equal stats.complete');
+  assert.strictEqual(
+    stats.total,
+    stats.complete + stats.partialWithSkips + stats.pureSkips + stats.failed,
+    'stats.total must equal complete + partialWithSkips + pureSkips + failed',
+  );
+  return `${stats.passed}/${stats.total} tests passed (complete: ${stats.complete}, partial-with-skips: ${stats.partialWithSkips}, pure-skips: ${stats.pureSkips}, skips: ${stats.skips}, child-skips: ${stats.childSkips})`;
+}
+
+function assertUniqueRetainedTests(registeredNames, retainedSet) {
+  const counts = new Map();
+  for (const name of registeredNames) {
+    counts.set(name, (counts.get(name) || 0) + 1);
+  }
+  for (const expectedName of retainedSet) {
+    const count = counts.get(expectedName) || 0;
+    assert.strictEqual(
+      count,
+      1,
+      `retained contract test name must appear exactly once, found ${count}: ${expectedName}`,
+    );
+  }
+}
+
+const STYLE_GUARDS = {
+  vendorModelRe: /(?:^|[^a-z0-9])(?:gemini|claude|gpt|openai|anthropic|deepseek|astra|sol|terra|luna|carbon|neon|helium|hydrogen|codex|antigravity|qwen|llama|sonnet|opus|grok)(?:\d+(?:\.\d+)*(?:[a-z][a-z0-9]*)?)?(?:$|[^a-z0-9])/i,
+  proprietaryParamRe: /cc[\s_-]*switch|(?<![a-z0-9_])(?:(["'])workspace\1|workspace)\s*:\s*(?:(["'])(?:share|inherit|branch)\2|(?:share|inherit|branch)(?![a-z0-9_-]))|gpt_(?:spawn|fork|close)_agent|gpt-bridge|(?<![a-z0-9_])(?:post_message|read_board|swarm_wait|invoke_subagent|reasoningEffort)(?![a-z0-9_])/i,
+  latexMathRe: /\$\$[\s\S]+?\$\$|\$(?!dw-[a-z0-9-]+\b[^$\r\n]*\$dw-[a-z0-9-]+)[^$`\r\n]+\$(?!(?:dw-[a-z0-9-]+|\d))/i,
+  privateTelemetryRe: /(?<![\d.,])\d{2,}\s*(?:个)?\s*(?:历史|真实|实测)?\s*(?:会话|sessions?)(?![a-z0-9])|(?<![\d.,])\d{1,3}(?:,\d{3})+\s*(?:次)?\s*(?:历史|真实|实测|模型)?\s*(?:调用|calls?|请求|requests?)(?![a-z0-9])/i,
+  bannedJargonRe: /(?:门禁|护栏|冻结|账本|统计口径|全量体检|闭环|抓手|赋能|高杠杆|看门狗|水位|兜底)/,
+  jargonAdjacentRe: /(?:角色节拍|同层平切|核心瓶颈主刀|常规杂活|上下文预提纯|盘中追问答复|零信任本地复验|三节点集中调度)/,
+  publicIdentifiers: new Set([
+    'always_on',
+    'edit_file',
+    'write_file',
+    'apply_patch',
+    'write_domain',
+    'backup_run_id',
+    'CONTEXT_SUMMARY',
+    'NOT_APPLICABLE',
+    'PROPRIETARY_CREDITS',
+  ]),
+  privateArtifactOrRunRe: /(?<![A-Za-z0-9_])[a-z_][a-z0-9_-]*\.py(?![A-Za-z0-9_])|(?<![\d.,])\d+(?:,\d{3})*\s+(?:passed|failed)\b|(?<![\d.,])\d+(?:\.\d+)?\s*(?:小时|hours?)(?![a-z0-9])/i,
+  snakeCaseIdentRe: /\b_+[a-z0-9][a-z0-9_]*\b|\b[a-z][a-z0-9]*_[a-z0-9_]+\b/gi,
+};
+
+function findGenericPrivateLeak(text) {
+  const artifactMatch = text.match(STYLE_GUARDS.privateArtifactOrRunRe);
+  if (artifactMatch) return artifactMatch[0];
+  for (const match of text.matchAll(STYLE_GUARDS.snakeCaseIdentRe)) {
+    const token = match[0];
+    const trailing = text.slice(match.index + token.length);
+    if (!STYLE_GUARDS.publicIdentifiers.has(token) || /^\.[\p{L}\p{N}_]+/u.test(trailing)) {
+      return token;
+    }
+  }
+  return null;
+}
+
+function assertStyleGuardsClean(targets, {
+  checkVendor = true,
+  checkProprietary = true,
+  checkLatex = true,
+  checkPrivateTelemetry = false,
+  checkBannedJargon = false,
+  checkJargonAdjacent = false,
+  checkGenericPrivateLeak = false,
+} = {}) {
+  for (const [label, text] of targets) {
+    if (checkVendor) assert.doesNotMatch(text, STYLE_GUARDS.vendorModelRe, `${label} must remain free of vendor/model names`);
+    if (checkProprietary) assert.doesNotMatch(text, STYLE_GUARDS.proprietaryParamRe, `${label} must remain free of single-host proprietary parameters or tool names`);
+    if (checkLatex) assert.doesNotMatch(text, STYLE_GUARDS.latexMathRe, `${label} must avoid raw LaTeX $...$/$$...$$ blocks`);
+    if (checkPrivateTelemetry) assert.doesNotMatch(text, STYLE_GUARDS.privateTelemetryRe, `${label} must not embed private session telemetry counts`);
+    if (checkBannedJargon) assert.doesNotMatch(text, STYLE_GUARDS.bannedJargonRe, `${label} must avoid banned broad jargon terms`);
+    if (checkJargonAdjacent) assert.doesNotMatch(text, STYLE_GUARDS.jargonAdjacentRe, `${label} must use plain prose instead of jargon-adjacent shorthand`);
+    if (checkGenericPrivateLeak) {
+      const leak = findGenericPrivateLeak(text);
+      assert.strictEqual(
+        leak,
+        null,
+        `${label} must remain free of private module/field shapes or empirical run counts/durations (matched: ${leak})`,
+      );
+    }
+  }
+}
+
+function selectBlock(text, startPattern, endPattern, label, { allowEOF = false, requireBodyAfterStart = false } = {}) {
+  const lines = text.split(/\r?\n/);
+  const starts = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    if (startPattern.test(lines[i])) starts.push(i);
+  }
+  assert.strictEqual(starts.length, 1, `expected unique start line for ${label}, found ${starts.length}`);
+  let endIdx = -1;
+  if (endPattern) {
+    for (let i = starts[0] + 1; i < lines.length; i += 1) {
+      if (endPattern.test(lines[i])) {
+        endIdx = i;
+        break;
+      }
+    }
+  }
+  if (endIdx === -1) {
+    assert(allowEOF, `expected end boundary for ${label}`);
+    endIdx = lines.length;
+  }
+  const block = lines.slice(starts[0], endIdx).join('\n');
+  assert(block.trim().length > 0, `expected non-empty slice for ${label}`);
+  if (requireBodyAfterStart) {
+    const bodyAfterStart = lines.slice(starts[0] + 1, endIdx).join('\n');
+    assert(bodyAfterStart.trim().length > 0, `expected non-empty body after header for ${label}`);
+  }
+  return block;
+}
+
+function selectUniqueLine(text, pattern, label) {
+  const matches = text.split(/\r?\n/).filter((line) => pattern.test(line));
+  assert.strictEqual(matches.length, 1, `expected unique line for ${label}, found ${matches.length}`);
+  return matches[0];
 }
 
 function npmCli() {
@@ -326,9 +507,13 @@ test('native manifests, named hooks and all progressive rules agree with package
 });
 
 test('published package can run its own npm test without repository-only files', () => {
-  if (process.env.DW_PACKAGE_TEST) {
-    if (isRepositoryCheckout) unpackPublishedPlugin(makeHome());
-    else skipTest('nested package test does not recursively repack itself');
+  if (parsePackageTestSkipFlag(process.env.DW_PACKAGE_TEST)) {
+    if (isRepositoryCheckout) {
+      unpackPublishedPlugin(makeHome());
+      skipTest('DW_PACKAGE_TEST=1 skipped nested packaged npm test after archive verification');
+    } else {
+      skipTest('nested package test does not recursively repack itself', { pure: true });
+    }
     return;
   }
 
@@ -359,6 +544,16 @@ test('published package can run its own npm test without repository-only files',
   const details = [result.stderr, result.stdout && result.stdout.slice(-4000)].filter(Boolean).join('\n--- stdout tail ---\n');
   assert.strictEqual(result.status, 0, details);
   assert.match(result.stdout, /\d+\/\d+ tests passed/);
+  const packagedSkipLines = extractChildSkipLines(result.stdout, result.stderr);
+  childSkipCount += packagedSkipLines.length;
+  if (packagedSkipLines.length > 0) {
+    console.log(`# packaged npm test forwarded ${packagedSkipLines.length} child skip notice(s):`);
+    for (const line of packagedSkipLines) {
+      console.log(`# child-skip: ${line}`);
+    }
+  } else {
+    console.log('# packaged npm test reported 0 child skip notices');
+  }
 });
 
 function readSkillDirectories() {
@@ -784,7 +979,7 @@ test('check-updates bounds external commands and preserves timeout/report eviden
   );
 });test('check-updates classifies fake npm responses without confirming uncertain packages', () => {
   if (process.platform !== 'win32') {
-    skipTest('fake npm .cmd fixtures require Windows');
+    skipTest('fake npm .cmd fixtures require Windows', { pure: true });
     return;
   }
 
@@ -827,7 +1022,7 @@ test('check-updates bounds external commands and preserves timeout/report eviden
 
 test('check-updates records report-write failure before its final summary', () => {
   if (process.platform !== 'win32') {
-    skipTest('report failure fixture requires Windows');
+    skipTest('report failure fixture requires Windows', { pure: true });
     return;
   }
 
@@ -849,7 +1044,7 @@ test('check-updates records report-write failure before its final summary', () =
 
 test('check-updates kills the owned process tree after a CLI timeout on Windows', () => {
   if (process.platform !== 'win32') {
-    skipTest('Windows process-tree regression requires Windows');
+    skipTest('Windows process-tree regression requires Windows', { pure: true });
     return;
   }
 
@@ -901,7 +1096,7 @@ test('check-updates kills the owned process tree after a CLI timeout on Windows'
 
 test('check-updates reclaims a child after its CLI parent exits normally on Windows', () => {
   if (process.platform !== 'win32') {
-    skipTest('detached-child regression requires Windows');
+    skipTest('detached-child regression requires Windows', { pure: true });
     return;
   }
 
@@ -1032,7 +1227,7 @@ test('development-workflow manifests and README agree on version and skill count
 
 test('documentation states evidence boundaries and manager entry points', () => {
   if (!isRepositoryCheckout) {
-    skipTest('marketplace README is not part of the published package');
+    skipTest('marketplace README is not part of the published package', { pure: true });
     return;
   }
   const readme = fs.readFileSync(path.join(repoRoot, 'README.md'), 'utf8');
@@ -1136,45 +1331,10 @@ test('v3.19 collaboration scheduling, composite seats, and cache-TTL diagnosis s
   const changelog = fs.readFileSync(path.join(pluginRoot, 'skills', 'development-workflow', 'references', 'changelog.md'), 'utf8');
   const packageJson = JSON.parse(fs.readFileSync(path.join(pluginRoot, 'package.json'), 'utf8'));
 
-  function selectBlock(text, startPattern, endPattern, label, { allowEOF = false, requireBodyAfterStart = false } = {}) {
-    const lines = text.split(/\r?\n/);
-    const starts = [];
-    for (let i = 0; i < lines.length; i += 1) {
-      if (startPattern.test(lines[i])) starts.push(i);
-    }
-    assert.strictEqual(starts.length, 1, `expected unique start line for ${label}, found ${starts.length}`);
-    let endIdx = -1;
-    if (endPattern) {
-      for (let i = starts[0] + 1; i < lines.length; i += 1) {
-        if (endPattern.test(lines[i])) {
-          endIdx = i;
-          break;
-        }
-      }
-    }
-    if (endIdx === -1) {
-      assert(allowEOF, `expected end boundary for ${label}`);
-      endIdx = lines.length;
-    }
-    const block = lines.slice(starts[0], endIdx).join('\n');
-    assert(block.trim().length > 0, `expected non-empty slice for ${label}`);
-    if (requireBodyAfterStart) {
-      const bodyAfterStart = lines.slice(starts[0] + 1, endIdx).join('\n');
-      assert(bodyAfterStart.trim().length > 0, `expected non-empty body after header for ${label}`);
-    }
-    return block;
-  }
-
   assert.throws(
     () => selectBlock('### 3.19\n', /^### 3\.19$/, /^### /, 'empty-body-check', { allowEOF: true, requireBodyAfterStart: true }),
     /expected non-empty body after header/,
   );
-
-  function selectUniqueLine(text, pattern, label) {
-    const matches = text.split(/\r?\n/).filter((line) => pattern.test(line));
-    assert.strictEqual(matches.length, 1, `expected unique line for ${label}, found ${matches.length}`);
-    return matches[0];
-  }
 
   // R1: explicit (model, effort, write_domain) triple + on-demand activation + reverse regression on AGENTS.md
   for (const [label, text] of [['dw-collaboration/SKILL.md', collabSkill], ['ordinary-collaboration.md', ordinary]]) {
@@ -1463,14 +1623,11 @@ test('v3.19 collaboration scheduling, composite seats, and cache-TTL diagnosis s
     );
     vendorScopedTargets.push([`README.md (${v319InitialRelease} / v3.19)`, readmeReleaseBlock]);
     jargonScopedTargets.push([`README.md (${v319InitialRelease} / v3.19)`, readmeReleaseBlock]);
+  } else {
+    skipTest('README v3.19 release slice check skipped outside repository checkout');
   }
 
-  const vendorModelRe = /(?:^|[^a-z0-9])(?:gemini|claude|gpt|openai|anthropic|deepseek|astra|sol|terra|luna|carbon|neon|helium|hydrogen|codex|antigravity|qwen|llama|sonnet|opus|grok)(?:\d+(?:\.\d+)*(?:[a-z][a-z0-9]*)?)?(?:$|[^a-z0-9])/i;
-  const proprietaryParamRe = /cc[\s_-]*switch|(?<![a-z0-9_])(?:(["'])workspace\1|workspace)\s*:\s*(?:(["'])(?:share|inherit|branch)\2|(?:share|inherit|branch)(?![a-z0-9_-]))|gpt_(?:spawn|fork|close)_agent|(?<![a-z0-9_])(?:post_message|read_board|swarm_wait|invoke_subagent|reasoningEffort)(?![a-z0-9_])/i;
-  const latexMathRe = /\$\$[\s\S]+?\$\$|\$(?!dw-[a-z0-9-]+\b[^$\r\n]*\$dw-[a-z0-9-]+)[^$`\r\n]+\$(?!(?:dw-[a-z0-9-]+|\d))/i;
-  const privateTelemetryRe = /(?<![\d.,])\d{2,}\s*(?:个)?\s*(?:历史|真实|实测)?\s*(?:会话|sessions?)(?![a-z0-9])|(?<![\d.,])\d{1,3}(?:,\d{3})+\s*(?:次)?\s*(?:历史|真实|实测|模型)?\s*(?:调用|calls?|请求|requests?)(?![a-z0-9])/i;
-  const bannedJargonRe = /(?:门禁|护栏|冻结|账本|统计口径|全量体检|闭环|抓手|赋能|高杠杆|看门狗|水位|兜底)/;
-  const jargonAdjacentRe = /(?:角色节拍|同层平切|核心瓶颈主刀|常规杂活|上下文预提纯|盘中追问答复|零信任本地复验|三节点集中调度)/;
+  const { vendorModelRe, proprietaryParamRe, latexMathRe, privateTelemetryRe } = STYLE_GUARDS;
 
   // Verify negative-guard regex precision using synthetic fixtures only (NC-07, NC-11).
   for (const leakSample of ['gpt4', 'gpt4o', 'claude3', 'claude3opus', 'gemini4', 'qwen', 'llama', 'sonnet', 'opus', 'grok']) {
@@ -1492,17 +1649,465 @@ test('v3.19 collaboration scheduling, composite seats, and cache-TTL diagnosis s
   }
   assert(!privateTelemetryRe.test('latency 120 ms, ratio 0.125, total 5,000 items, 100% pass'));
 
-  for (const [label, text] of vendorScopedTargets) {
-    assert.doesNotMatch(text, vendorModelRe, `${label} must remain free of vendor/model names`);
-    assert.doesNotMatch(text, proprietaryParamRe, `${label} must remain free of single-host proprietary parameters or tool names`);
-    assert.doesNotMatch(text, latexMathRe, `${label} must avoid raw LaTeX $...$/$$...$$ blocks`);
-    assert.doesNotMatch(text, privateTelemetryRe, `${label} must not embed private session telemetry counts`);
+  assertStyleGuardsClean(vendorScopedTargets, { checkPrivateTelemetry: true });
+  assertStyleGuardsClean(jargonScopedTargets, {
+    checkVendor: false,
+    checkProprietary: false,
+    checkLatex: false,
+    checkBannedJargon: true,
+    checkJargonAdjacent: true,
+  });
+});
+
+test('v3.20 anti-drift, blast-radius sweep, fidelity, and wrap-up gates stay vendor-neutral, de-correlated, and jargon-free', () => {
+  const collabSkill = fs.readFileSync(path.join(pluginRoot, 'skills', 'dw-collaboration', 'SKILL.md'), 'utf8');
+  const ordinary = fs.readFileSync(path.join(pluginRoot, 'skills', 'dw-collaboration', 'references', 'ordinary-collaboration.md'), 'utf8');
+  const planning = fs.readFileSync(path.join(pluginRoot, 'skills', 'dw-planning', 'SKILL.md'), 'utf8');
+  const diagnosis = fs.readFileSync(path.join(pluginRoot, 'skills', 'dw-diagnosis', 'SKILL.md'), 'utf8');
+  const implementation = fs.readFileSync(path.join(pluginRoot, 'skills', 'dw-implementation', 'SKILL.md'), 'utf8');
+  const debugging = fs.readFileSync(path.join(pluginRoot, 'skills', 'dw-debugging', 'SKILL.md'), 'utf8');
+  const verification = fs.readFileSync(path.join(pluginRoot, 'skills', 'dw-verification', 'SKILL.md'), 'utf8');
+  const fidelity = fs.readFileSync(path.join(pluginRoot, 'skills', 'dw-verification', 'references', 'experimental-and-fidelity-audit.md'), 'utf8');
+  const optimization = fs.readFileSync(path.join(pluginRoot, 'skills', 'dw-optimization', 'SKILL.md'), 'utf8');
+  const wrapup = fs.readFileSync(path.join(pluginRoot, 'skills', 'dw-wrapup', 'SKILL.md'), 'utf8');
+  const writing = fs.readFileSync(path.join(pluginRoot, 'skills', 'dw-writing', 'SKILL.md'), 'utf8');
+  const handoff = fs.readFileSync(path.join(pluginRoot, 'skills', 'dw-handoff', 'SKILL.md'), 'utf8');
+  const interaction = fs.readFileSync(path.join(pluginRoot, 'skills', 'dw-interaction', 'SKILL.md'), 'utf8');
+  const alwaysOnRule = fs.readFileSync(path.join(pluginRoot, 'rules', 'development-workflow.md'), 'utf8');
+  const hub = fs.readFileSync(path.join(pluginRoot, 'skills', 'development-workflow', 'SKILL.md'), 'utf8');
+  const changelog = fs.readFileSync(path.join(pluginRoot, 'skills', 'development-workflow', 'references', 'changelog.md'), 'utf8');
+  const packageJson = JSON.parse(fs.readFileSync(path.join(pluginRoot, 'package.json'), 'utf8'));
+
+  // Verify child-skip extraction & safe prefixing never trip test-runner.js:91 bare-marker regex
+  const sampleChildSkips = extractChildSkipLines(
+    'ok - a\n# SKIP parent reason\nSKIP_NOT_APPLICABLE:windows-only\n  # SKIP indented ignored\n',
+    'SKIP_NOT_APPLICABLE:stderr-case\n',
+  );
+  assert.deepStrictEqual(sampleChildSkips, [
+    '# SKIP parent reason',
+    'SKIP_NOT_APPLICABLE:windows-only',
+    'SKIP_NOT_APPLICABLE:stderr-case',
+  ]);
+  const runnerSkipMarkerRe = /(?:^|\r?\n)(?:SKIP_NOT_APPLICABLE:|# SKIP )/;
+  const formattedChildSkipBlock = sampleChildSkips.map(line => `# child-skip: ${line}`).join('\n');
+  assert(!runnerSkipMarkerRe.test(formattedChildSkipBlock), 'prefixed child-skip lines must never trigger test-runner.js bare skip detection');
+
+  // Verify DW_PACKAGE_TEST strict boolean parser, 4-state outcome stats, and unique retained test name guard (C320-06, C320-11)
+  assert.strictEqual(parsePackageTestSkipFlag(undefined), false);
+  assert.strictEqual(parsePackageTestSkipFlag(''), false);
+  assert.strictEqual(parsePackageTestSkipFlag('0'), false);
+  assert.strictEqual(parsePackageTestSkipFlag('1'), true);
+  for (const invalidFlag of ['false', 'yes', '2', 'true', ' 1 ']) {
+    assert.throws(() => parsePackageTestSkipFlag(invalidFlag), /Invalid DW_PACKAGE_TEST value/);
   }
 
-  for (const [label, text] of jargonScopedTargets) {
-    assert.doesNotMatch(text, bannedJargonRe, `${label} must avoid banned broad jargon terms`);
-    assert.doesNotMatch(text, jargonAdjacentRe, `${label} must use plain prose instead of jargon-adjacent shorthand`);
+  const pureSkipOnly = createRunStats();
+  assert.strictEqual(recordTestOutcome(pureSkipOnly, { failed: false, skips: 1, pureSkip: true, childSkips: 0 }), 'pure-skip');
+  assert.strictEqual(
+    formatRunSummary(pureSkipOnly),
+    '0/1 tests passed (complete: 0, partial-with-skips: 0, pure-skips: 1, skips: 1, child-skips: 0)',
+  );
+
+  const childSkipOnly = createRunStats();
+  assert.strictEqual(recordTestOutcome(childSkipOnly, { failed: false, skips: 0, pureSkip: false, childSkips: 2 }), 'partial-with-skips');
+  assert.strictEqual(
+    formatRunSummary(childSkipOnly),
+    '0/1 tests passed (complete: 0, partial-with-skips: 1, pure-skips: 0, skips: 0, child-skips: 2)',
+  );
+
+  const statsFixture = createRunStats();
+  assert.strictEqual(recordTestOutcome(statsFixture, { failed: false, skips: 0, pureSkip: false, childSkips: 0 }), 'complete');
+  assert.strictEqual(recordTestOutcome(statsFixture, { failed: false, skips: 1, pureSkip: false, childSkips: 0 }), 'partial-with-skips');
+  assert.strictEqual(recordTestOutcome(statsFixture, { failed: false, skips: 1, pureSkip: true, childSkips: 0 }), 'pure-skip');
+  assert.strictEqual(recordTestOutcome(statsFixture, { failed: false, skips: 0, pureSkip: false, childSkips: 2 }), 'partial-with-skips');
+  assert.strictEqual(recordTestOutcome(statsFixture, { failed: true, skips: 1, pureSkip: false, childSkips: 0 }), 'failed');
+  assert.deepStrictEqual(statsFixture, {
+    total: 5,
+    passed: 1,
+    complete: 1,
+    partialWithSkips: 2,
+    pureSkips: 1,
+    failed: 1,
+    skips: 3,
+    childSkips: 2,
+  });
+  const formattedFixture = formatRunSummary(statsFixture);
+  assert.match(formattedFixture, /\d+\/\d+ tests passed/);
+  assert.strictEqual(
+    formattedFixture,
+    '1/5 tests passed (complete: 1, partial-with-skips: 2, pure-skips: 1, skips: 3, child-skips: 2)',
+  );
+
+  assertUniqueRetainedTests(['a', 'b', 'c'], new Set(['a', 'b']));
+  assert.throws(() => assertUniqueRetainedTests(['a', 'a', 'b'], new Set(['a', 'b'])), /found 2: a/);
+  assert.throws(() => assertUniqueRetainedTests(['a'], new Set(['a', 'b'])), /found 0: b/);
+
+  // 0. Upstream dw-planning & dw-diagnosis synchronization (V320-08, C320-04)
+  const planningAntiDriftLine = selectUniqueLine(
+    planning,
+    /变更跨 `>= 2` 个模块，或触及共享契约、协议、状态机、编解码、比较或阈值方向/,
+    'dw-planning v3.20 upstream review & sibling-path line',
+  );
+  assert.match(planningAntiDriftLine, /前置安排适用的独立审查（多模型家族可用或已约定跨家族审查时须取得跨家族独立 `CLEAR`）[\s\S]*四类兄弟路径排查清单[\s\S]*风险分级绝不豁免该要求/);
+  const diagnosisSiblingLine = selectUniqueLine(
+    diagnosis,
+    /定位根因时同步排查同构调用方与四类兄弟路径/,
+    'dw-diagnosis v3.20 sibling-path triage line',
+  );
+  assert.match(diagnosisSiblingLine, /离线与实时或异步[\s\S]*主路径与降级回退[\s\S]*`NaN`\/`Inf`\/`bool`[\s\S]*状态提交与序列化顺序[\s\S]*\.\.\/dw-debugging\/SKILL\.md/);
+
+  // 1. dw-collaboration & ordinary-collaboration: no silent solo downgrade, mandatory independent review triggers, cross-family vs same-family boundary (C320-04), write_domain stop, handle & workspace cleanup
+  const collabAntiDriftLine = selectUniqueLine(
+    collabSkill,
+    /never silently downgrade to solo self-editing or self-review/i,
+    'dw-collaboration v3.20 anti-drift line',
+  );
+  assert.match(collabAntiDriftLine, /risk scaling adjusts review depth only and never exempts mandatory independent review triggers/i);
+  assert.match(collabAntiDriftLine, /`?>=\s*2`?\s*modules/i);
+  assert.match(collabAntiDriftLine, /merge.*tag.*push/i);
+  assert.match(collabAntiDriftLine, /shared contracts.*protocols.*state machines.*codecs.*comparison\/threshold directions.*default presets.*billing\/evaluation definitions/i);
+  assert.match(collabAntiDriftLine, /require cross-family independent `CLEAR` whenever multiple model families are available or cross-family review is agreed/i);
+  assert.match(collabAntiDriftLine, /explicit user approval before departing from agreed staffing/i);
+  assert.match(collabAntiDriftLine, /does not waive testing, independent review, or push authorization/i);
+  assert.match(collabAntiDriftLine, /HOLD[\s\S]*UNVERIFIED[\s\S]*isolated same-family review may provide supplementary evidence only and cannot substitute for an explicitly required cross-family `CLEAR`[\s\S]*self-review never counts as `CLEAR`/i);
+  assert.match(collabAntiDriftLine, /stop and request scope expansion before editing outside assigned `write_domain`/i);
+  assert.match(collabAntiDriftLine, /close external handles each turn/i);
+  assert.match(collabAntiDriftLine, /verify ownership, merge state, uncommitted unique edits, and destructive Git authorization/i);
+
+  const ordinaryAntiDriftLine = selectUniqueLine(
+    ordinary,
+    /^\-\s+\*\*禁静默降级单兵与独立审查准出条件\*\*/,
+    'ordinary-collaboration v3.20 anti-drift line',
+  );
+  assert.match(ordinaryAntiDriftLine, /风险分级仅调节合资格任务的审查深度，绝不豁免强制独立审查触发条件/);
+  assert.match(ordinaryAntiDriftLine, />=\s*2/);
+  assert.match(ordinaryAntiDriftLine, /`merge`.*`tag`.*`push`/);
+  assert.match(ordinaryAntiDriftLine, /多模型家族可用或已约定跨家族审查时须取得跨家族独立 `CLEAR`/);
+  assert.match(ordinaryAntiDriftLine, /用户同意调整编制不等于同意跳过测试、独立复核或远端推送/);
+  assert.match(ordinaryAntiDriftLine, /`HOLD`[\s\S]*`UNVERIFIED`[\s\S]*单家族隔离复核在未满足跨家族要求时仅作补充证据、不替代显式要求的跨家族 `CLEAR`[\s\S]*自审绝不视作 `CLEAR`/);
+  assert.match(ordinaryAntiDriftLine, /越出已分配 `write_domain`[\s\S]*停手/);
+  assert.match(ordinaryAntiDriftLine, /外部桥接句柄须逐轮显式关闭/);
+  assert.match(ordinaryAntiDriftLine, /回收前先核实任务归属、合入状态、未提交独有改动与既有破坏性 Git 命令授权/);
+
+  // 2. dw-implementation: anti-hollow tests, five-state data invariant, HOLD / scope-narrowing prohibition
+  const implRealExecLine = selectUniqueLine(implementation, /\*\*真实执行\*\*/, 'dw-implementation real execution line');
+  const implRealStateLine = selectUniqueLine(implementation, /\*\*真实入态\*\*/, 'dw-implementation real state entry line');
+  const implExactBoundaryLine = selectUniqueLine(implementation, /\*\*精确边界与真线字节反序列化\*\*/, 'dw-implementation exact boundary & wire deserialization line');
+  const implFiveStateLine = selectUniqueLine(implementation, /显式区分缺失（`undefined`）/, 'dw-implementation five-state invariant line');
+  const implHoldLine = selectUniqueLine(implementation, /遇 `HOLD` 或回归失败时禁止放宽断言/, 'dw-implementation HOLD line');
+
+  assert.match(implRealExecLine, /真实运行时路径[\s\S]*函数签名、AST 或静态配置字典/);
+  assert.match(implRealStateLine, /cooldown[\s\S]*hysteresis[\s\S]*先断言系统已真实进入该受控状态/);
+  assert.match(implExactBoundaryLine, /`x - ε`、`x`、`x \+ ε`[\s\S]*与发送端内存对象隔离的真实字节流反序列化逐字段重建/);
+  assert.match(implFiveStateLine, /`undefined`[\s\S]*`null`、`""`、`\[\]`、`\{\}`[\s\S]*`0`、`false`[\s\S]*`NaN`、`Inf`[\s\S]*`bool`/);
+  assert.match(implHoldLine, /严禁静默缩窄原定验收范围[\s\S]*越出已分配写域时先停手申请扩权/);
+
+  // 3. dw-debugging: four sibling path classes + deferred 4 fields + five-state boundary
+  const debuggingSweepBlock = selectBlock(
+    debugging,
+    /^### 同构调用方与四类兄弟路径横扫$/,
+    /^## 安全回退$/,
+    'dw-debugging v3.20 sibling-path sweep section',
+    { requireBodyAfterStart: true },
+  );
+  for (const token of ['`fixed`', '`not applicable`', '`deferred`', '`undefined`', '`NaN`', '`Inf`', '`bool`']) {
+    assert(debuggingSweepBlock.includes(token), `dw-debugging sibling sweep missing token ${token}`);
   }
+  assert.match(debuggingSweepBlock, /影响范围[\s\S]*原因[\s\S]*责任归属[\s\S]*解除条件/);
+  assert.match(debuggingSweepBlock, /离线批处理[\s\S]*实时在线或异步/);
+  assert.match(debuggingSweepBlock, /主实现路径[\s\S]*降级或回退路径/);
+  assert.match(debuggingSweepBlock, /状态提交顺序[\s\S]*序列化输出顺序[\s\S]*禁止忽略合并返回值/);
+
+  // 4. dw-verification & experimental-and-fidelity-audit: full-suite floor, skip/stub disclosure, evidence invalidation, zero memory side-channel
+  const verifFullSuiteLine = selectUniqueLine(verification, /改动共享常量、比较或阈值方向/, 'dw-verification full suite line');
+  const verifSkipDiscloseLine = selectUniqueLine(verification, /所有 `# SKIP`、条件跳过与测试替身须在结论中逐项披露/, 'dw-verification skip disclosure line');
+  const verifInvalidationLine = selectUniqueLine(verification, /证据随变更自动失效/, 'dw-verification evidence invalidation line');
+  const verifFidelityLine = selectUniqueLine(verification, /\*\*链路保真\*\*/, 'dw-verification wire fidelity line');
+
+  assert.match(verifFullSuiteLine, /`>=`.*`<`[\s\S]*全仓完整测试集[\s\S]*环境变量跳过开关仅限开发迭代/);
+  assert.match(verifSkipDiscloseLine, /不得归入无条件通过/);
+  assert.match(verifInvalidationLine, /既有测试结果、独立审查 `CLEAR` 与基准哈希证据自动失效[\s\S]*发布 `HEAD` 与受测提交\/报告哈希一致[\s\S]*严禁静默缩窄原定验收范围/);
+  assert.match(verifFidelityLine, /零内存侧信道[\s\S]*全链路成本核算[\s\S]*references\/experimental-and-fidelity-audit\.md/);
+
+  const fidelityV320Block = selectBlock(
+    fidelity,
+    /^## 6\. 端到端链路保真、零侧信道与长基准前置校验$/,
+    /^## /,
+    'experimental-and-fidelity-audit v3.20 section 6',
+    { allowEOF: true, requireBodyAfterStart: true },
+  );
+  assert.match(fidelityV320Block, /零内存侧信道[\s\S]*与发送端内存对象隔离[\s\S]*真实字节流反序列化[\s\S]*逐字段/);
+  assert.match(fidelityV320Block, /全链路成本核算[\s\S]*二次往返.*补传路径[\s\S]*下游预算与拥塞控制/);
+  assert.match(fidelityV320Block, /长耗时基准前置快检与代码哈希输入落定[\s\S]*单调性[\s\S]*发布 `HEAD` 与实测报告哈希一致/);
+
+  // 5. dw-optimization: pre-benchmark fast check + hash input lock + mandatory independent review (NO team-mode exemption!)
+  const optPreCheckLine = selectUniqueLine(optimization, /长耗时全量基准前先用快速单测或小样本核验上游单调性与预设方向/, 'dw-optimization pre-benchmark check line');
+  const optHashLockLine = selectUniqueLine(optimization, /启动长耗时基准前核查全部参与代码哈希计算的文件已落定/, 'dw-optimization hash & review line');
+  assert.match(optHashLockLine, /独立审查确认[\s\S]*任一改动均令既有基准哈希证据自动失效[\s\S]*发布 `HEAD` 与实测报告哈希一致/);
+  assert(!optimization.includes('若团队模式已启用'), 'dw-optimization must not exempt independent review via a team-mode-enabled qualifier');
+
+  // 6. dw-wrapup: no hotfix bypass, CLEAR + full suite before merge/tag/push, CLEAR separate from push auth, 5-question status check, safe workspace reclamation
+  const wrapupHotfixLine = selectUniqueLine(wrapup, /收尾期间遇报错禁止顺手热修绕过诊断/, 'dw-wrapup anti-hotfix line');
+  const wrapupOrderLine = selectUniqueLine(wrapup, /未获独立审查 `CLEAR` 与全仓完整测试集通过前，禁止抢先执行 `merge`、`tag`、`push` 或远端同步/, 'dw-wrapup merge/tag/push order line');
+  const wrapupFiveQBlock = selectBlock(
+    wrapup,
+    /^### 交付前五问自检$/,
+    /^### /,
+    'dw-wrapup v3.20 five-question self-check',
+    { requireBodyAfterStart: true },
+  );
+  const wrapupReclaimLine = selectUniqueLine(wrapup, /跨运行时外部桥接句柄须逐轮显式关闭并确认释放/, 'dw-wrapup handle & workspace reclamation line');
+
+  assert.match(wrapupHotfixLine, /四类兄弟路径横扫与全量回归[\s\S]*严禁静默缩窄原定验收范围/);
+  assert.match(wrapupOrderLine, /审查 `CLEAR` 不替代提交或远端推送授权[\s\S]*证据随变更自动失效[\s\S]*发布 `HEAD` 与受测提交\/报告哈希一致/);
+  for (const statusToken of ['`PASS`', '`NOT_APPLICABLE`', '`HOLD`', '`UNVERIFIED`']) {
+    assert(wrapupFiveQBlock.includes(statusToken), `dw-wrapup five-question check missing status ${statusToken}`);
+  }
+  assert.match(wrapupFiveQBlock, /标为 `NOT_APPLICABLE` 时须简要说明排除理由/);
+  assert.match(wrapupFiveQBlock, /任何适用必做项非 `PASS` 即阻断交付/);
+  for (const qIdx of ['1.', '2.', '3.', '4.', '5.']) {
+    assert(wrapupFiveQBlock.includes(`\n${qIdx} `), `dw-wrapup five-question check missing question ${qIdx}`);
+  }
+  assert(wrapupFiveQBlock.includes('[dw-writing](../dw-writing/SKILL.md)'), 'dw-wrapup five-question check must link dw-writing');
+  for (const writingToken of ['`pp`', '`PROPRIETARY_CREDITS=0`', '`PII=0`', '`# SKIP`']) {
+    assert(wrapupFiveQBlock.includes(writingToken), `dw-wrapup five-question check missing writing guard ${writingToken}`);
+  }
+  assert.match(wrapupReclaimLine, /核实任务归属、合入状态、未提交独有改动与既有破坏性 Git 命令授权[\s\S]*未知时保持 `HOLD`/);
+
+  // 6b. dw-writing: v3.20 anti-drift & anti-sloth prose/evidence/units/PII review section
+  const writingAntiDriftBlock = selectBlock(
+    writing,
+    /^## 防遗忘、防偷懒与交付前复核$/,
+    /^## /,
+    'dw-writing v3.20 anti-drift review section',
+    { allowEOF: true, requireBodyAfterStart: true },
+  );
+  for (const token of [
+    '`HOLD`',
+    '`PAUSED`',
+    '`UNVERIFIED`',
+    '`BLOCKED`',
+    '`deferred`',
+    '`# SKIP`',
+    '`%`',
+    '`pp`',
+    '`PROPRIETARY_CREDITS=0`',
+    '`ERRATA`',
+    '`PII=0`',
+    '[dw-handoff](../dw-handoff/SKILL.md)',
+    '[dw-verification](../dw-verification/SKILL.md)',
+  ]) {
+    assert(writingAntiDriftBlock.includes(token), `dw-writing v3.20 anti-drift section missing token ${token}`);
+  }
+  assert.match(writingAntiDriftBlock, /严禁为行文顺畅抹平证据与安全边界[\s\S]*条件跳过、测试替身与排除范围说明/);
+  assert.match(writingAntiDriftBlock, /长对话与摘要压缩后的反套话复检[\s\S]*空洞对比句[\s\S]*连续破折号[\s\S]*未转义美元符[\s\S]*执行主体、动作与可核查结果/);
+  assert.match(writingAntiDriftBlock, /双语分工与提问语言跟随[\s\S]*避免无增量的中英同义逐句堆砌[\s\S]*跟随用户当前提问所使用的语言/);
+  assert.match(writingAntiDriftBlock, /数值、单位与进度诚实核对[\s\S]*`tokens`、`GPU-h`、`CPU core-h`、`ms`、`GiB`[\s\S]*`PROPRIETARY_CREDITS=0`[\s\S]*缺少稳定总量或速率分母时，禁止估算完成百分比或剩余时间/);
+  assert.match(writingAntiDriftBlock, /末轮改动后的图文表联动与终稿 `PII=0` 重校[\s\S]*热修、返工或写出锁冲突修订副本[\s\S]*提交哈希[\s\S]*`ERRATA`[\s\S]*`PII=0`[\s\S]*领域中性合成示例/);
+
+  // 7. dw-handoff (8-item disk re-anchoring after compaction) & dw-interaction (staffing departure approval != waiving checks/push)
+  const handoffReanchorLine = selectUniqueLine(handoff, /经历上下文摘要压缩（`<CONTEXT_SUMMARY>` 或 `\/compact`）或长对话恢复后/, 'dw-handoff v3.20 compaction re-anchoring line');
+  assert.match(handoffReanchorLine, /当前分支与 `HEAD`[\s\S]*工作树未提交差异[\s\S]*已分配 `write_domain`[\s\S]*活跃名册与外部句柄[\s\S]*最新测试与跳过状态[\s\S]*有效授权范围与推送限制[\s\S]*待处理 `deferred` 项[\s\S]*`UNVERIFIED` 边界/);
+  assert.match(handoffReanchorLine, /不虚称钩子可自动感知会话中途压缩/);
+
+  const interactionStaffingLine = selectUniqueLine(interaction, /调整已启用的多席位编制、改由单人完成后续波次或热修前/, 'dw-interaction v3.20 staffing departure line');
+  assert.match(interactionStaffingLine, /用户同意调整编制不等于同意跳过测试、独立复核或远端推送[\s\S]*`HOLD`[\s\S]*`UNVERIFIED`[\s\S]*自审绝不视作 `CLEAR`/);
+
+  // 8. Hub v3.20, changelog 3.20, manifests, and decoupled README 5.17.0 slice
+  const hubV320Row = selectUniqueLine(hub, /^\| 3\.20 \|/, 'hub v3.20 table row');
+  for (const token of ['`HOLD`', '`UNVERIFIED`', '`deferred`', '`dw-planning`', '`dw-diagnosis`', '`dw-writing`', '四类兄弟路径', '交付前五问']) {
+    assert(hubV320Row.includes(token), `hub v3.20 row missing summary token ${token}`);
+  }
+  const changelogV320 = selectBlock(changelog, /^### 3\.20$/, /^### /, 'changelog 3.20 section', {
+    allowEOF: true,
+    requireBodyAfterStart: true,
+  });
+  assert(changelogV320.includes('[dw-writing](../../dw-writing/SKILL.md)'), 'changelog 3.20 must link dw-writing');
+  const v320ReleaseMatch = changelogV320.match(/插件发布版\s+(\d+\.\d+\.\d+)/);
+  assert(v320ReleaseMatch, 'changelog 3.20 must record its initial plugin release version');
+  const v320InitialRelease = v320ReleaseMatch[1];
+
+  const scopedV320Targets = [
+    ['dw-planning/SKILL.md (v3.20)', planningAntiDriftLine],
+    ['dw-diagnosis/SKILL.md (v3.20)', diagnosisSiblingLine],
+    ['dw-collaboration/SKILL.md (v3.20)', collabAntiDriftLine],
+    ['ordinary-collaboration.md (v3.20)', ordinaryAntiDriftLine],
+    ['dw-implementation/SKILL.md (v3.20)', [implRealExecLine, implRealStateLine, implExactBoundaryLine, implFiveStateLine, implHoldLine].join('\n')],
+    ['dw-debugging/SKILL.md (v3.20)', debuggingSweepBlock],
+    ['dw-verification/SKILL.md (v3.20)', [verifFullSuiteLine, verifSkipDiscloseLine, verifInvalidationLine, verifFidelityLine].join('\n')],
+    ['experimental-and-fidelity-audit.md (v3.20)', fidelityV320Block],
+    ['dw-optimization/SKILL.md (v3.20)', [optPreCheckLine, optHashLockLine].join('\n')],
+    ['dw-wrapup/SKILL.md (v3.20)', [wrapupHotfixLine, wrapupOrderLine, wrapupFiveQBlock, wrapupReclaimLine].join('\n')],
+    ['dw-writing/SKILL.md (v3.20)', writingAntiDriftBlock],
+    ['dw-handoff/SKILL.md (v3.20)', handoffReanchorLine],
+    ['dw-interaction/SKILL.md (v3.20)', interactionStaffingLine],
+    ['rules/development-workflow.md', alwaysOnRule],
+    ['development-workflow/SKILL.md (3.20 row)', hubV320Row],
+    ['changelog.md (3.20)', changelogV320],
+  ];
+
+  const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const readmeV320StartRe = new RegExp(`^\\*\\*development-workflow ${escapeRe(v320InitialRelease)}\\*\\*`);
+  const readmeNextPluginRe = /^\*\*[^\s*]+ \d+\.\d+\.\d+(?:\s*\/\s*[^\s*]+ \d+\.\d+\.\d+)*\*\*/;
+  const v320TokenRe = /\bv3\.20(?![.\d])/;
+  assert(v320TokenRe.test('v3.20）') && !v320TokenRe.test('v3.200 v3.20.1'));
+
+  // Decoupling fixture guard: future same-methodology patch bump (6.1.1 v3.20), next methodology (6.2.0 v3.21), and multi-plugin lower boundary across CRLF/LF.
+  for (const [fixtureLabel, newline, upperHeader] of [
+    ['future v3.20 patch bump (CRLF)', '\r\n', '**development-workflow 6.1.1**（方法论总纲 [development-workflow](./plugins/development-workflow/skills/development-workflow/SKILL.md) v3.20）：'],
+    ['future v3.21 release referencing v3.20 (LF)', '\n', '**development-workflow 6.2.0**（方法论总纲 [development-workflow](./plugins/development-workflow/skills/development-workflow/SKILL.md) v3.21，继承 v3.20）：'],
+  ]) {
+    const fixture = [
+      upperHeader,
+      '- 常规更新条目。',
+      '',
+      `**development-workflow ${v320InitialRelease}**（方法论总纲 [development-workflow](./plugins/development-workflow/skills/development-workflow/SKILL.md) v3.20）：`,
+      '- 历史 v3.20 条目正文。',
+      '',
+      '**development-workflow 6.0.0 / gpt-bridge 5.0.0 / deepseek-harness-bridge 5.0.0**：历史多插件版本切换条目正文。',
+    ].join(newline);
+    const fixtureSlice = selectBlock(fixture, readmeV320StartRe, readmeNextPluginRe, fixtureLabel, {
+      requireBodyAfterStart: true,
+    });
+    assert(v320TokenRe.test(fixtureSlice.split(/\r?\n/)[0]), `${fixtureLabel} header must retain exact v3.20 token`);
+    assert(
+      fixtureSlice.includes('历史 v3.20 条目正文') && !fixtureSlice.includes('常规更新条目') && !fixtureSlice.includes('历史多插件版本切换条目正文'),
+      `${fixtureLabel} must isolate the exact ${v320InitialRelease} v3.20 release note`,
+    );
+  }
+
+  if (isRepositoryCheckout) {
+    const readme = fs.readFileSync(path.join(repoRoot, 'README.md'), 'utf8');
+    const readmeV320Block = selectBlock(
+      readme,
+      readmeV320StartRe,
+      readmeNextPluginRe,
+      `README.md release note for development-workflow ${v320InitialRelease} (v3.20)`,
+      { requireBodyAfterStart: true },
+    );
+    assert(v320TokenRe.test(readmeV320Block.split(/\r?\n/)[0]), 'README v3.20 release note header must reference exact v3.20');
+    assert(
+      readmeV320Block.includes('本次保留现有技能 ID、路由协议与脚本接口。真实宿主激活验证继续暂缓。'),
+      'README v3.20 release note must state interface retention and deferred host verification',
+    );
+    assert(
+      readmeV320Block.includes('[dw-writing](./plugins/development-workflow/skills/dw-writing/SKILL.md)'),
+      'README v3.20 release note must link dw-writing',
+    );
+    const dwTableRow = selectUniqueLine(
+      readme,
+      /^\|\s*\[development-workflow\]\(\.\/plugins\/development-workflow\/\)\s*\|/,
+      'README plugin table row for development-workflow (v3.20)',
+    );
+    assert.strictEqual(dwTableRow.split('|').map(c => c.trim())[2], packageJson.version);
+    scopedV320Targets.push([`README.md (${v320InitialRelease} / v3.20)`, readmeV320Block]);
+  } else {
+    skipTest('README v3.20 release slice check skipped outside repository checkout');
+  }
+
+  // Include runtime user-facing texts from hooks/session-start.js and hooks/skill-router.js (C320-07)
+  const sessionStartHook = require('../hooks/session-start.js');
+  const skillRouterHook = require('../hooks/skill-router.js');
+  const stripSkillRef = (text) => String(text || '').replace(/development-workflow:[a-z0-9-]+/g, '<skill-ref>');
+  const sessionStartPromptTexts = [
+    ...(typeof sessionStartHook.antiDriftLines === 'function' ? sessionStartHook.antiDriftLines('compact') : []),
+    ...(typeof sessionStartHook.antiDriftLines === 'function' ? sessionStartHook.antiDriftLines('startup') : []),
+  ];
+  if (typeof sessionStartHook.buildCompactReanchorContext === 'function') {
+    for (const arg of [undefined, 'compact', 'summary']) {
+      const value = arg === undefined
+        ? sessionStartHook.buildCompactReanchorContext()
+        : sessionStartHook.buildCompactReanchorContext(arg);
+      if (typeof value === 'string' && value.trim()) sessionStartPromptTexts.push(value);
+    }
+  }
+  if (typeof sessionStartHook.buildSummaryReanchorContext === 'function') {
+    const summaryReanchor = sessionStartHook.buildSummaryReanchorContext();
+    if (typeof summaryReanchor === 'string' && summaryReanchor.trim()) sessionStartPromptTexts.push(summaryReanchor);
+  }
+  assert(sessionStartPromptTexts.length > 0, 'expected non-empty user-facing text from hooks/session-start.js');
+  scopedV320Targets.push(['hooks/session-start.js (user-facing anti-drift text)', stripSkillRef(sessionStartPromptTexts.join('\n'))]);
+
+  const routerPromptTexts = (skillRouterHook.ROUTES || []).map(route => stripSkillRef(route.context));
+  for (const [compoundSample, expectedReminder] of [
+    ['请跑全量测试并提交', 'Before delivery'],
+    ['请提交代码，然后顺手修一下这个报错', 'Hotfixes need diagnosis'],
+    ['请提交代码，然后跑全量基准', 'Long benchmarks need prechecks'],
+    ['请提交代码，然后跑完整测试', 'Run the full test suite'],
+  ]) {
+    const routed = skillRouterHook.routePrompt(compoundSample);
+    assert(routed && routed.context, `expected compound route context for: ${compoundSample}`);
+    assert(
+      routed.context.includes(expectedReminder),
+      `expected secondary reminder (${expectedReminder}) for: ${compoundSample}; got: ${routed.context}`,
+    );
+    routerPromptTexts.push(stripSkillRef(routed.context));
+  }
+  assert(routerPromptTexts.length > 0, 'expected non-empty user-facing text from hooks/skill-router.js');
+  scopedV320Targets.push(['hooks/skill-router.js (user-facing route context)', routerPromptTexts.join('\n')]);
+
+  // Verify shared guard completeness (13 banned jargon terms, private snake_case shape, single/multi-digit pass/fail counts, telemetry) using 100% synthetic fixtures only
+  assert.strictEqual(
+    STYLE_GUARDS.bannedJargonRe.source.slice(3, -1).split('|').length,
+    13,
+    'bannedJargonRe must enforce all 13 banned terms',
+  );
+  assert(STYLE_GUARDS.privateTelemetryRe.test('27 sessions'), 'privateTelemetryRe must catch synthetic session count');
+  for (const syntheticLeak of [
+    'demo_field',
+    'sample_metric_id',
+    '_private_flag',
+    'see sample_module.py for example_threshold',
+    'check src/sample_module.py before merge',
+    'check ./sample_module.py before merge',
+    'check tests/test_sample_case.py for regression',
+    'check sample-module.py for regression',
+    'check _sample.py before merge',
+    'check ab.py before merge',
+    'check a.py before merge',
+    'check __init__.py before merge',
+    '检查 src/sample.py文件',
+    '请检查sample.py。',
+    '请检查sample.py并修复',
+    'check write_domain.py before merge',
+    'run apply_patch.py locally',
+    'see src/write_domain.py',
+    'see write_domain.说明 for details',
+    '7 passed',
+    '3 failed',
+    'recorded 412 passed on sample_suite',
+    'benchmark took 2.5 小时 on local box',
+    'run lasted 3 hours total',
+  ]) {
+    assert.notStrictEqual(findGenericPrivateLeak(syntheticLeak), null, `findGenericPrivateLeak must catch synthetic sample: ${syntheticLeak}`);
+  }
+  assert.strictEqual(findGenericPrivateLeak('verify boundary x - ε, x, x + ε and run full test suite before merge/tag/push'), null);
+  assert.strictEqual(
+    findGenericPrivateLeak('write_domain NOT_APPLICABLE CONTEXT_SUMMARY PROPRIETARY_CREDITS always_on edit_file write_file apply_patch backup_run_id'),
+    null,
+  );
+  assert.strictEqual(
+    findGenericPrivateLeak('检查 `write_domain` 边界，不超出 write_domain。Verify write_domain. Next check apply_patch.'),
+    null,
+  );
+  for (const maskedPyLeak of ['check write_domain.py before merge', 'run apply_patch.py locally', 'see src/write_domain.py', 'see write_domain.说明 for details']) {
+    assert.throws(
+      () => assertStyleGuardsClean([['synthetic-py-leak', maskedPyLeak]], {
+        checkVendor: false,
+        checkProprietary: false,
+        checkLatex: false,
+        checkGenericPrivateLeak: true,
+      }),
+      /private module\/field shapes/,
+      `assertStyleGuardsClean must catch .py or non-ASCII-extension leak sharing a public identifier prefix: ${maskedPyLeak}`,
+    );
+  }
+
+  assertStyleGuardsClean(scopedV320Targets, {
+    checkPrivateTelemetry: true,
+    checkBannedJargon: true,
+    checkGenericPrivateLeak: true,
+  });
 });
 
 test('hub organizes skills into four layers with bilingual policy and concise entrypoints', () => {
@@ -1650,6 +2255,8 @@ test('published skills and rules pass anonymization and vendor-neutrality guards
     for (const extra of [path.join(repoRoot, 'README.md'), path.join(repoRoot, '.claude-plugin', 'marketplace.json')]) {
       if (fs.existsSync(extra)) scannedFiles.push(extra);
     }
+  } else {
+    skipTest('root README.md and marketplace.json are not part of the published package');
   }
   assert(scannedFiles.length > 0, 'expected shipped plugin source, test, and markdown files');
 
@@ -1710,6 +2317,7 @@ const retainedContractTests = new Set([
   'documentation states evidence boundaries and manager entry points',
   'collaboration guidance defines vendor-neutral model tiers and team isolation',
   'v3.19 collaboration scheduling, composite seats, and cache-TTL diagnosis stay vendor-neutral and jargon-free',
+  'v3.20 anti-drift, blast-radius sweep, fidelity, and wrap-up gates stay vendor-neutral, de-correlated, and jargon-free',
   'hub organizes skills into four layers with bilingual policy and concise entrypoints',
   'check-updates defaults to remote checking and has explicit local-only opt-out',
   'task-utils does not export an automatic git commit helper',
@@ -1737,23 +2345,48 @@ const retainedContractTests = new Set([
   'dw-writing hub links all reference guides with substantive prose, geometry, and CSP rules',
   'published skills and rules pass anonymization and vendor-neutrality guards',
 ]);
+assertUniqueRetainedTests(tests.map(({ name }) => name), retainedContractTests);
 const selectedTests = tests.filter(({ name }) => retainedContractTests.has(name));
 assert.strictEqual(
   selectedTests.length,
   retainedContractTests.size,
-  'every retained contract test name must resolve to a test implementation',
+  'every retained contract test name must resolve uniquely to a test implementation',
 );
 
-let passed = 0;
+const runStats = createRunStats();
 for (const { name, fn } of selectedTests) {
+  currentTestName = name;
+  currentTestSkips = [];
+  currentTestPureSkip = false;
+  const childSkipsBefore = childSkipCount;
+  let failed = false;
   try {
     fn();
-    passed += 1;
-    console.log(`ok - ${name}`);
   } catch (error) {
+    failed = true;
     console.error(`not ok - ${name}`);
     console.error(error.stack || error.message);
     process.exitCode = 1;
+  } finally {
+    const testChildSkips = childSkipCount - childSkipsBefore;
+    const outcome = recordTestOutcome(runStats, {
+      failed,
+      skips: currentTestSkips.length,
+      pureSkip: currentTestPureSkip,
+      childSkips: testChildSkips,
+    });
+    if (!failed) {
+      if (outcome === 'pure-skip') {
+        console.log(`ok - ${name} (skipped: ${currentTestSkips.length})`);
+      } else if (outcome === 'partial-with-skips') {
+        console.log(`ok - ${name} (partial: ${currentTestSkips.length} skipped, ${testChildSkips} child-skipped)`);
+      } else {
+        console.log(`ok - ${name}`);
+      }
+    }
+    currentTestName = null;
+    currentTestSkips = [];
+    currentTestPureSkip = false;
   }
 }
 
@@ -1761,8 +2394,15 @@ for (const home of tempHomes) {
   fs.rmSync(home, { recursive: true, force: true });
 }
 
+const summaryLine = formatRunSummary(runStats);
 if (process.exitCode) {
-  console.error(`${passed}/${selectedTests.length} tests passed`);
+  console.error(summaryLine);
 } else {
-  console.log(`${passed}/${selectedTests.length} tests passed`);
+  console.log(summaryLine);
+}
+if (skipRecords.length > 0) {
+  console.log('# skip-summary (test -> reason):');
+  for (const record of skipRecords) {
+    console.log(`#   [${record.test}] (${record.pure ? 'pure-skip' : 'partial'}) ${record.reason}`);
+  }
 }

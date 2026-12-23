@@ -91,6 +91,147 @@ function seedRules(home) {
   return store;
 }
 
+const reminder = 'Anti-drift reminder: after context compaction or resume, re-verify live git state, active roster/handles, and authorization before writing, merging, tagging, pushing, or benchmarking; mark unverified items UNVERIFIED.';
+const compactTrigger = 'Session trigger: compact — re-anchor to live disk, git HEAD, active roster, and explicit authorization; never rely on summary memory alone.';
+const summaryReanchor = 'Summary context detected — re-anchor to live disk, git HEAD, active roster/handles, and explicit authorization.';
+const sessionSources = [undefined, null, '', 'COMPACT', ' compact ', 123, 0, false, true, ['compact'], { value: 'compact' }, 'sample-source', 'compact'];
+
+function checkReminder(context, source, degraded = false) {
+  const lines = context.split('\n');
+  const start = lines.indexOf(reminder);
+  const expected = source === 'compact' ? [reminder, compactTrigger] : [reminder];
+  const end = lines.findIndex(line => line.startsWith('</dw-session>'));
+  assert(start > 0 && start + expected.length <= end);
+  if (!degraded) assert.match(lines[start - 1], /^Hook policy:/);
+  assert.deepStrictEqual(lines.filter(line => /^(?:Anti-drift reminder|Session trigger):/.test(line)), expected);
+  assert.deepStrictEqual(lines.slice(start, start + expected.length), expected);
+  assert(!context.includes('sample-source'));
+}
+
+test('session builder and renderer accept only the exact compact source, including on initialization failure', () => {
+  const { antiDriftLines, buildSessionContext, renderSessionOutput, SESSION_CONTEXT_BUDGET } = require('../hooks/session-start');
+  const home = makeTempRoot();
+  const options = { home, pluginRoot };
+  const oversized = { command: '/hooks/' + 'x'.repeat(SESSION_CONTEXT_BUDGET) + '.js' };
+  writeFile(path.join(home, 'hooks', 'hooks.json'), JSON.stringify({ hooks: { sample: [oversized] } }));
+  const baseline = renderSessionOutput(options);
+  for (const source of sessionSources) {
+    assert.deepStrictEqual(antiDriftLines(source), source === 'compact' ? [reminder, compactTrigger] : [reminder]);
+    const built = buildSessionContext({ ...options, source }).context;
+    checkReminder(built, source);
+    assert.strictEqual(renderSessionOutput({ ...options, source }), built);
+    if (source !== 'compact') assert.strictEqual(built, baseline);
+    const fallback = renderSessionOutput({ home, pluginRoot: home, source });
+    assert.match(fallback, /initialization degraded: session context exceeded/);
+    checkReminder(fallback, source, true);
+  }
+});
+
+test('SessionStart forwards the source without echoing input or inferring compaction', () => {
+  const home = makeTempRoot();
+  for (const source of sessionSources) {
+    const result = runScript('session-start.js', { hook_event_name: 'SessionStart', source }, { home, projectDir: home });
+    checkReminder(parseHook(result).additionalContext, source);
+  }
+});
+
+test('single and compound routes keep declared skills and fit the wire budget on both hosts', () => {
+  const { ROUTES, SKILL_IDS, handleHookInput, routePrompt } = require('../hooks/skill-router');
+  const samples = {
+    interaction: '复盘人机协作经验', 'resource-lifecycle': '回收子进程', 'design-challenge': '挑战方案',
+    writing: '润色这段文字', progress: '汇报进度', collaboration: '分派两个子代理', dashboard: '搭建只读仪表盘',
+    tooling: '检查工具', 'check-updates': '检查更新', verification: '运行全量回归', repair: '热修',
+    'file-governance': '文件治理', planning: '技术方案', optimization: '跑基准', implementation: '开始实现',
+    wrapup: '提交', handoff: '交接文档', explicit: SKILL_IDS.map(name => '$' + name).join(' '),
+  };
+  for (const { id, context, skills } of ROUTES) {
+    assert(samples[id], id);
+    const named = [...context.matchAll(/development-workflow:([\w-]+)/g)].map(match => match[1]);
+    assert.deepStrictEqual([...named].sort(), [...skills].sort(), id);
+  }
+  for (const [id, sample] of Object.entries(samples)) {
+    for (const suffix of ['', '，顺手热修，跑全量基准，推送，提交，跑完整测试']) {
+      // Interaction is deliberately restricted to a whole request.
+      if (id === 'interaction' && suffix) continue;
+      const prompt = sample + suffix;
+      const selected = routePrompt(prompt);
+      assert.strictEqual(selected?.id, id, prompt);
+      const one = JSON.parse(handleHookInput(JSON.stringify({ prompt }), {})).hookSpecificOutput.additionalContext;
+      const two = JSON.parse(handleHookInput(JSON.stringify({ lastUserInput: prompt }), {})).injectSteps[0].systemMessage.systemMessage;
+      assert.strictEqual(one, '<dw-route id="' + id + '">\n' + selected.context + '\n</dw-route>');
+      assert(!two.includes('development-workflow:'));
+      for (const wire of [one, two]) {
+        assert(wire.startsWith('<dw-route id="' + id + '">\n') && wire.endsWith('\n</dw-route>'));
+        assert(Buffer.byteLength(wire, 'utf8') < 1024, id);
+        if (id === 'explicit' && suffix) {
+          assert.strictEqual(selected.skills.length, 16);
+          assert(Buffer.byteLength(wire) <= 995);
+          for (const marker of ['Hotfixes', 'Long benchmarks', 'Before delivery', 'Run the full test suite']) {
+            assert.strictEqual(wire.split(marker).length, 2, marker);
+          }
+        }
+      }
+    }
+  }
+  for (const [id, required] of Object.entries({
+    writing: ['subject-action-result', '`%` vs `pp`', 'universal units', 'proprietary platform credits', 'PII=0', 'HOLD', 'UNVERIFIED', 'BLOCKED', 'deferred', 'skip'],
+    progress: ['observed progress', 'ETA', 'denominator', 'HOLD', 'UNVERIFIED', 'BLOCKED', 'deferred', 'skip', 'does not authorize new work'],
+    verification: ['full test suite', 'real execution', 'wire/state fidelity', 'UNVERIFIED'],
+    repair: ['wrap-up', 'diagnosis', 'sibling-path sweep', 'full-suite regression', 'independent review'],
+    optimization: ['monotonicity', 'small-sample', 'code-hash inputs', 'required independent review CLEAR'],
+    wrapup: ['explicit authorization', 'Before merge, tag or push', 'independent CLEAR', 'full-suite', 'handles', 'only after integration verification and authorization', 'branches/workspaces', '5-question'],
+  })) {
+    for (const word of required) assert(routePrompt(samples[id]).context.includes(word), `${id} missing ${word}`);
+  }
+  assert(!routePrompt(samples.optimization).context.includes('when active'), 'optimization context must not condition review on when active');
+  const wrapupCtx = routePrompt(samples.wrapup).context;
+  assert(
+    wrapupCtx.indexOf('Before merge, tag or push') < wrapupCtx.indexOf('only after integration verification and authorization'),
+    'wrapup context must place pre-merge checks before post-integration reclamation',
+  );
+});
+
+test('always-on rules preserve links and bind review, evidence and delivery to the current candidate', () => {
+  const body = fs.readFileSync(path.join(pluginRoot, 'rules', 'development-workflow.md'), 'utf8').replace(/\r\n/g, '\n');
+  assert(Buffer.byteLength(body) < 24000);
+  assert.match(body, /^---\ntrigger: always_on\ndescription: "[^"\n]+"\n---\n/);
+  assert.deepStrictEqual([...body.matchAll(/\]\(\.\.\/skills\/([^)]+)\)/g)].map(m => m[1]), [
+    'development-workflow/SKILL.md', 'dw-writing/SKILL.md#深度脱敏与公开发布关口',
+    'dw-file-governance/SKILL.md', 'dw-collaboration/SKILL.md', 'dw-writing/SKILL.md', 'dw-planning/SKILL.md',
+  ]);
+  function check(from, to, terms) {
+    const start = body.indexOf('\n' + from);
+    const end = to ? body.indexOf('\n' + to, start + 1) : body.length;
+    assert(start >= 0 && end > start, from);
+    const section = body.slice(start, end);
+    for (const term of terms) assert(section.includes(term), from + ' missing ' + term);
+  }
+  check('5. ', '6. ', ['full repository test suite', 'shared constants', 'threshold', 'serialization', 'presets',
+    '# SKIP', 'stubs', 'UNVERIFIED', 'AST', 'cooldown', 'hysteresis', 'retry', 'fallback', 'x - ε', 'x + ε',
+    'wire bytes', 'field by field', 'committed state', 'manifest', 'packaged doc', 'invalidate', 'HEAD']);
+  check('7. ', '8. **Trace important changes.**', ['>= 2', 'shared contracts', 'protocols', 'state machines',
+    'codecs', 'threshold', 'default presets', 'billing', 'evaluation', 'merge', 'tag', 'push', 'long benchmarks',
+    'cross-family', 'independent', 'staffing', 'self-review', 'CLEAR', 'UNVERIFIED', 'write_domain',
+    'independent review and `CLEAR`', 'multiple model families', 'cross-family independent `CLEAR`',
+    'supplementary evidence', 'cannot satisfy an explicitly required cross-family `CLEAR`',
+    'same-family blind-spot risk', 'qualified independent review capability or authorization',
+    'handles', 'ownership', 'uncommitted', 'authorization', 'HOLD']);
+  check('9. ', '10. ', ['dw-writing', 'subject-action-result', 'empty contrasts', 'unescaped dollar signs',
+    'ETA', 'HOLD', 'PAUSED', 'UNVERIFIED', 'BLOCKED', 'deferred', '# SKIP', 'pp', 'universal units',
+    'proprietary platform credits', 'commit hashes', 'PII=0', 'final deliverable']);
+  check('10. **重锚定与兄弟路径横扫 / Re-anchor after compaction and sweep sibling paths.**', '## Scale By Risk',
+    ['<CONTEXT_SUMMARY>', '/compact', 'HEAD', 'git diff', 'write_domain', 'roster', 'handles', 'skips',
+      'authorization', 'UNVERIFIED', 'fixed', 'not applicable', 'deferred', 'impact', 'reason', 'owner',
+      'unblock', 'offline', 'online', 'async', 'fail-open', 'overlap', 'conflict', 'empty', 'missing', 'zero',
+      'NaN', 'Inf', 'bool', 'commit order', 'serialization order', 'Never serialize before merge or ID reallocation',
+      'propagate only the accepted merge result']);
+  check('## Scale By Risk', '## Route By Task', ['never', 'mandatory independent review']);
+  check('## Verification Contract', '## Completion', ['side channels', 'frame headers', 'metadata', 'decod',
+    'inference', 'budget', 'congestion', 'HOLD', 'assertions', 'tolerances', 'monotonicity', 'code-hash inputs']);
+  check('## Completion', null, ['hotfix', 'CLEAR', 'authorization', 'acceptance scope', 'five questions',
+    'PASS', 'NOT_APPLICABLE', 'HOLD', 'UNVERIFIED', 'blocks delivery', 'pp', 'PII=0', '# SKIP', 'deferred']);
+});
+
 test('manifest registers only the two deliberate v5 hooks', () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(pluginRoot, 'hooks', 'hooks.json'), 'utf8'));
   const registrations = Object.entries(manifest.hooks).flatMap(([event, groups]) => (
@@ -581,6 +722,7 @@ test('Antigravity PreInvocation lazily backfills session context once for pre-ex
   const oldOut1 = JSON.parse(oldRes1.stdout);
   assert.strictEqual(oldOut1.injectSteps.length, 1);
   const oldMsg1 = oldOut1.injectSteps[0].systemMessage.systemMessage;
+  checkReminder(oldMsg1, undefined);
   assert(oldMsg1.includes('<dw-session>'), oldMsg1);
   assert(oldMsg1.includes('Project root: ' + project), oldMsg1);
   assert(oldMsg1.includes('LAZY-PYTHON-RULE'), oldMsg1);
@@ -602,24 +744,64 @@ test('Antigravity PreInvocation lazily backfills session context once for pre-ex
   const oldPayload2 = {
     hookEventName: 'PreInvocation',
     conversationId: 'conv-old-2',
+    source: 'compact',
     artifactDirectoryPath: oldArtifact2,
     workspacePaths: [project],
     lastUserInput: '请修复这个 bug',
     invocationNum: 0,
   };
+  const later = runAgyHook('skill-router.js', { ...oldPayload2, invocationNum: 1 });
+  assert.strictEqual(later.stdout, '{}\n');
   const oldRes2 = runAgyHook('skill-router.js', oldPayload2);
   assert.strictEqual(oldRes2.status, 0, oldRes2.stderr);
   const oldOut2 = JSON.parse(oldRes2.stdout);
   assert.strictEqual(oldOut2.injectSteps.length, 2);
   const firstStep = oldOut2.injectSteps[0].systemMessage.systemMessage;
   const secondStep = oldOut2.injectSteps[1].systemMessage.systemMessage;
+  checkReminder(firstStep, oldPayload2.source);
   assert(firstStep.startsWith('<dw-session>') && firstStep.includes('LAZY-PYTHON-RULE'), firstStep);
   assert(secondStep.startsWith('<dw-route id="repair">'), secondStep);
-  const oldRes2Again = runAgyHook('skill-router.js', oldPayload2);
+  const oldRes2Again = runAgyHook('skill-router.js', { ...oldPayload2, source: undefined });
   assert.strictEqual(oldRes2Again.status, 0, oldRes2Again.stderr);
   const oldOut2Again = JSON.parse(oldRes2Again.stdout);
   assert.strictEqual(oldOut2Again.injectSteps.length, 1);
   assert(oldOut2Again.injectSteps[0].systemMessage.systemMessage.startsWith('<dw-route id="repair">'));
+
+  const { buildCompactReanchorContext, buildSummaryReanchorContext } = require('../hooks/session-start');
+  const lightCompact = buildCompactReanchorContext();
+  const lightSummary = buildSummaryReanchorContext();
+  assert.strictEqual(lightCompact, ['<dw-session>', compactTrigger, '</dw-session>'].join('\n'));
+  assert.strictEqual(lightSummary, ['<dw-session>', summaryReanchor, '</dw-session>'].join('\n'));
+  assert(!lightSummary.includes('Session trigger: compact'));
+  assert(Buffer.byteLength(lightCompact) < 300);
+  assert(Buffer.byteLength(lightSummary) < 300);
+  const all = require('../hooks/skill-router').SKILL_IDS.map(name => '$' + name).join(' ')
+    + '，顺手热修，跑全量基准，推送，跑完整测试';
+  const before = snapshotTree(oldArtifact2);
+  function replay(input, source, invocationNum) {
+    const result = runAgyHook('skill-router.js', { ...oldPayload2, lastUserInput: input, source, invocationNum });
+    assert.strictEqual(result.status, 0, result.stderr);
+    return result.stdout;
+  }
+  const history = '<CONTEXT_SUMMARY compact="1">提交</CONTEXT_SUMMARY>';
+  for (const [out, expectedReanchor] of [
+    [replay(all, 'compact', 0), lightCompact],
+    [replay(history + all, undefined, 0), lightSummary],
+  ]) {
+    const messages = JSON.parse(out).injectSteps.map(step => step.systemMessage.systemMessage);
+    assert.strictEqual(messages.length, 2);
+    assert.strictEqual(messages[0], expectedReanchor);
+    assert(messages[1].startsWith('<dw-route id="explicit">'));
+    assert(Buffer.byteLength(messages.join('\n')) < 1024);
+  }
+  assert.deepStrictEqual(JSON.parse(replay(history, undefined, 0)).injectSteps.map(s => s.systemMessage.systemMessage), [lightSummary]);
+  assert.deepStrictEqual(JSON.parse(replay(history, 'compact', 0)).injectSteps.map(s => s.systemMessage.systemMessage), [lightCompact]);
+  assert.strictEqual(replay(history + all, 'compact', 1), '{}\n');
+  for (const literal of ['`<CONTEXT_SUMMARY>`', '「<CONTEXT_SUMMARY>」', '"<CONTEXT_SUMMARY>"', '> <CONTEXT_SUMMARY>',
+    '~~~\n<CONTEXT_SUMMARY>\n~~~', '</CONTEXT_SUMMARY>']) {
+    assert.strictEqual(replay(literal, 'COMPACT', 0), '{}\n', literal);
+  }
+  assert.deepStrictEqual(snapshotTree(oldArtifact2), before);
 
   // (c) New conversation: SessionStart writes marker, subsequent PreInvocation emits only route
   const brainParent = path.join(home, '.gemini/antigravity/brain');
@@ -672,7 +854,7 @@ test('Antigravity PreInvocation lazily backfills session context once for pre-ex
       conversationId: convId,
       artifactDirectoryPath: artDir,
       workspacePaths: [project],
-      lastUserInput: '继续',
+      source: 'compact', lastUserInput: '<CONTEXT_SUMMARY>提交</CONTEXT_SUMMARY>',
       invocationNum: 0,
     });
     assert.strictEqual(rejected.status, 0, rejected.stderr);
@@ -680,6 +862,20 @@ test('Antigravity PreInvocation lazily backfills session context once for pre-ex
     assert(!fs.existsSync(path.join(artDir, 'scratch', '.dw-session-state.json')), convId);
   }
   assert(!fs.existsSync(path.join(symlinkTarget, '.dw-session-state.json')));
+  const linked = path.join(symlinkTarget, '.dw-session-state.json');
+  fs.writeFileSync(linked, 'sentinel');
+  const blocked = runAgyHook('skill-router.js', { ...oldPayload2, conversationId: 'conv-symlink-1',
+    artifactDirectoryPath: symlinkedArtifact, lastUserInput: '继续' });
+  assert.strictEqual(blocked.status, 0, blocked.stderr);
+  assert.strictEqual(blocked.stdout, '{}\n');
+  assert.strictEqual(fs.readFileSync(linked, 'utf8'), 'sentinel');
+  const blockedRoutable = runAgyHook('skill-router.js', { ...oldPayload2, conversationId: 'conv-symlink-1',
+    artifactDirectoryPath: symlinkedArtifact, lastUserInput: '<CONTEXT_SUMMARY>提交</CONTEXT_SUMMARY>\n请修复这个 bug' });
+  assert.strictEqual(blockedRoutable.status, 0, blockedRoutable.stderr);
+  const blockedRoutableSteps = JSON.parse(blockedRoutable.stdout).injectSteps.map(s => s.systemMessage.systemMessage);
+  assert.strictEqual(blockedRoutableSteps.length, 1);
+  assert(blockedRoutableSteps[0].startsWith('<dw-route id="repair">'));
+  assert.strictEqual(fs.readFileSync(linked, 'utf8'), 'sentinel');
 });
 
 (async () => {
