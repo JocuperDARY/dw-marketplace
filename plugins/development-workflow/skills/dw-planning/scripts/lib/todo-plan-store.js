@@ -86,8 +86,9 @@ function assertSafeValue(value, fieldPath = 'input', seen = new WeakSet()) {
   const type = typeof value;
   if (type === 'string') {
     if (CONTROL_CHAR_PATTERN.test(value)) {
+      const planField = /^(?:plan|options)\.(?:globalConstraints|closingChecks)(?:\.|\[|$)/.test(fieldPath);
       throw new TodoPlanError(
-        'INVALID_ARGUMENT',
+        planField ? 'INVALID_SCHEMA' : 'INVALID_ARGUMENT',
         `Control characters are not allowed in ${fieldPath}`,
         { field: fieldPath }
       );
@@ -150,12 +151,19 @@ function assertValidId(id, label = 'id') {
   return id;
 }
 
+function trimPlanText(value) {
+  // Preserve outer indentation when code fences are present so indented blocks stay distinct.
+  return /`{3}|~{3}/.test(value) ? value : value.trim();
+}
+
 function normalizeNonEmptyString(val, label, errorCode = 'INVALID_ARGUMENT') {
   if (typeof val !== 'string') {
     throw new TodoPlanError(errorCode, `${label} is required`, { field: label });
   }
   assertSafeValue(val, label);
-  const trimmed = val.trim();
+  const trimmed = (label === 'reason' || label === 'title' || label.startsWith('globalConstraints') || label.endsWith('.title'))
+    ? trimPlanText(val)
+    : val.trim();
   if (!trimmed) {
     throw new TodoPlanError(errorCode, `${label} must be a non-empty string`, { field: label });
   }
@@ -168,7 +176,7 @@ function normalizeOptionalText(val, label = 'text') {
     throw new TodoPlanError('INVALID_ARGUMENT', `${label} must be a string`, { field: label });
   }
   assertSafeValue(val, label);
-  return val.trim();
+  return trimPlanText(val);
 }
 
 function normalizeNullableString(val, label = 'value') {
@@ -177,7 +185,7 @@ function normalizeNullableString(val, label = 'value') {
     throw new TodoPlanError('INVALID_ARGUMENT', `${label} must be a string or null`, { field: label });
   }
   assertSafeValue(val, label);
-  const trimmed = val.trim();
+  const trimmed = label === 'note' || label === 'statusReason' ? trimPlanText(val) : val.trim();
   return trimmed === '' ? null : trimmed;
 }
 
@@ -770,14 +778,27 @@ function readPublishedPlan(planPath) {
 }
 
 function derivePhaseStatus(phase) {
-  const tasks = phase && Array.isArray(phase.tasks) ? phase.tasks : [];
+  const tasks = hasOwn(phase, 'tasks') && Array.isArray(phase.tasks) ? phase.tasks : [];
   if (tasks.length === 0) return 'empty';
-  if (tasks.every((t) => t.status === 'completed')) return 'completed';
-  if (tasks.some((t) => t.status === 'error')) return 'error';
-  if (tasks.some((t) => t.status === 'impossible')) return 'impossible';
-  const hasInProgress = tasks.some((t) => t.status === 'in_progress');
-  const hasCompleted = tasks.some((t) => t.status === 'completed');
-  const hasPending = tasks.some((t) => t.status === 'pending');
+  let allCompleted = true;
+  let hasError = false;
+  let hasImpossible = false;
+  let hasInProgress = false;
+  let hasCompleted = false;
+  let hasPending = false;
+  for (let i = 0; i < tasks.length; i += 1) {
+    const task = hasOwn(tasks, i) ? tasks[i] : undefined;
+    const status = task && typeof task === 'object' && hasOwn(task, 'status') ? task.status : undefined;
+    if (status !== 'completed') allCompleted = false;
+    if (status === 'error') hasError = true;
+    else if (status === 'impossible') hasImpossible = true;
+    else if (status === 'in_progress') hasInProgress = true;
+    else if (status === 'completed') hasCompleted = true;
+    else if (status === 'pending') hasPending = true;
+  }
+  if (allCompleted) return 'completed';
+  if (hasError) return 'error';
+  if (hasImpossible) return 'impossible';
   if (hasInProgress || (hasCompleted && hasPending)) return 'in_progress';
   return 'pending';
 }
@@ -823,6 +844,126 @@ function detectCycle(nodes, getDeps, kind) {
   }
 }
 
+function detectCrossLevelCycle(phases) {
+  const combinedNodes = [];
+  const combinedDeps = new Map();
+  for (let i = 0; i < phases.length; i += 1) {
+    const phase = phases[i];
+    combinedNodes.push(phase);
+    const phaseDeps = [];
+    for (let d = 0; d < phase.dependsOn.length; d += 1) {
+      phaseDeps.push(phase.dependsOn[d]);
+    }
+    for (let j = 0; j < phase.tasks.length; j += 1) {
+      const task = phase.tasks[j];
+      phaseDeps.push(task.id);
+      combinedNodes.push(task);
+      const taskDeps = [];
+      for (let td = 0; td < task.dependsOn.length; td += 1) {
+        taskDeps.push(task.dependsOn[td]);
+      }
+      for (let pd = 0; pd < phase.dependsOn.length; pd += 1) {
+        taskDeps.push(phase.dependsOn[pd]);
+      }
+      combinedDeps.set(task.id, taskDeps);
+    }
+    combinedDeps.set(phase.id, phaseDeps);
+  }
+  detectCycle(combinedNodes, (id) => combinedDeps.get(id) || [], 'phase-task graph');
+}
+
+function assertClosedFences(text, field) {
+  if (typeof text !== 'string' || !/`{3}|~{3}/.test(text)) return;
+  let opening = null;
+  for (const line of text.split(/\r\n?|\n/)) {
+    const match = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+    if (!match) continue;
+    const marker = match[1];
+    const tail = line.slice(match[0].length);
+    if (opening) {
+      if (marker[0] === opening[0] && marker.length >= opening.length && /^[ \t]*$/.test(tail)) {
+        opening = null;
+      }
+    } else if (marker[0] === '~' || !tail.includes('`')) {
+      opening = marker;
+    }
+  }
+  if (opening) {
+    throw new TodoPlanError('INVALID_SCHEMA', `Unclosed code fence in ${field}`, { field });
+  }
+}
+
+const ALLOWED_CLOSING_CHECK_KEYS = new Set(['id', 'title', 'status', 'statusReason']);
+
+function validatePlanConditions(plan, usedIds, { mutate = true } = {}) {
+  if (hasOwn(plan, 'globalConstraints')) {
+    const globalConstraints = plan.globalConstraints;
+    if (!Array.isArray(globalConstraints) || globalConstraints.length === 0) {
+      throw new TodoPlanError('INVALID_SCHEMA', 'globalConstraints must be a non-empty array');
+    }
+    for (let i = 0; i < globalConstraints.length; i += 1) {
+      const field = `globalConstraints[${i}]`;
+      if (!hasOwn(globalConstraints, i)) {
+        throw new TodoPlanError('INVALID_SCHEMA', `${field} must be a non-empty string`);
+      }
+      const normalized = normalizeNonEmptyString(globalConstraints[i], field, 'INVALID_SCHEMA');
+      assertClosedFences(normalized, field);
+      if (mutate && globalConstraints[i] !== normalized) {
+        globalConstraints[i] = normalized;
+      }
+    }
+  }
+  if (!hasOwn(plan, 'closingChecks') || plan.closingChecks === undefined) return;
+  const closingChecks = plan.closingChecks;
+  if (!Array.isArray(closingChecks)) {
+    throw new TodoPlanError('INVALID_SCHEMA', 'closingChecks must be an array');
+  }
+  for (let i = 0; i < closingChecks.length; i += 1) {
+    const field = `closingChecks[${i}]`;
+    if (!hasOwn(closingChecks, i)) {
+      throw new TodoPlanError('INVALID_SCHEMA', `${field} must be an object`);
+    }
+    const check = closingChecks[i];
+    if (!check || typeof check !== 'object' || Array.isArray(check)) {
+      throw new TodoPlanError('INVALID_SCHEMA', `${field} must be an object`);
+    }
+    for (const key of Object.keys(check)) {
+      if (!ALLOWED_CLOSING_CHECK_KEYS.has(key)) {
+        throw new TodoPlanError('INVALID_SCHEMA', `Unknown property "${key}" on ${field}`, { field, key });
+      }
+    }
+    const id = hasOwn(check, 'id') ? check.id : undefined;
+    const title = hasOwn(check, 'title') ? check.title : undefined;
+    const status = hasOwn(check, 'status') ? check.status : undefined;
+    const statusReason = hasOwn(check, 'statusReason') ? check.statusReason : undefined;
+    if (typeof id !== 'string' || !ID_PATTERN.test(id)) {
+      throw new TodoPlanError('INVALID_SCHEMA', `Invalid ${field}.id`);
+    }
+    if (usedIds.has(id)) {
+      throw new TodoPlanError('DUPLICATE_ID', `Duplicate closing check ID "${id}"`, { id });
+    }
+    usedIds.add(id);
+    const normalizedTitle = normalizeNonEmptyString(title, `${field}.title`, 'INVALID_SCHEMA');
+    assertClosedFences(normalizedTitle, `${field}.title`);
+    if (mutate && check.title !== normalizedTitle) {
+      check.title = normalizedTitle;
+    }
+    if (!VALID_STATUSES.includes(status)) {
+      throw new TodoPlanError('INVALID_SCHEMA', `Invalid ${field}.status`);
+    }
+    if (status === 'error' || status === 'impossible') {
+      if (typeof statusReason !== 'string' || !statusReason.trim()) {
+        throw new TodoPlanError('REASON_REQUIRED', `${field} requires a non-empty statusReason`);
+      }
+    } else if (statusReason !== undefined && statusReason !== null && typeof statusReason !== 'string') {
+      throw new TodoPlanError('INVALID_SCHEMA', `${field}.statusReason must be a string or null`);
+    }
+    if (typeof statusReason === 'string') {
+      assertClosedFences(statusReason, `${field}.statusReason`);
+    }
+  }
+}
+
 function validatePlan(plan) {
   if (!plan || typeof plan !== 'object' || Array.isArray(plan)) {
     throw new TodoPlanError('INVALID_SCHEMA', 'Plan must be a JSON object');
@@ -846,9 +987,11 @@ function validatePlan(plan) {
 
   assertValidId(plan.planId, 'planId');
   normalizeNonEmptyString(plan.title, 'title', 'INVALID_SCHEMA');
+  assertClosedFences(plan.title, 'plan.title');
   if (typeof plan.goal !== 'string') {
     throw new TodoPlanError('INVALID_SCHEMA', 'plan.goal must be a string');
   }
+  assertClosedFences(plan.goal, 'plan.goal');
   if (!Number.isInteger(plan.revision) || plan.revision < 1) {
     throw new TodoPlanError('INVALID_SCHEMA', 'plan.revision must be a positive integer');
   }
@@ -961,9 +1104,11 @@ function validatePlan(plan) {
     activePhaseMap.set(phase.id, phase);
 
     normalizeNonEmptyString(phase.title, `phases[${i}].title`, 'INVALID_SCHEMA');
+    assertClosedFences(phase.title, `phases[${i}].title`);
     if (typeof phase.goal !== 'string') {
       throw new TodoPlanError('INVALID_SCHEMA', `phases[${i}].goal must be a string`);
     }
+    assertClosedFences(phase.goal, `phases[${i}].goal`);
     if (!Array.isArray(phase.dependsOn)) {
       throw new TodoPlanError('INVALID_SCHEMA', `phases[${i}].dependsOn must be an array`);
     }
@@ -993,6 +1138,7 @@ function validatePlan(plan) {
       allActiveTasks.push(task);
 
       normalizeNonEmptyString(task.title, `task ${task.id}.title`, 'INVALID_SCHEMA');
+      assertClosedFences(task.title, `task ${task.id}.title`);
       if (typeof task.acceptance !== 'string') {
         throw new TodoPlanError('INVALID_SCHEMA', `task ${task.id}.acceptance must be a string`);
       }
@@ -1028,8 +1174,14 @@ function validatePlan(plan) {
       if (task.note !== null && typeof task.note !== 'string') {
         throw new TodoPlanError('INVALID_SCHEMA', `task ${task.id}.note must be string or null`);
       }
+      for (const key of ['acceptance', 'note', 'statusReason']) {
+        assertClosedFences(task[key], `task ${task.id}.${key}`);
+      }
       if (!Array.isArray(task.evidence) || task.evidence.some((e) => typeof e !== 'string')) {
         throw new TodoPlanError('INVALID_SCHEMA', `task ${task.id}.evidence must be an array of strings`);
+      }
+      for (let k = 0; k < task.evidence.length; k += 1) {
+        assertClosedFences(task.evidence[k], `task ${task.id}.evidence[${k}]`);
       }
       if (typeof task.origin !== 'string' || !task.origin.trim()) {
         throw new TodoPlanError('INVALID_SCHEMA', `task ${task.id}.origin must be a non-empty string`);
@@ -1038,6 +1190,8 @@ function validatePlan(plan) {
 
     phase.status = derivePhaseStatus(phase);
   }
+
+  validatePlanConditions(plan, globalSeenIds);
 
   // Validate Phase DAG
   for (let i = 0; i < plan.phases.length; i += 1) {
@@ -1070,6 +1224,7 @@ function validatePlan(plan) {
     }
   }
   detectCycle(allActiveTasks, (id) => activeTaskMap.get(id).dependsOn, 'task');
+  detectCrossLevelCycle(plan.phases);
 
   return plan;
 }
@@ -1116,10 +1271,18 @@ function getSummary(plan) {
       emptyPhases.push({ id: phase.id, title: phase.title });
     }
 
-    const phaseDepsCompleted = phase.dependsOn.every((depId) => {
-      const entry = phaseMap.get(depId);
-      return entry && entry.status === 'completed';
-    });
+    let phaseDepsCompleted = true;
+    for (let d = 0; d < phase.dependsOn.length; d += 1) {
+      if (!hasOwn(phase.dependsOn, d)) {
+        phaseDepsCompleted = false;
+        break;
+      }
+      const entry = phaseMap.get(phase.dependsOn[d]);
+      if (!entry || entry.status !== 'completed') {
+        phaseDepsCompleted = false;
+        break;
+      }
+    }
 
     for (let j = 0; j < phase.tasks.length; j += 1) {
       const task = phase.tasks[j];
@@ -1145,10 +1308,18 @@ function getSummary(plan) {
       } else if (task.status === 'pending') {
         pending += 1;
         pPending += 1;
-        const taskDepsCompleted = task.dependsOn.every((depId) => {
-          const entry = taskMap.get(depId);
-          return entry && entry.task.status === 'completed';
-        });
+        let taskDepsCompleted = true;
+        for (let d = 0; d < task.dependsOn.length; d += 1) {
+          if (!hasOwn(task.dependsOn, d)) {
+            taskDepsCompleted = false;
+            break;
+          }
+          const entry = taskMap.get(task.dependsOn[d]);
+          if (!entry || entry.task.status !== 'completed') {
+            taskDepsCompleted = false;
+            break;
+          }
+        }
         if (phaseDepsCompleted && taskDepsCompleted) {
           readyTasks.push({
             id: task.id,
@@ -1167,7 +1338,7 @@ function getSummary(plan) {
           status: task.status,
           statusReason: task.statusReason,
           owner: task.owner,
-          evidence: [...task.evidence],
+          evidence: hasOwn(task, 'evidence') && Array.isArray(task.evidence) ? [...task.evidence] : [],
         });
       } else if (task.status === 'error') {
         errorCount += 1;
@@ -1179,7 +1350,7 @@ function getSummary(plan) {
           status: task.status,
           statusReason: task.statusReason,
           owner: task.owner,
-          evidence: [...task.evidence],
+          evidence: hasOwn(task, 'evidence') && Array.isArray(task.evidence) ? [...task.evidence] : [],
         });
       }
     }
@@ -1324,13 +1495,44 @@ function getSummary(plan) {
 
   const unfinished = pending + inProgress;
   const completionRate = totalTasks === 0 ? 0 : Number((completed / totalTasks).toFixed(4));
+  let checksComplete = true;
+  let summaryClosingChecks;
+  if (hasOwn(plan, 'closingChecks') && plan.closingChecks !== undefined) {
+    if (!Array.isArray(plan.closingChecks)) {
+      checksComplete = false;
+    } else {
+      summaryClosingChecks = [];
+      for (let i = 0; i < plan.closingChecks.length; i += 1) {
+        if (!hasOwn(plan.closingChecks, i)) {
+          checksComplete = false;
+          continue;
+        }
+        const item = plan.closingChecks[i];
+        if (!item || typeof item !== 'object' || Array.isArray(item) || !hasOwn(item, 'status') || item.status !== 'completed') {
+          checksComplete = false;
+        }
+        if (item && typeof item === 'object' && !Array.isArray(item)) {
+          summaryClosingChecks.push({ ...item });
+        }
+      }
+    }
+  }
+  let summaryGlobalConstraints;
+  if (hasOwn(plan, 'globalConstraints') && Array.isArray(plan.globalConstraints)) {
+    summaryGlobalConstraints = [];
+    for (let i = 0; i < plan.globalConstraints.length; i += 1) {
+      if (hasOwn(plan.globalConstraints, i)) {
+        summaryGlobalConstraints.push(plan.globalConstraints[i]);
+      }
+    }
+  }
 
   let isComplete = false;
   let completeGateCode = 'PLAN_INCOMPLETE';
   if (totalTasks === 0 || emptyPhases.length > 0) {
     isComplete = false;
     completeGateCode = 'PLAN_EMPTY';
-  } else if (completed === totalTasks) {
+  } else if (completed === totalTasks && checksComplete) {
     isComplete = true;
     completeGateCode = 'PLAN_COMPLETE';
   }
@@ -1339,6 +1541,8 @@ function getSummary(plan) {
     planId: plan.planId,
     title: plan.title,
     goal: plan.goal,
+    ...(summaryGlobalConstraints && { globalConstraints: summaryGlobalConstraints }),
+    ...(summaryClosingChecks && { closingChecks: summaryClosingChecks }),
     revision: plan.revision,
     updatedAt: plan.updatedAt,
     counts: {
@@ -1351,7 +1555,7 @@ function getSummary(plan) {
       inProgress,
       impossible,
       error: errorCount,
-      archived: plan.archived.length,
+      archived: Array.isArray(plan.archived) ? plan.archived.length : 0,
       completionRate,
     },
     isComplete,
@@ -1367,6 +1571,216 @@ function getSummary(plan) {
 }
 
 function checkComplete(plan) {
+  if (!plan || typeof plan !== 'object' || Array.isArray(plan)) {
+    throw new TodoPlanError('INVALID_SCHEMA', 'Plan must be a JSON object');
+  }
+  assertSafeValue(plan, 'plan');
+  if (hasOwn(plan, 'title') && plan.title !== undefined) {
+    normalizeNonEmptyString(plan.title, 'title', 'INVALID_SCHEMA');
+    assertClosedFences(plan.title, 'plan.title');
+  }
+  if (hasOwn(plan, 'goal') && plan.goal !== undefined) {
+    if (typeof plan.goal !== 'string') {
+      throw new TodoPlanError('INVALID_SCHEMA', 'plan.goal must be a string');
+    }
+    assertClosedFences(plan.goal, 'plan.goal');
+  }
+  if (!hasOwn(plan, 'phases') || !Array.isArray(plan.phases)) {
+    throw new TodoPlanError('INVALID_SCHEMA', 'plan.phases must be an array');
+  }
+  if (hasOwn(plan, 'archived') && plan.archived !== undefined && !Array.isArray(plan.archived)) {
+    throw new TodoPlanError('INVALID_SCHEMA', 'plan.archived must be an array');
+  }
+  const usedIds = new Set();
+  const activePhaseMap = new Map();
+  const activeTaskMap = new Map();
+  const allActiveTasks = [];
+
+  if (hasOwn(plan, 'archived') && Array.isArray(plan.archived)) {
+    for (let i = 0; i < plan.archived.length; i += 1) {
+      if (!hasOwn(plan.archived, i)) {
+        throw new TodoPlanError('INVALID_SCHEMA', `archived[${i}] must be an object`);
+      }
+      const a = plan.archived[i];
+      if (!a || typeof a !== 'object' || Array.isArray(a)) {
+        throw new TodoPlanError('INVALID_SCHEMA', `archived[${i}] must be an object`);
+      }
+      if (!hasOwn(a, 'id') || typeof a.id !== 'string' || !ID_PATTERN.test(a.id)) {
+        throw new TodoPlanError('INVALID_SCHEMA', `Invalid archived[${i}].id`);
+      }
+      if (usedIds.has(a.id)) {
+        throw new TodoPlanError('DUPLICATE_ID', `Duplicate ID "${a.id}" found in archived`, { id: a.id });
+      }
+      usedIds.add(a.id);
+      if (hasOwn(a, 'tasks') && a.tasks !== undefined && !Array.isArray(a.tasks)) {
+        throw new TodoPlanError('INVALID_SCHEMA', `archived[${i}].tasks must be an array`);
+      }
+      if (hasOwn(a, 'tasks') && Array.isArray(a.tasks)) {
+        for (let j = 0; j < a.tasks.length; j += 1) {
+          if (!hasOwn(a.tasks, j)) {
+            throw new TodoPlanError('INVALID_SCHEMA', `archived[${i}].tasks[${j}] must be an object`);
+          }
+          const at = a.tasks[j];
+          if (!at || typeof at !== 'object' || Array.isArray(at)) {
+            throw new TodoPlanError('INVALID_SCHEMA', `archived[${i}].tasks[${j}] must be an object`);
+          }
+          if (hasOwn(at, 'id') && typeof at.id === 'string') {
+            if (!ID_PATTERN.test(at.id)) {
+              throw new TodoPlanError('INVALID_SCHEMA', `Invalid archived[${i}].tasks[${j}].id`);
+            }
+            if (usedIds.has(at.id)) {
+              throw new TodoPlanError('DUPLICATE_ID', `Duplicate ID "${at.id}" found in archived phase`, { id: at.id });
+            }
+            usedIds.add(at.id);
+          }
+        }
+      }
+    }
+  }
+
+  for (let i = 0; i < plan.phases.length; i += 1) {
+    if (!hasOwn(plan.phases, i)) {
+      throw new TodoPlanError('INVALID_SCHEMA', `phases[${i}] must be an object`);
+    }
+    const p = plan.phases[i];
+    if (!p || typeof p !== 'object' || Array.isArray(p)) {
+      throw new TodoPlanError('INVALID_SCHEMA', `phases[${i}] must be an object`);
+    }
+    if (!hasOwn(p, 'id') || typeof p.id !== 'string' || !ID_PATTERN.test(p.id)) {
+      throw new TodoPlanError('INVALID_SCHEMA', `Invalid phases[${i}].id`);
+    }
+    if (usedIds.has(p.id)) {
+      throw new TodoPlanError('DUPLICATE_ID', `Duplicate ID "${p.id}" across plan`, { id: p.id });
+    }
+    usedIds.add(p.id);
+    activePhaseMap.set(p.id, p);
+    if (hasOwn(p, 'title') && p.title !== undefined) {
+      normalizeNonEmptyString(p.title, `phases[${i}].title`, 'INVALID_SCHEMA');
+      assertClosedFences(p.title, `phases[${i}].title`);
+    }
+    if (hasOwn(p, 'goal') && p.goal !== undefined) {
+      if (typeof p.goal !== 'string') {
+        throw new TodoPlanError('INVALID_SCHEMA', `phases[${i}].goal must be a string`);
+      }
+      assertClosedFences(p.goal, `phases[${i}].goal`);
+    }
+    if (!hasOwn(p, 'dependsOn') || !Array.isArray(p.dependsOn)) {
+      throw new TodoPlanError('INVALID_SCHEMA', `phases[${i}].dependsOn must be an array`);
+    }
+    for (let d = 0; d < p.dependsOn.length; d += 1) {
+      if (!hasOwn(p.dependsOn, d) || typeof p.dependsOn[d] !== 'string') {
+        throw new TodoPlanError('INVALID_SCHEMA', `phases[${i}].dependsOn[${d}] must be a string`);
+      }
+    }
+    if (!hasOwn(p, 'tasks') || !Array.isArray(p.tasks)) {
+      throw new TodoPlanError('INVALID_SCHEMA', `phases[${i}].tasks must be an array`);
+    }
+    for (let j = 0; j < p.tasks.length; j += 1) {
+      if (!hasOwn(p.tasks, j)) {
+        throw new TodoPlanError('INVALID_SCHEMA', `phases[${i}].tasks[${j}] must be an object`);
+      }
+      const task = p.tasks[j];
+      if (!task || typeof task !== 'object' || Array.isArray(task)) {
+        throw new TodoPlanError('INVALID_SCHEMA', `phases[${i}].tasks[${j}] must be an object`);
+      }
+      if (!hasOwn(task, 'id') || typeof task.id !== 'string' || !ID_PATTERN.test(task.id)) {
+        throw new TodoPlanError('INVALID_SCHEMA', `Invalid phases[${i}].tasks[${j}].id`);
+      }
+      if (usedIds.has(task.id)) {
+        throw new TodoPlanError('DUPLICATE_ID', `Duplicate ID "${task.id}" across plan`, { id: task.id });
+      }
+      usedIds.add(task.id);
+      activeTaskMap.set(task.id, task);
+      allActiveTasks.push(task);
+
+      if (hasOwn(task, 'title') && task.title !== undefined) {
+        normalizeNonEmptyString(task.title, `task ${task.id}.title`, 'INVALID_SCHEMA');
+        assertClosedFences(task.title, `task ${task.id}.title`);
+      }
+      if (hasOwn(task, 'acceptance') && task.acceptance !== undefined) {
+        if (typeof task.acceptance !== 'string') {
+          throw new TodoPlanError('INVALID_SCHEMA', `task ${task.id}.acceptance must be a string`);
+        }
+        assertClosedFences(task.acceptance, `task ${task.id}.acceptance`);
+      }
+      if (hasOwn(task, 'note') && task.note !== undefined && task.note !== null) {
+        if (typeof task.note !== 'string') {
+          throw new TodoPlanError('INVALID_SCHEMA', `task ${task.id}.note must be string or null`);
+        }
+        assertClosedFences(task.note, `task ${task.id}.note`);
+      }
+      if (!hasOwn(task, 'status') || !VALID_STATUSES.includes(task.status)) {
+        throw new TodoPlanError('INVALID_SCHEMA', `Invalid status on task ${task.id}`);
+      }
+      const statusReason = hasOwn(task, 'statusReason') ? task.statusReason : undefined;
+      if (task.status === 'impossible' || task.status === 'error') {
+        if (typeof statusReason !== 'string' || !statusReason.trim()) {
+          throw new TodoPlanError(
+            'REASON_REQUIRED',
+            `Task ${task.id} with status "${task.status}" requires a non-empty statusReason`,
+            { taskId: task.id, status: task.status }
+          );
+        }
+      } else if (statusReason !== undefined && statusReason !== null && typeof statusReason !== 'string') {
+        throw new TodoPlanError('INVALID_SCHEMA', `task ${task.id}.statusReason must be string or null`);
+      }
+      if (typeof statusReason === 'string') {
+        assertClosedFences(statusReason, `task ${task.id}.statusReason`);
+      }
+      if (!hasOwn(task, 'dependsOn') || !Array.isArray(task.dependsOn)) {
+        throw new TodoPlanError('INVALID_SCHEMA', `task ${task.id}.dependsOn must be an array`);
+      }
+      for (let d = 0; d < task.dependsOn.length; d += 1) {
+        if (!hasOwn(task.dependsOn, d) || typeof task.dependsOn[d] !== 'string') {
+          throw new TodoPlanError('INVALID_SCHEMA', `task ${task.id}.dependsOn[${d}] must be a string`);
+        }
+      }
+      if (hasOwn(task, 'evidence') && task.evidence !== undefined) {
+        if (!Array.isArray(task.evidence)) {
+          throw new TodoPlanError('INVALID_SCHEMA', `task ${task.id}.evidence must be an array`);
+        }
+        for (let k = 0; k < task.evidence.length; k += 1) {
+          if (!hasOwn(task.evidence, k) || typeof task.evidence[k] !== 'string' || !task.evidence[k].trim()) {
+            throw new TodoPlanError('INVALID_SCHEMA', `task ${task.id}.evidence[${k}] must be a non-empty string`);
+          }
+          assertClosedFences(task.evidence[k], `task ${task.id}.evidence[${k}]`);
+        }
+      }
+    }
+  }
+  validatePlanConditions(plan, usedIds, { mutate: false });
+
+  for (let i = 0; i < plan.phases.length; i += 1) {
+    const phase = plan.phases[i];
+    for (let j = 0; j < phase.dependsOn.length; j += 1) {
+      const depId = phase.dependsOn[j];
+      if (!activePhaseMap.has(depId)) {
+        throw new TodoPlanError(
+          'DEPENDENCY_MISSING',
+          `Phase ${phase.id} depends on missing active phase "${depId}"`,
+          { kind: 'phase', phaseId: phase.id, missingId: depId }
+        );
+      }
+    }
+  }
+  detectCycle(plan.phases, (id) => activePhaseMap.get(id).dependsOn, 'phase');
+
+  for (let i = 0; i < allActiveTasks.length; i += 1) {
+    const task = allActiveTasks[i];
+    for (let j = 0; j < task.dependsOn.length; j += 1) {
+      const depId = task.dependsOn[j];
+      if (!activeTaskMap.has(depId)) {
+        throw new TodoPlanError(
+          'DEPENDENCY_MISSING',
+          `Task ${task.id} depends on missing active task "${depId}"`,
+          { kind: 'task', taskId: task.id, missingId: depId }
+        );
+      }
+    }
+  }
+  detectCycle(allActiveTasks, (id) => activeTaskMap.get(id).dependsOn, 'task');
+  detectCrossLevelCycle(plan.phases);
+
   const summary = getSummary(plan);
   if (summary.completeGateCode === 'PLAN_COMPLETE') {
     return { ok: true, exitCode: EXIT_CODES.PLAN_COMPLETE, code: 'PLAN_COMPLETE', summary };
@@ -1379,6 +1793,13 @@ function checkComplete(plan) {
 
 function collectAllUsedIds(plan) {
   const used = new Set();
+  if (Array.isArray(plan.closingChecks)) {
+    for (let i = 0; i < plan.closingChecks.length; i += 1) {
+      if (plan.closingChecks[i] && typeof plan.closingChecks[i].id === 'string') {
+        used.add(plan.closingChecks[i].id);
+      }
+    }
+  }
   for (let i = 0; i < plan.phases.length; i += 1) {
     const p = plan.phases[i];
     used.add(p.id);
@@ -2898,6 +3319,166 @@ function opSetTaskStatus(plan, opts, ctx) {
   return { mutated: true, extra: { task: deepClone(task), phaseId: phase.id }, historyEntry };
 }
 
+function opAddClosingCheck(plan, opts, ctx) {
+  assertCoordinatorOnly(ctx.role, 'add_closing_check');
+  const id = assertValidId(opts.id ?? opts.checkId, 'id');
+  const used = collectAllUsedIds(plan);
+  if (used.has(id)) {
+    throw new TodoPlanError('DUPLICATE_ID', `Closing check ID "${id}" already exists in plan or archive`, { id });
+  }
+  const title = normalizeNonEmptyString(opts.title, 'title', 'INVALID_SCHEMA');
+  const status = opts.status === undefined || opts.status === null || opts.status === '' ? 'pending' : opts.status;
+  if (typeof status !== 'string' || !VALID_STATUSES.includes(status)) {
+    throw new TodoPlanError('INVALID_ARGUMENT', `Invalid status "${status}". Valid statuses: ${VALID_STATUSES.join(', ')}`, {
+      status,
+    });
+  }
+  const statusReason = normalizeNullableString(opts.statusReason ?? opts.reason, 'statusReason');
+  if ((status === 'error' || status === 'impossible') && !statusReason) {
+    throw new TodoPlanError('REASON_REQUIRED', `Closing check "${id}" with status "${status}" requires statusReason`, {
+      id,
+      status,
+    });
+  }
+  const entry = {
+    id,
+    title,
+    status,
+    ...(status === 'error' || status === 'impossible'
+      ? { statusReason }
+      : (opts.statusReason !== undefined ? { statusReason } : {})),
+  };
+  if (!Array.isArray(plan.closingChecks)) {
+    plan.closingChecks = [];
+  }
+  plan.closingChecks.push(entry);
+  const reason = normalizeNullableString(opts.reason, 'reason');
+  const historyEntry = {
+    at: ctx.now,
+    action: 'add_closing_check',
+    checkId: id,
+    nextStatus: status,
+    actor: ctx.actor,
+    role: ctx.role,
+    reason,
+    summary: `Added closing check ${id}: ${title}`,
+  };
+  return { mutated: true, extra: { closingCheck: deepClone(entry) }, historyEntry };
+}
+
+function opSetClosingCheck(plan, opts, ctx) {
+  if (ctx.role === 'author') {
+    throw new TodoPlanError('ROLE_FORBIDDEN', 'Role "author" cannot modify closingChecks', {
+      role: ctx.role,
+      action: 'set_closing_check',
+    });
+  }
+  const id = normalizeNonEmptyString(opts.id ?? opts.checkId, 'id');
+  const checks = Array.isArray(plan.closingChecks) ? plan.closingChecks : [];
+  const check = checks.find((item) => item && item.id === id);
+  if (!check) {
+    throw new TodoPlanError('NOT_FOUND', `Closing check "${id}" not found`, { id });
+  }
+  if (opts.title !== undefined) {
+    assertCoordinatorOnly(ctx.role, 'set_closing_check_title');
+    check.title = normalizeNonEmptyString(opts.title, 'title', 'INVALID_SCHEMA');
+  }
+  const prevStatus = check.status;
+  const prevReason = check.statusReason;
+  const nextStatus = opts.status !== undefined && opts.status !== null && opts.status !== '' ? opts.status : check.status;
+  if (typeof nextStatus !== 'string' || !VALID_STATUSES.includes(nextStatus)) {
+    throw new TodoPlanError('INVALID_ARGUMENT', `Invalid status "${nextStatus}". Valid statuses: ${VALID_STATUSES.join(', ')}`, {
+      status: nextStatus,
+    });
+  }
+  const explicitStatusReason = opts.statusReason !== undefined ? normalizeNullableString(opts.statusReason, 'statusReason') : undefined;
+  const auditReason = normalizeNullableString(opts.reason, 'reason');
+  if (nextStatus === 'error' || nextStatus === 'impossible') {
+    const resolvedReason = explicitStatusReason !== undefined
+      ? explicitStatusReason
+      : (auditReason !== null ? auditReason : (typeof prevReason === 'string' && prevReason.trim() ? prevReason : null));
+    if (!resolvedReason) {
+      throw new TodoPlanError('REASON_REQUIRED', `Closing check "${id}" with status "${nextStatus}" requires statusReason`, {
+        id,
+        status: nextStatus,
+      });
+    }
+    check.statusReason = resolvedReason;
+  } else if (explicitStatusReason !== undefined) {
+    check.statusReason = explicitStatusReason;
+  } else if (prevStatus === 'error' || prevStatus === 'impossible') {
+    check.statusReason = null;
+  }
+  check.status = nextStatus;
+  const historyEntry = {
+    at: ctx.now,
+    action: 'set_closing_check',
+    checkId: id,
+    prevStatus,
+    nextStatus,
+    previousStatusReason: prevReason || undefined,
+    actor: ctx.actor,
+    role: ctx.role,
+    reason: auditReason,
+    summary: `Updated closing check ${id}: ${prevStatus} -> ${nextStatus}`,
+  };
+  return { mutated: true, extra: { closingCheck: deepClone(check) }, historyEntry };
+}
+
+function opSetGlobalConstraints(plan, opts, ctx) {
+  assertCoordinatorOnly(ctx.role, 'set_global_constraints');
+  if (opts.clear !== undefined && typeof opts.clear !== 'boolean') {
+    throw new TodoPlanError('INVALID_ARGUMENT', 'clear must be a boolean');
+  }
+  if (opts.clear === true && opts.globalConstraints !== undefined && opts.globalConstraints !== null) {
+    throw new TodoPlanError('INVALID_ARGUMENT', 'Cannot combine clear with globalConstraints');
+  }
+  const clearRequested = opts.clear === true || opts.globalConstraints === null;
+  let nextConstraints = null;
+  if (!clearRequested) {
+    if (!Array.isArray(opts.globalConstraints) || opts.globalConstraints.length === 0) {
+      throw new TodoPlanError(
+        'INVALID_ARGUMENT',
+        'set_global_constraints requires clear=true/null or a non-empty array of globalConstraints'
+      );
+    }
+    nextConstraints = [];
+    for (let i = 0; i < opts.globalConstraints.length; i += 1) {
+      if (!hasOwn(opts.globalConstraints, i)) {
+        throw new TodoPlanError('INVALID_ARGUMENT', `globalConstraints[${i}] must be a non-empty string`);
+      }
+      const normalized = normalizeNonEmptyString(
+        opts.globalConstraints[i],
+        `globalConstraints[${i}]`,
+        'INVALID_ARGUMENT'
+      );
+      assertClosedFences(normalized, `globalConstraints[${i}]`);
+      nextConstraints.push(normalized);
+    }
+  }
+  if (clearRequested) {
+    delete plan.globalConstraints;
+  } else {
+    plan.globalConstraints = nextConstraints;
+  }
+  const reason = normalizeNullableString(opts.reason, 'reason');
+  const historyEntry = {
+    at: ctx.now,
+    action: 'set_global_constraints',
+    actor: ctx.actor,
+    role: ctx.role,
+    reason,
+    summary: clearRequested
+      ? 'Cleared globalConstraints'
+      : `Updated globalConstraints (${nextConstraints.length})`,
+  };
+  return {
+    mutated: true,
+    extra: { globalConstraints: plan.globalConstraints ? [...plan.globalConstraints] : null },
+    historyEntry,
+  };
+}
+
 function dispatchPatchOp(plan, rawOp, defaults, ctx) {
   if (!rawOp || typeof rawOp !== 'object' || Array.isArray(rawOp)) {
     throw new TodoPlanError('INVALID_ARGUMENT', 'Each patch operation must be an object');
@@ -2926,6 +3507,9 @@ function dispatchPatchOp(plan, rawOp, defaults, ctx) {
     case 'mark_impossible': return opMarkImpossible(plan, opts, ctx);
     case 'mark_error': return opMarkError(plan, opts, ctx);
     case 'set_status': return opSetTaskStatus(plan, opts, ctx);
+    case 'add_closing_check': return opAddClosingCheck(plan, opts, ctx);
+    case 'set_closing_check': return opSetClosingCheck(plan, opts, ctx);
+    case 'set_global_constraints': return opSetGlobalConstraints(plan, opts, ctx);
     default:
       throw new TodoPlanError('INVALID_ARGUMENT', `Unknown patch operation "${opName}"`, { op: opName });
   }
@@ -3204,6 +3788,17 @@ function initPlan(options = {}) {
       recentRequests: [],
     };
 
+    if (options.globalConstraints !== undefined) {
+      plan.globalConstraints = Array.isArray(options.globalConstraints)
+        ? [...options.globalConstraints]
+        : options.globalConstraints;
+    }
+    if (options.closingChecks !== undefined) {
+      plan.closingChecks = Array.isArray(options.closingChecks)
+        ? deepClone(options.closingChecks)
+        : options.closingChecks;
+    }
+
     if (options.phases !== undefined) {
       if (!Array.isArray(options.phases)) {
         throw new TodoPlanError('INVALID_ARGUMENT', 'phases must be an array');
@@ -3422,6 +4017,18 @@ function setTaskStatus(options = {}) {
   return mutatePlan('set_status', options, (draft, ctx) => opSetTaskStatus(draft, options, ctx));
 }
 
+function addClosingCheck(options = {}) {
+  return mutatePlan('add_closing_check', options, (draft, ctx) => opAddClosingCheck(draft, options, ctx));
+}
+
+function setClosingCheck(options = {}) {
+  return mutatePlan('set_closing_check', options, (draft, ctx) => opSetClosingCheck(draft, options, ctx));
+}
+
+function setGlobalConstraints(options = {}) {
+  return mutatePlan('set_global_constraints', options, (draft, ctx) => opSetGlobalConstraints(draft, options, ctx));
+}
+
 function addPhase(options = {}) {
   return mutatePlan('add_phase', options, (draft, ctx) => opAddPhase(draft, options, ctx));
 }
@@ -3593,6 +4200,9 @@ module.exports = {
   markImpossible,
   markError,
   setTaskStatus,
+  addClosingCheck,
+  setClosingCheck,
+  setGlobalConstraints,
   addPhase,
   updatePhase,
   removePhase,

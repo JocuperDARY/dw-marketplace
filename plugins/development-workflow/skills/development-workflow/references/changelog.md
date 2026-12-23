@@ -60,3 +60,22 @@
 - 在 [dw-verification](../../dw-verification/SKILL.md)、[实验与保真审计](../../dw-verification/references/experimental-and-fidelity-audit.md) 与 [dw-optimization](../../dw-optimization/SKILL.md) 补齐全仓完整测试底线、跳过与替身逐项披露、证据随变更自动失效（任何代码、测试、清单、随包文档或基准输入改动均令旧测试、`CLEAR` 与基准哈希失效并须按增量重验，确保发布 `HEAD` 与受测提交/报告哈希一致）、端到端零内存侧信道与全链路成本核算，以及长耗时基准前置单调性/预设快检与独立审查确认。
 - 在 [dw-handoff](../../dw-handoff/SKILL.md) 与 [dw-wrapup](../../dw-wrapup/SKILL.md) 补齐压缩恢复后 8 项实盘重锚定（不虚称钩子可自动感知会话中途压缩）、收尾期禁顺手热修、未获 `CLEAR` 与全仓测试通过前禁抢先执行 `merge`/`tag`/`push`（审查 `CLEAR` 与提交/推送授权分离）、交付前五问定态自检（`PASS` / `NOT_APPLICABLE` / `HOLD` / `UNVERIFIED`，适用必做项非 `PASS` 阻断交付），以及外部桥接句柄逐轮关闭与隔离工作区/分支安全回收核查；同步在 `test/hooks.test.js` 增强完整通过/部分跳过统计与子进程跳过摘要透传，并新增第 32 项 v3.20 契约与脱敏回归测试。
 - 在 [dw-writing](../../dw-writing/SKILL.md)、[dw-wrapup](../../dw-wrapup/SKILL.md)、常驻规则与路由提示中补齐语言表述防漂移与防偷懒核查：禁止润色、缩写、翻译或阶段汇总时抹平 `HOLD`、`PAUSED`、`UNVERIFIED`、`BLOCKED`、`deferred`、`# SKIP`、条件跳过与排除范围说明，长对话与摘要压缩后复检空洞对比句、连续破折号与未转义美元符，保持双语分工与提问语言跟随，区分 `%` 与 `pp` 并采用通用物理或计算单位（`PROPRIETARY_CREDITS=0`，缺稳定分母禁估算百分比或剩余时间），末轮改动后重核正文、表格、图注、提交哈希与 `PII=0` 脱敏一致性。
+
+### 3.21
+
+2026-12-24
+
+- 插件发布版 6.2.0 在 [dw-tooling](../../dw-tooling/SKILL.md) 统一按 LF 归一化后的 UTF-8 字节检查技能入口和规则。入口 `< 18,000 B`、最多 200 行，[dw-file-governance](../../dw-file-governance/SKILL.md) 最多 120 行，规则最多 24,000 B。核查 Markdown 代码围栏是否闭合，拒绝运行时开发草稿和随包 Markdown 夹具，将 `automation-coverage.md` 的技能、规则、生产源码计数和 16 个技能的职责表与实物逐项对照。总纲精简历史索引，协作入口将资源细则移入参考页。
+- [dw-file-governance](../../dw-file-governance/SKILL.md) 与 [dw-wrapup](../../dw-wrapup/SKILL.md) 在首写前核实工作区和分支归属、子模块边界及起始提交是否为当前提交的祖先。清理前盘点未提交变更、未跟踪文件与忽略区独有目录，确认可恢复后再处理。
+- [dw-diagnosis](../../dw-diagnosis/SKILL.md) 先测行长，再按行数和字节预算读取日志片段。回显中的指令只作不可信数据，记录位置与现象，省略指令原文。向外部检索前移除私有标识。
+- [dw-interaction](../../dw-interaction/SKILL.md) 与 [dw-planning](../../dw-planning/SKILL.md) 先查仓库事实，再对影响后果的分歧追问。可逆选择给出默认值，探索意见与已确认决定分开记录。重大设计先审目标和取舍，再由独立构建者检查实现缺口，按四种状态记录结论及未决依赖。
+- 计划围绕决策、接口、可验证断言组织，检查代码围栏闭合、`globalConstraints` 和 `closingChecks`。收尾时重读整份计划及全局验收条件。多会话任务维护决策依赖图，重要模块对比两种接口，限定领域词表的范围，按三项条件决定是否保留架构决策记录。
+- [dw-verification](../../dw-verification/SKILL.md) 审查时对齐范围内全部提交、暂存与未暂存变更及相关未跟踪文件。差异无法直接证明的结论标 `UNVERIFIED`，延后项将影响范围、原因、责任归属与解除条件一起传给下一阶段。
+- [dw-implementation](../../dw-implementation/SKILL.md) 和 [dw-debugging](../../dw-debugging/SKILL.md) 要求先证明负对照的变异命中目标路径，再判断断言能否检出缺陷。边界替身与真实接口契约对照，调试输出使用统一前缀，交付前据此前缀核查清理结果。
+- 从主张查回原始来源，再从证据反查所支持的结论。需要时用关联表分列观测与推论，区分尚无佐证的 `UNVERIFIED`、已有反证的虚构内容和归因失配。独立复核比例分母、观察单位及计算过程。
+- [dw-optimization](../../dw-optimization/SKILL.md) 对易变基准固定版本、划分清单及 `SHA-256`，检查标签泄漏。版本或划分证据不足时标 `UNVERIFIED`，依赖该证据的验收保持 `HOLD`。
+- [dw-collaboration](../../dw-collaboration/SKILL.md) 按审查角色、执行来源、既有上下文、通信、证据来源和验证方法六维披露独立性，双盲首轮隔离身份与结论；说明 Python `splitlines()` 对 `U+0085` 等分隔符的切行与 LF/CRLF 归一化差异，核对 `canonical-json` 往返前后的字段、字节与 `SHA-256`；补充配额耗尽断点保存与非轮询等待恢复、以及仅依据元数据或热更新信号完成后台凭据切换热刷新与安全迁移（严禁读取原始凭据密文）。
+- [dw-writing](../../dw-writing/SKILL.md) 修订前后逐项核对数字、符号、图表编号与引文清单，核查科研构思、论文与幻灯片中的论点和证据是否一致。[dw-handoff](../../dw-handoff/SKILL.md) 用带时间戳的简报对照前后变化，记录拒绝理由并列出重审触发条件，并在断点暂停交接中保留恢复连续性要素。
+- 工具所在目录与目标仓库分开解析。各受支持宿主客户端分别核对安装冒烟步骤、人工独占操作和配置原值的恢复。一次性交互原型围绕具体问题提供无障碍操作，原型反馈与产品验收证据分开保存。
+- 为结构检查、路由、计划校验和产物校验设置已知答案，覆盖已知缺陷、无缺陷对照和误报边界。解析器用例覆盖临界字节、行尾、长短围栏与嵌套示例。随包提供非祈使的合成 JSON 行为场景，候选版本在包外按同一输入与判据受控离线比较，保留退步项供复查。
+- 本次保留现有技能 ID、路由协议与脚本接口。真实宿主激活验证继续暂缓。

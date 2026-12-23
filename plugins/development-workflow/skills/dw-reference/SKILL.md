@@ -54,6 +54,7 @@ description: "Use when 需要快速查阅开发流程的场景裁剪、规范入
 | 团队职责、依赖、消息与普通宿主能力适配 | [ordinary-collaboration](../dw-collaboration/references/ordinary-collaboration.md) |
 | 只读监控台的数据、接口与服务维护 | [readonly-dashboard](../dw-tooling/references/readonly-dashboard.md) |
 | 方案追问、反例测试、增量工作包与外部方法取舍 | [method-integration](references/method-integration.md) |
+| 有界领域词表、三条件架构决策、拒绝重审清单与已知答案基准 | [method-integration](references/method-integration.md#有界领域词表与三条件架构决策记录) |
 | 用户说明、平实中文、单位、脱敏与命名 | [dw-writing](../dw-writing/SKILL.md) |
 | 学术与科研论文、双语同步、模型架构与优化目标拆解 | [academic-and-scientific-papers](../dw-writing/references/academic-and-scientific-papers.md) |
 | 公式排版、图形布局与布线检查 | [diagram-and-chart-geometry](../dw-writing/references/diagram-and-chart-geometry.md) |

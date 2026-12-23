@@ -2110,6 +2110,123 @@ test('v3.20 anti-drift, blast-radius sweep, fidelity, and wrap-up gates stay ven
   });
 });
 
+test('v3.21 structural payload caps, hygiene checks, and release notes stay vendor-neutral and jargon-free', () => {
+  const skillText = file => fs.readFileSync(path.join(pluginRoot, 'skills', file), 'utf8').replace(/\r\n/g, '\n');
+  const hub = skillText('development-workflow/SKILL.md');
+  const changelog = skillText('development-workflow/references/changelog.md');
+  const hubV321Row = selectUniqueLine(hub, /^\| 3\.21 \| 2026-12-24 \|/, 'hub 3.21');
+  for (const version of ['3.0', '3.19', '3.20']) {
+    assert.strictEqual(hub.split('\n').filter(line => line.startsWith('| ' + version + ' |')).length, 1);
+  }
+  assert.doesNotMatch(hub, /^\|\s*3\.1[3-8]\s*\|/m);
+  for (let minor = 13; minor <= 18; minor++) {
+    assert(changelog.includes('| 3.' + minor + ' |') || changelog.includes('\n### 3.' + minor + '\n'));
+  }
+  const section = (text, heading, label) => selectBlock(text, heading, /^## /, label,
+    { allowEOF: true, requireBodyAfterStart: true });
+  const changelogV321 = selectBlock(changelog, /^### 3\.21$/, /^### /, 'changelog 3.21',
+    { allowEOF: true, requireBodyAfterStart: true });
+  const release = changelogV321.match(/^### 3\.21\n\n2026-12-24\n\n- 插件发布版 (\d+\.\d+\.\d+) /);
+  assert(release, 'dated changelog entry must identify the original plugin release');
+  const targets = [['hub 3.21', hubV321Row], ['changelog 3.21', changelogV321]];
+  if (isRepositoryCheckout) {
+    const readme = fs.readFileSync(path.join(repoRoot, 'README.md'), 'utf8');
+    const start = new RegExp('^\\*\\*development-workflow ' + release[1].replaceAll('.', '\\.') + '\\*\\*');
+    const end = /^\*\*[^\s*]+ \d+\.\d+\.\d+(?:\s*\/\s*[^\s*]+ \d+\.\d+\.\d+)*\*\*/;
+    const selectRelease = text => selectBlock(text, start, end, 'README 3.21', { requireBodyAfterStart: true });
+    const readmeV321Block = selectRelease(readme);
+    const header = readmeV321Block.split('\n')[0];
+    assert(header.endsWith('（方法论总纲 [development-workflow](./plugins/development-workflow/skills/development-workflow/SKILL.md) v3.21）：'));
+    assert.strictEqual(readmeV321Block.match(/^- /gm)?.length, 3);
+    assert(readmeV321Block.trimEnd().endsWith('本次保留现有技能 ID、路由协议与脚本接口。真实宿主激活验证继续暂缓。'));
+    for (const [, link] of readmeV321Block.matchAll(/\]\(([^)]+)\)/g)) {
+      assert(link.startsWith('./plugins/development-workflow/') && fs.existsSync(path.join(repoRoot, link)), link);
+    }
+    for (const eol of ['\n', '\r\n']) {
+      const adjacent = ['**development-workflow 99.0.1** v3.22 继承 v3.21', '**development-workflow 99.0.0** v3.21',
+        header, 'body', '**example 1.0.0 / sample 2.0.0**', 'other'].join(eol);
+      assert.strictEqual(selectRelease(adjacent), header + '\nbody');
+    }
+    targets.push(['README 3.21', readmeV321Block]);
+  } else {
+    skipTest('README 3.21 is outside the published plugin');
+  }
+  for (const [label, text] of targets.slice(1)) {
+    for (const term of ['globalConstraints', 'closingChecks', 'UNVERIFIED', '分母', '无缺陷', '标签泄漏',
+      '双盲', 'splitlines()', 'U+0085', 'canonical-json', 'SHA-256', '各受支持宿主客户端', '离线']) {
+      assert(text.includes(term), label + ' missing ' + term);
+    }
+  }
+
+  const collaboration = skillText('dw-collaboration/SKILL.md');
+  const prefix = collaboration.split('\n').slice(0, 51).join('\n') + '\n';
+  assert.strictEqual(require('node:crypto').createHash('sha256').update(prefix).digest('hex'),
+    '11a2d4c7e4c105ed16da836d2d5e931607be6b7320e52e9b8eb63e696c9f8522', 'preserve collaboration lines 1–51');
+  assert(Buffer.byteLength(collaboration) <= 17200);
+  assert(Buffer.byteLength(collaboration.replace(/\n/g, '\r\n')) < 17350);
+  const decisions = collaboration.match(/^```text\n([^`]+)\n```$/m);
+  assert(decisions);
+  const pressure = require('./fixtures/collaboration/pressure-scenarios.json');
+  assert.deepStrictEqual(decisions[1].trim().split(/\s+/), pressure.scenarios.map(item => item.expected));
+  assert.strictEqual(collaboration.match(/^> \*\*中文速览\*\*：/gm)?.length, 3);
+  const style = { checkPrivateTelemetry: true, checkBannedJargon: true, checkJargonAdjacent: true };
+  assertStyleGuardsClean([['dw-collaboration', collaboration]], style);
+
+  const tooling = skillText('dw-tooling/SKILL.md');
+  assert(Buffer.byteLength(tooling) < 10500);
+  const additions = section(tooling, /^## 维护技能与自动化检查$/, 'tooling maintenance')
+    .split('\n').filter(line => line.includes('v3.21'));
+  assert(additions.length >= 2 && additions.length <= 3);
+  const coverage = skillText('dw-tooling/references/automation-coverage.md');
+  const evidence = section(skillText('dw-collaboration/references/evidence-and-artifacts.md'),
+    /^## Review independence and evidence fidelity$/, 'review evidence');
+  const resources = section(skillText('dw-collaboration/references/resource-control.md'),
+    /^## Managed dispatch and recovery$/, 'managed resources');
+  const ordinaryRecoveryLine = selectUniqueLine(
+    skillText('dw-collaboration/references/ordinary-collaboration.md'),
+    /^(?:\d+\.|\-)\s+\*\*配额耗尽断点保存与后台凭据切换热迁移\*\*/,
+    'ordinary-collaboration v3.21 quota and credential continuity line',
+  );
+  for (const term of ['six', 'double-blind', 'splitlines()', 'U+0085', 'LF', 'CRLF', 'canonical-json', 'SHA-256']) {
+    assert(evidence.includes(term), 'missing evidence rule ' + term);
+  }
+  for (const term of ['ProcessPoolExecutor', 'ThreadPoolExecutor', 'atomic', 'shutdown', 'compare-and-swap', 'failure family']) {
+    assert(resources.includes(term), 'missing resource rule ' + term);
+  }
+  targets.push(['tooling 3.21', additions.join('\n')], ['review evidence', evidence], ['managed resources', resources],
+    ['ordinary recovery 3.21', ordinaryRecoveryLine],
+    ['tooling row', selectUniqueLine(coverage, /^\| dw-tooling \|/, 'tooling coverage')],
+    ['installation', section(coverage, /^## 工作目录与安装冒烟$/, 'installation checks')]);
+
+  const fixture = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures/collaboration/behavior-eval-scenarios.json'), 'utf8'));
+  assert.deepStrictEqual(Object.keys(fixture).sort(), ['data_policy', 'scenarios', 'schema', 'schema_version']);
+  assert.strictEqual(fixture.schema, 'BehaviorEvalScenarioSet1');
+  assert.strictEqual(fixture.schema_version, 1);
+  assert.strictEqual(fixture.data_policy, 'synthetic-only, declarative, offline');
+  assert(Array.isArray(fixture.scenarios) && fixture.scenarios.length > 0);
+  const ids = new Set();
+  const topics = new Map();
+  for (const item of fixture.scenarios) {
+    assert.deepStrictEqual(Object.keys(item).sort(), ['expected', 'facts', 'id', 'topic']);
+    assert.match(item.id, /^[a-z][a-z0-9-]+$/);
+    assert(!ids.has(item.id), item.id);
+    ids.add(item.id);
+    assert.match(item.topic, /^[a-z][a-z-]+$/);
+    assert(['PASS', 'HOLD', 'UNVERIFIED'].includes(item.expected));
+    assert(item.facts && !Array.isArray(item.facts) && Object.keys(item.facts).length > 0);
+    for (const [key, value] of Object.entries(item.facts)) {
+      assert.match(key, /^[a-z][a-zA-Z]+$/);
+      assert(value === null || typeof value === 'boolean', key);
+    }
+    if (!topics.has(item.topic)) topics.set(item.topic, new Set());
+    topics.get(item.topic).add(item.expected);
+  }
+  for (const [topic, outcomes] of topics) assert(outcomes.has('PASS') && outcomes.size > 1, topic);
+  // The four fixed envelope keys are checked above. Inspect all values, including nested field names.
+  targets.push(['behavior scenarios', JSON.stringify(Object.values(fixture))]);
+  assertStyleGuardsClean(targets, { ...style, checkGenericPrivateLeak: true });
+});
+
 test('hub organizes skills into four layers with bilingual policy and concise entrypoints', () => {
   const hub = fs.readFileSync(path.join(pluginRoot, 'skills', 'development-workflow', 'SKILL.md'), 'utf8');
   const reference = fs.readFileSync(path.join(pluginRoot, 'skills', 'dw-reference', 'SKILL.md'), 'utf8');
@@ -2160,8 +2277,11 @@ test('hub organizes skills into four layers with bilingual policy and concise en
     .map((entry) => entry.name);
   assert.strictEqual(skillDirs.length, 16, 'expected 16 canonical skill directories');
   for (const dir of skillDirs) {
-    if (dir === 'development-workflow') continue;
-    const lines = fs.readFileSync(path.join(pluginRoot, 'skills', dir, 'SKILL.md'), 'utf8').split(/\r?\n/).length;
+    const text = fs.readFileSync(path.join(pluginRoot, 'skills', dir, 'SKILL.md'), 'utf8').replace(/\r\n/g, '\n');
+    const bytes = Buffer.byteLength(text, 'utf8');
+    assert(bytes < 18000, `${dir}/SKILL.md exceeds 18000 LF bytes (${bytes})`);
+    assert(Buffer.byteLength(text.replace(/\n/g, '\r\n'), 'utf8') < 18000, `${dir}/SKILL.md exceeds 18000 CRLF bytes`);
+    const lines = text.split('\n').length;
     assert(lines <= 200, `${dir}/SKILL.md exceeds concise entrypoint threshold (${lines} > 200 lines)`);
     if (dir === 'dw-file-governance') {
       assert(lines <= 120, `dw-file-governance/SKILL.md exceeds 120 lines (${lines})`);
@@ -2318,6 +2438,7 @@ const retainedContractTests = new Set([
   'collaboration guidance defines vendor-neutral model tiers and team isolation',
   'v3.19 collaboration scheduling, composite seats, and cache-TTL diagnosis stay vendor-neutral and jargon-free',
   'v3.20 anti-drift, blast-radius sweep, fidelity, and wrap-up gates stay vendor-neutral, de-correlated, and jargon-free',
+  'v3.21 structural payload caps, hygiene checks, and release notes stay vendor-neutral and jargon-free',
   'hub organizes skills into four layers with bilingual policy and concise entrypoints',
   'check-updates defaults to remote checking and has explicit local-only opt-out',
   'task-utils does not export an automatic git commit helper',

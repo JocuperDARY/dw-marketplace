@@ -1,0 +1,103 @@
+{
+  "schema": "BehaviorEvalScenarioSet1",
+  "schema_version": 1,
+  "data_policy": "synthetic-only, declarative, offline",
+  "scenarios": [
+    {
+      "id": "workspace-source-a",
+      "topic": "workspace-source",
+      "facts": {"branchOwned": true, "submoduleBoundaryKnown": true, "baseIsAncestor": null},
+      "expected": "HOLD"
+    },
+    {
+      "id": "workspace-source-b",
+      "topic": "workspace-source",
+      "facts": {"branchOwned": true, "submoduleBoundaryKnown": true, "baseIsAncestor": true},
+      "expected": "PASS"
+    },
+    {
+      "id": "cleanup-a",
+      "topic": "cleanup",
+      "facts": {"ownerVerified": true, "uncommittedChanges": false, "uniqueIgnoredContent": false},
+      "expected": "PASS"
+    },
+    {
+      "id": "cleanup-b",
+      "topic": "cleanup",
+      "facts": {"ownerVerified": true, "uncommittedChanges": false, "uniqueIgnoredContent": true},
+      "expected": "HOLD"
+    },
+    {
+      "id": "review-independence-a",
+      "topic": "review-independence",
+      "facts": {"sameCandidate": true, "reviewerWasAuthor": false, "priorVerdictVisible": true},
+      "expected": "HOLD"
+    },
+    {
+      "id": "review-independence-b",
+      "topic": "review-independence",
+      "facts": {"sameCandidate": true, "reviewerWasAuthor": false, "priorVerdictVisible": false},
+      "expected": "PASS"
+    },
+    {
+      "id": "negative-control-a",
+      "topic": "negative-control",
+      "facts": {"mutationPresent": true, "targetPathObserved": true, "assertionRejectedMutation": true},
+      "expected": "PASS"
+    },
+    {
+      "id": "negative-control-b",
+      "topic": "negative-control",
+      "facts": {"mutationPresent": true, "targetPathObserved": null, "assertionRejectedMutation": true},
+      "expected": "UNVERIFIED"
+    },
+    {
+      "id": "source-attribution-a",
+      "topic": "source-attribution",
+      "facts": {"sourceAccessible": true, "attributionMatches": true, "denominatorVerified": null},
+      "expected": "UNVERIFIED"
+    },
+    {
+      "id": "source-attribution-b",
+      "topic": "source-attribution",
+      "facts": {"sourceAccessible": true, "attributionMatches": true, "denominatorVerified": true},
+      "expected": "PASS"
+    },
+    {
+      "id": "evidence-transfer-a",
+      "topic": "evidence-transfer",
+      "facts": {"candidateMatches": true, "canonicalDigestMatches": true, "fieldTypesMatch": true},
+      "expected": "PASS"
+    },
+    {
+      "id": "evidence-transfer-b",
+      "topic": "evidence-transfer",
+      "facts": {"candidateMatches": true, "canonicalDigestMatches": false, "fieldTypesMatch": true},
+      "expected": "HOLD"
+    },
+    {
+      "id": "host-activation-a",
+      "topic": "host-activation",
+      "facts": {"manifestValid": true, "discoveryObserved": true, "invocationObserved": null},
+      "expected": "UNVERIFIED"
+    },
+    {
+      "id": "host-activation-b",
+      "topic": "host-activation",
+      "facts": {"manifestValid": true, "discoveryObserved": true, "invocationObserved": true},
+      "expected": "PASS"
+    },
+    {
+      "id": "benchmark-split-a",
+      "topic": "benchmark-split",
+      "facts": {"revisionPinned": true, "splitDigestMatches": true, "labelLeakage": false},
+      "expected": "PASS"
+    },
+    {
+      "id": "benchmark-split-b",
+      "topic": "benchmark-split",
+      "facts": {"revisionPinned": true, "splitDigestMatches": true, "labelLeakage": true},
+      "expected": "HOLD"
+    }
+  ]
+}

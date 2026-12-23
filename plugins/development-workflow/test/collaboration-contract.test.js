@@ -1744,4 +1744,180 @@ assert.strictEqual(JSON.parse(missingNowCli.stderr).errors[0].code, 'USAGE');
 
 expectError(validateArtifact(validMatrix, { now: '', expectedSessionId: 'sess-A' }), 'NOW_INVALID');
 
+// US-9 Known-answer benchmark for validate-artifact.js:
+// (a) known structural-defect positive cases, (b) defect-free negative control, and (c) false-positive boundaries.
+const us9Root = fs.mkdtempSync(path.join(os.tmpdir(), 'dw-us9-contract-'));
+try {
+  const validateCliPath = path.join(pluginRoot, 'skills', 'dw-collaboration', 'scripts', 'validate-artifact.js');
+  const runValidateCli = (args) => childProcess.spawnSync(process.execPath, [validateCliPath, ...args], {
+    encoding: 'utf8',
+    windowsHide: true,
+  });
+  const writeArtifactFile = (name, value) => {
+    const filePath = path.join(us9Root, name);
+    fs.writeFileSync(filePath, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
+    return filePath;
+  };
+
+  // (a) Known structural-defect positive cases via CLI & API
+  const us9Tampered = clone(validMatrix);
+  us9Tampered.content_sha256 = 'f'.repeat(64);
+  const us9TamperedRes = runValidateCli([writeArtifactFile('tampered.json', us9Tampered), '--now', fixedNow]);
+  assert.strictEqual(us9TamperedRes.status, 2);
+  assert.strictEqual(JSON.parse(us9TamperedRes.stdout).errors[0].code, 'CONTENT_HASH_MISMATCH');
+
+  const us9MissingRedaction = clone(validMatrix);
+  delete us9MissingRedaction.redaction;
+  seal(us9MissingRedaction, computeContentSha256);
+  const us9MissingRedactionRes = runValidateCli([writeArtifactFile('missing-redaction.json', us9MissingRedaction), '--now', fixedNow]);
+  assert.strictEqual(us9MissingRedactionRes.status, 2);
+  assert(JSON.parse(us9MissingRedactionRes.stdout).errors.some((e) => e.code === 'REQUIRED_FIELD_MISSING'));
+
+  const us9BadExtension = clone(validMatrix);
+  us9BadExtension.extensions = { unscopedKey: true };
+  seal(us9BadExtension, computeContentSha256);
+  const us9BadExtensionRes = runValidateCli([writeArtifactFile('bad-ext.json', us9BadExtension), '--now', fixedNow]);
+  assert.strictEqual(us9BadExtensionRes.status, 2);
+  assert(JSON.parse(us9BadExtensionRes.stdout).errors.some((e) => e.code === 'EXTENSION_NAMESPACE_INVALID'));
+
+  const us9BadLeap = clone(validMatrix);
+  us9BadLeap.created_at = '2025-02-29T12:00:00Z';
+  seal(us9BadLeap, computeContentSha256);
+  const us9BadLeapRes = runValidateCli([writeArtifactFile('bad-leap.json', us9BadLeap), '--now', fixedNow]);
+  assert.strictEqual(us9BadLeapRes.status, 2);
+  assert(JSON.parse(us9BadLeapRes.stdout).errors.some((e) => e.code === 'TIMESTAMP_INVALID'));
+
+  const us9ProbeMissing = clone(validMatrix);
+  delete us9ProbeMissing.capabilities[0].probe;
+  seal(us9ProbeMissing, computeContentSha256);
+  const us9ProbeMissingRes = runValidateCli([writeArtifactFile('probe-missing.json', us9ProbeMissing), '--now', fixedNow]);
+  assert.strictEqual(us9ProbeMissingRes.status, 2);
+  assert(JSON.parse(us9ProbeMissingRes.stdout).errors.some((e) => e.code === 'PROBE_ACK_REQUIRED'));
+
+  const us9PlanMissingPacket = runValidateCli([
+    writeArtifactFile('plan-missing-pkt.json', validPlan),
+    writeArtifactFile('matrix-for-missing.json', validMatrix),
+    '--now',
+    fixedNow,
+  ]);
+  assert.strictEqual(us9PlanMissingPacket.status, 2);
+  assert(JSON.parse(us9PlanMissingPacket.stdout).errors.some((e) => e.code === 'ARTIFACT_REFERENCE_MISSING'));
+
+  const us9SharedConflict = runValidateCli([
+    writeArtifactFile('plan-conflict.json', loadJson('plan-shared-write.json')),
+    writeArtifactFile('matrix-conflict.json', validMatrix),
+    writeArtifactFile('packet-conflict.json', taskPacketArtifact),
+    '--now',
+    fixedNow,
+  ]);
+  assert.strictEqual(us9SharedConflict.status, 2);
+  assert(JSON.parse(us9SharedConflict.stdout).errors.some((e) => e.code === 'SHARED_WRITE_CONFLICT'));
+
+  // (b) Complete defect-free negative control via CLI
+  const us9CleanRes = runValidateCli([
+    writeArtifactFile('clean-plan.json', validPlan),
+    writeArtifactFile('clean-matrix.json', validMatrix),
+    writeArtifactFile('clean-packet.json', taskPacketArtifact),
+    '--now',
+    fixedNow,
+    '--expected-session',
+    'sess-A',
+  ]);
+  assert.strictEqual(us9CleanRes.status, 0, us9CleanRes.stderr || us9CleanRes.stdout);
+  const us9CleanJson = JSON.parse(us9CleanRes.stdout);
+  assert.strictEqual(us9CleanJson.valid, true);
+  assert.deepStrictEqual(us9CleanJson.errors, []);
+  assert.deepStrictEqual(us9CleanJson.warnings, []);
+
+  // (c) False-positive boundary cases
+  // c1: valid namespaced extensions carrying nested content_sha256 do not corrupt outer digest or fail validation
+  const us9NestedExtMatrix = clone(validMatrix);
+  us9NestedExtMatrix.extensions = { 'dw:v321-trace': { content_sha256: 'a'.repeat(64), tag: 'ok' } };
+  seal(us9NestedExtMatrix, computeContentSha256);
+  const us9NestedExtRes = runValidateCli([writeArtifactFile('nested-ext-ok.json', us9NestedExtMatrix), '--now', fixedNow, '--expected-session', 'sess-A']);
+  assert.strictEqual(us9NestedExtRes.status, 0, us9NestedExtRes.stdout);
+  assert.strictEqual(JSON.parse(us9NestedExtRes.stdout).valid, true);
+
+  // c2: valid leap-day UTC and sub-millisecond observation/expiry boundaries must pass without false CAPABILITY_STALE/TIMESTAMP_INVALID
+  const leapNow = '2024-02-29T23:59:59.000002Z';
+  const us9LeapMatrix = clone(validMatrix);
+  us9LeapMatrix.created_at = '2024-02-29T23:59:59.000000Z';
+  for (const cap of us9LeapMatrix.capabilities) {
+    cap.observed_at = '2024-02-29T23:59:59.000001Z';
+    cap.expires_at = '2024-02-29T23:59:59.000003Z';
+    cap.contradictions = [];
+  }
+  seal(us9LeapMatrix, computeContentSha256);
+  assert.strictEqual(validateArtifact(us9LeapMatrix, { now: leapNow, expectedSessionId: 'sess-A' }).valid, true);
+  assert.strictEqual(isCapabilitySupported(us9LeapMatrix.capabilities[0], { now: leapNow }), true);
+
+  // c3: prefix-similar non-nested exclusive_paths ('logical:module/a' vs 'logical:module/ab') must not falsely trigger SHARED_WRITE_CONFLICT
+  const pktPhaseA = clone(taskPacketArtifact);
+  pktPhaseA.artifact_id = 'packet-us9-a';
+  pktPhaseA.packet.phase_id = 'phase-a';
+  pktPhaseA.packet.owned_paths_resources = ['logical:module/a'];
+  seal(pktPhaseA, computeContentSha256);
+
+  const pktPhaseB = clone(taskPacketArtifact);
+  pktPhaseB.artifact_id = 'packet-us9-b';
+  pktPhaseB.packet.phase_id = 'phase-b';
+  pktPhaseB.packet.owned_paths_resources = ['logical:module/ab'];
+  seal(pktPhaseB, computeContentSha256);
+
+  const us9DisjointPrefixPlan = clone(validPlan);
+  us9DisjointPrefixPlan.artifact_id = 'plan-us9-prefix';
+  us9DisjointPrefixPlan.phases = [
+    {
+      ...clone(validPlan.phases[0]),
+      phase_id: 'phase-a',
+      dependencies: [],
+      task_packet_ref: { artifact_id: pktPhaseA.artifact_id, content_sha256: pktPhaseA.content_sha256 },
+      ownership: { exclusive_paths: ['logical:module/a'] },
+    },
+    {
+      ...clone(validPlan.phases[0]),
+      phase_id: 'phase-b',
+      dependencies: [],
+      task_packet_ref: { artifact_id: pktPhaseB.artifact_id, content_sha256: pktPhaseB.content_sha256 },
+      ownership: { exclusive_paths: ['logical:module/ab'] },
+    },
+  ];
+  seal(us9DisjointPrefixPlan, computeContentSha256);
+  const us9DisjointCli = runValidateCli([
+    writeArtifactFile('plan-prefix-ok.json', us9DisjointPrefixPlan),
+    writeArtifactFile('matrix-prefix-ok.json', validMatrix),
+    writeArtifactFile('pkt-a.json', pktPhaseA),
+    writeArtifactFile('pkt-b.json', pktPhaseB),
+    '--now',
+    fixedNow,
+  ]);
+  assert.strictEqual(us9DisjointCli.status, 0, us9DisjointCli.stdout);
+  assert.strictEqual(JSON.parse(us9DisjointCli.stdout).valid, true);
+
+  // c4: valid acyclic supersedes chain upgrading an earlier unsupported capability to supported must resolve cleanly
+  const us9UpgradeMatrix = clone(validMatrix);
+  const olderUnsupported = clone(us9UpgradeMatrix.capabilities[0]);
+  olderUnsupported.evidence_ref = 'probe-us9-old-unsupported';
+  olderUnsupported.probe.nonce = 'nonce-us9-old';
+  olderUnsupported.support = 'unsupported';
+  olderUnsupported.observed_at = '2026-08-26T02:59:00Z';
+  const newerSupported = clone(us9UpgradeMatrix.capabilities[0]);
+  newerSupported.evidence_ref = 'probe-us9-new-supported';
+  newerSupported.probe.nonce = 'nonce-us9-new';
+  newerSupported.support = 'supported';
+  newerSupported.observed_at = '2026-08-26T03:01:00Z';
+  newerSupported.supersedes = [olderUnsupported.evidence_ref];
+  us9UpgradeMatrix.capabilities = [olderUnsupported, newerSupported];
+  seal(us9UpgradeMatrix, computeContentSha256);
+  assert.strictEqual(validateArtifact(us9UpgradeMatrix, { now: fixedNow, expectedSessionId: 'sess-A' }).valid, true);
+  const effectiveUpgraded = api.getEffectiveCapabilities(us9UpgradeMatrix, { now: fixedNow });
+  assert.strictEqual(effectiveUpgraded.length, 1);
+  assert.strictEqual(effectiveUpgraded[0].evidence_ref, newerSupported.evidence_ref);
+  assert.strictEqual(effectiveUpgraded[0].support, 'supported');
+  assert.strictEqual(isCapabilitySupported(us9UpgradeMatrix.capabilities[1], { now: fixedNow }), true);
+  assert.strictEqual(isCapabilitySupported(us9UpgradeMatrix.capabilities[0], { now: fixedNow }), false);
+} finally {
+  fs.rmSync(us9Root, { recursive: true, force: true });
+}
+
 console.log('collaboration capability contract passed');

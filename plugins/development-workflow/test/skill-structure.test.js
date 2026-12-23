@@ -107,6 +107,100 @@ const cases = [
       assert(checkSkillStructure(options).issues.some(i => i.file === file), text);
     }
   }],
+  ['counts LF bytes for skills and rules, including multibyte text and CRLF checkouts', ({ put, options }) => {
+    const skill = 'skills/dw-writing/SKILL.md';
+    const rule = 'rules/nested/limit.md';
+    const prefix = header('name: dw-writing\ndescription: "Use when writing (prose)."') + '\n界\n';
+    const body = prefix + 'a'.repeat(17999 - Buffer.byteLength(prefix));
+    const ruleBody = '字\n'.repeat(6000);
+    for (const eol of ['\n', '\r\n']) {
+      put(skill, body.replace(/\n/g, eol));
+      put(rule, ruleBody.replace(/\n/g, eol));
+      assert.deepStrictEqual(checkSkillStructure(options).issues, []);
+      put(skill, (body + 'x').replace(/\n/g, eol));
+      put(rule, (ruleBody + 'x').replace(/\n/g, eol));
+      assert.deepStrictEqual(checkSkillStructure(options).issues.map(i => [i.file, i.code]), [
+        [rule, 'RULE_SIZE_EXCEEDED'], [skill, 'SKILL_SIZE_EXCEEDED'],
+      ]);
+    }
+  }],
+  ['counts the final empty line and reports both limits even with invalid metadata', ({ put, options }) => {
+    const hub = 'skills/development-workflow/SKILL.md';
+    const governance = 'skills/dw-file-governance/SKILL.md';
+    options.skillIds.push('dw-file-governance');
+    const fill = (name, lines, links = '') => {
+      const body = header('name: ' + name + '\ndescription: "Use when testing (limits)."') + '\n' + links;
+      return body + '\n'.repeat(lines - body.split('\n').length);
+    };
+    const guide = fill('development-workflow', 200, '[A](../dw-writing/SKILL.md) [B](../dw-file-governance/SKILL.md)');
+    const short = fill('dw-file-governance', 120).replace(/\n/g, '\r\n');
+    put(hub, guide);
+    put(governance, short);
+    assert.deepStrictEqual(checkSkillStructure(options).issues, []);
+    put(hub, guide + '\n');
+    put(governance, short + '\r\n');
+    assert.deepStrictEqual(checkSkillStructure(options).issues.map(i => [i.file, i.code]), [
+      [hub, 'SKILL_LINES_EXCEEDED'], [governance, 'SKILL_LINES_EXCEEDED'],
+    ]);
+    put(governance, 'x'.repeat(18000) + '\n'.repeat(120));
+    assert.deepStrictEqual(checkSkillStructure(options).issues.filter(i => i.file === governance).map(i => i.code),
+      ['SKILL_SIZE_EXCEEDED', 'SKILL_LINES_EXCEEDED', invalidCode]);
+  }],
+  ['checks matching Markdown fence characters, lengths and trailing text across the package', ({ put, options }) => {
+    const guide = 'skills/dw-writing/references/example.md';
+    const sample = ['   ````md', '```js', '[literal](missing.md)', '```', '   ````` \t',
+      '~~~text', '```', '~~~~', '```inline```', '    ~~~'].join('\r\n');
+    put(guide, sample);
+    assert.deepStrictEqual(checkSkillStructure(options).issues, []);
+    for (const [file, body] of [
+      [guide, '````md\n```\n~~~'], ['rules/guide.md', '~~~\n~~~ trailing'],
+      ['hooks/help.md', '   ~~~~\r\n~~~'], ['test/guide.md', '```'],
+    ]) {
+      put(file, body);
+      assert.deepStrictEqual(checkSkillStructure(options).issues.map(i => [i.file, i.code]),
+        [[file, 'MARKDOWN_FENCE_UNCLOSED']]);
+      put(file, sample);
+    }
+  }],
+  ['keeps author drafts and Markdown fixtures out of runtime and test assets', ({ put, options }) => {
+    for (const file of ['rules/test.md', 'skills/dw-writing/references/notes-guide.md',
+      'skills/dw-writing/references/pressure.md', 'test/notes.md', 'test/fixtures/nested/case.json']) {
+      put(file, '[]');
+    }
+    assert.deepStrictEqual(checkSkillStructure(options).issues, []);
+    const drafts = ['rules/creation-LOG.md', 'rules/sub/TODO.md', 'skills/dw-writing/SCRATCH.md',
+      'skills/dw-writing/references/notes.MD', 'skills/dw-writing/test-draft.md', 'rules/sub/qa-pressure.md'];
+    const fixtures = ['test/fixtures/sample.md', 'test/fixtures/collaboration/example.MD'];
+    for (const file of [...drafts, ...fixtures]) put(file, 'Example');
+    const issues = checkSkillStructure(options).issues;
+    assert.deepStrictEqual(issues.map(i => [i.file, i.code]).sort(), [
+      ...drafts.map(file => [file, 'RUNTIME_DEV_FILE_FORBIDDEN']),
+      ...fixtures.map(file => [file, 'PACKAGED_MARKDOWN_FIXTURE_FORBIDDEN']),
+    ].sort());
+  }],
+  ['checks coverage counts on the summary line and exact skill membership in the responsibility table', ({ put, options }) => {
+    const file = 'skills/dw-tooling/references/automation-coverage.md';
+    const summary = '范围包括 2 个 Skill、1 份规则、1 个生产源码。';
+    const section = '## 按职责查看';
+    const rows = ['| dw-writing | 文本 |', '| development-workflow | 导航 |'];
+    put('rules/guide.md', 'Guide');
+    const check = (line, entries, expected, title = section) => {
+      put(file, ['# Overview', '', line, '', title, '', '| 职责入口 | 内容 |', '|---|---|', ...entries,
+        '', '## 附录', summary, '| other | 其他 |', ''].join('\r\n'));
+      assert.deepStrictEqual(checkSkillStructure(options).issues.map(i => [i.file, i.code]),
+        expected ? [[file, expected]] : []);
+    };
+    check(summary, rows);
+    for (const bad of ['12 个 Skill、1 份规则、1 个生产源码', summary.replace('1 份', '2 份'),
+      summary.replace('1 个生产', '11 个生产'), '正文省略计数。']) {
+      check(bad, rows, 'COVERAGE_DOC_COUNT_MISMATCH');
+    }
+    for (const bad of [rows.slice(1), [...rows, rows[0]], [...rows, '| unknown | ? |'],
+      [rows[1], '| wrong | dw-writing |'], [rows[1], '```', rows[0], '```']]) {
+      check(summary, bad, 'COVERAGE_DOC_TABLE_MISMATCH');
+    }
+    check(summary, rows, 'COVERAGE_DOC_TABLE_MISMATCH', '## 历史职责');
+  }],
   ['rejects raw control characters and line separators even inside comments', () => {
     for (const char of ['\uFEFF', '\0', '\x08', '\x0b', '\x0c', '\x0e', '\x1f', '\x7f', '\x80',
       '\u0085', '\u0092', '\x9f', '\r', '\u2028', '\u2029', '\ufffe', '\uffff', '\ud800', '\udfff']) {
@@ -408,6 +502,8 @@ if (!current.ok) {
   console.error(JSON.stringify(current.issues, null, 2));
   process.exitCode = 1;
 } else {
+  assert.strictEqual(current.skills.length, 16);
+  assert.strictEqual(current.testFiles.length, 28);
   assert.strictEqual(current.scripts.length, 29, 'Inventory includes command dispatch, platform clients and todo-plan CLI');
   assert.strictEqual(current.runtimeSources.length, 33, 'Inventory includes Windows native, POSIX supervisor, todo-plan and file-governance sources');
   console.log('ok - current plugin has no missing skills, references, route targets or test registrations');

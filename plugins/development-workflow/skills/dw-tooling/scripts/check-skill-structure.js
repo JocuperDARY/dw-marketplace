@@ -7,6 +7,8 @@ const { ROUTES, SKILL_IDS } = require('../../../hooks/skill-router.js');
 const { inspectNativeHooksManifest } = require('../../../hooks/task-utils.js');
 const DEFAULT_ROOT = path.resolve(__dirname, '../../..');
 const COVERAGE_CATALOG = 'skills/dw-tooling/references/automation-coverage.json';
+const COVERAGE_DOC = 'skills/dw-tooling/references/automation-coverage.md';
+const RUNTIME_DRAFT = /^(?:CREATION-LOG\.md|TODO\.md|SCRATCH\.md|NOTES\.md|test-.*\.md|.*-pressure\.md)$/i;
 // Include native and other source languages when new implementations are added.
 // Data, documentation and compiled binaries are not production source files.
 const SOURCE_EXTENSION = /\.(?:[cm]?js|jsx|[cm]?ts|tsx|ps1|psm1|cs|fs|fsx|py|sh|bash|c|cc|cpp|cxx|h|hpp|hxx|java|go|rs|rb|pl|php|swift|kt|kts|dart)$/i;
@@ -95,8 +97,13 @@ function frontmatter(content) {
   invalidYaml(lines.length + 1, 'Expected closing ---');
 }
 
-function stripFencedCode(content, auditLinks = false) {
+function lfBytes(content) {
+  return Buffer.byteLength(content.replace(/\r\n/g, '\n'), 'utf8');
+}
+
+function scanMarkdown(content) {
   let fence = '';
+  let openingLine = 0;
   let anonymousStart = -1;
   const prose = [];
   const lines = content.split(/\r\n?|\n/);
@@ -106,15 +113,18 @@ function stripFencedCode(content, auditLinks = false) {
       if (marker && marker[1].startsWith(fence) && /^[ \t]*$/.test(marker[2])) fence = '';
     } else if (marker && (marker[1][0] === '~' || !marker[2].includes('`'))) {
       fence = marker[1];
+      openingLine = index + 1;
       anonymousStart = marker[2].trim() ? -1 : index;
     } else {
       prose.push(line);
     }
   }
-  // An unmatched bare delimiter can be a stray closer after inline code.
-  // Audit links in that ambiguous tail, but never count its headings.
-  if (auditLinks && fence && anonymousStart !== -1) return prose.concat(lines.slice(anonymousStart + 1)).join('\n');
-  return prose.join('\n');
+  const text = prose.join('\n');
+  return {
+    prose: text,
+    linkProse: fence && anonymousStart !== -1 ? prose.concat(lines.slice(anonymousStart + 1)).join('\n') : text,
+    unclosedLine: fence ? openingLine : 0,
+  };
 }
 
 function gfmHeadingSlug(raw) {
@@ -133,7 +143,7 @@ function gfmHeadingSlug(raw) {
 }
 
 function extractHeadingAnchors(content) {
-  const prose = stripFencedCode(content);
+  const { prose } = scanMarkdown(content);
   const counts = new Map();
   const anchors = new Set();
   for (const match of prose.matchAll(/^[ \t]{0,3}#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$/gm)) {
@@ -147,8 +157,12 @@ function extractHeadingAnchors(content) {
 }
 
 function markdownLinks(content) {
+  return linksFromProse(scanMarkdown(content).linkProse);
+}
+
+function linksFromProse(linkProse) {
   // Four columns of indentation (including a tab stop) mark code samples.
-  const prose = stripFencedCode(content, true).replace(/^(?: {4}| {0,3}\t).*$/gm, '');
+  const prose = linkProse.replace(/^(?: {4}| {0,3}\t).*$/gm, '');
   const links = [];
   for (const match of prose.matchAll(/\[[^\]\n]*\]\(([^)\n]+)\)/g)) {
     const raw = match[1].trim().replace(/^<(.*)>$/, '$1');
@@ -168,6 +182,38 @@ function markdownLinks(content) {
 
 function markdownTargets(content) {
   return markdownLinks(content).map(link => link.target).filter(Boolean);
+}
+
+function checkCoverageDoc(prose, skills, ruleCount, sourceCount, add) {
+  const lines = prose.split('\n').map(line => line.trim());
+  const summary = lines.find(line => line && !line.startsWith('#')) || '';
+  const counts = [
+    [/(?<![\d.+-])(\d+)\s*个\s*Skill\b/g, skills.length],
+    [/(?<![\d.+-])(\d+)\s*份规则/g, ruleCount],
+    [/(?<![\d.+-])(\d+)\s*个生产源码/g, sourceCount],
+  ];
+  if (counts.some(([pattern, expected]) => {
+    const matches = [...summary.matchAll(pattern)];
+    return matches.length !== 1 || Number(matches[0][1]) !== expected;
+  })) {
+    add('COVERAGE_DOC_COUNT_MISMATCH', COVERAGE_DOC,
+      `Expected ${skills.length} skills, ${ruleCount} rules and ${sourceCount} production sources`);
+  }
+
+  const heading = '## 按职责查看';
+  const start = lines.indexOf(heading);
+  const cells = [];
+  if (start !== -1) {
+    for (const line of lines.slice(start + 1)) {
+      if (/^#{1,2}\s/.test(line)) break;
+      if (line.startsWith('|')) cells.push(line.split('|', 3)[1].trim());
+    }
+  }
+  const names = cells.slice(2).map(cell => cell.replace(/^`([^`]+)`$/, '$1')).sort();
+  if (start < 0 || start !== lines.lastIndexOf(heading) || !/^:?-+:?$/.test(cells[1])
+    || names.length !== skills.length || names.some((name, i) => name !== skills[i])) {
+    add('COVERAGE_DOC_TABLE_MISMATCH', COVERAGE_DOC, 'Expected one responsibility row per shipped skill');
+  }
 }
 
 function checkSkillStructure({ pluginRoot = DEFAULT_ROOT, routes = ROUTES, skillIds = SKILL_IDS, companion = false } = {}) {
@@ -283,11 +329,21 @@ function checkSkillStructure({ pluginRoot = DEFAULT_ROOT, routes = ROUTES, skill
     }
   }
 
-  for (const file of files.filter(name => /^rules\/.+\.md$/i.test(name))) {
+  for (const file of files) {
+    if (/^(?:skills|rules)\//.test(file) && RUNTIME_DRAFT.test(path.posix.basename(file))) {
+      add('RUNTIME_DEV_FILE_FORBIDDEN', file, 'Remove development notes and test drafts from runtime assets');
+    }
+    if (/^test\/fixtures\/.*\.md$/i.test(file)) {
+      add('PACKAGED_MARKDOWN_FIXTURE_FORBIDDEN', file, 'Use structured data for packaged fixtures');
+    }
+  }
+
+  const ruleFiles = files.filter(name => /^rules\/.+\.md$/i.test(name));
+  for (const file of ruleFiles) {
     requirePackaged(file);
     const content = read(file);
     if (content === null) continue;
-    if (Buffer.byteLength(content) > 24000) add('RULE_SIZE_EXCEEDED', file, 'Maximum 24000 bytes');
+    if (lfBytes(content) > 24000) add('RULE_SIZE_EXCEEDED', file, 'Maximum 24000 UTF-8 bytes after LF normalization');
     if (!/^\uFEFF?[ \t]*---[ \t]*(?:\r?\n|$)/.test(content)) continue;
     try {
       const { trigger, description, globs } = frontmatter(content);
@@ -307,6 +363,10 @@ function checkSkillStructure({ pluginRoot = DEFAULT_ROOT, routes = ROUTES, skill
     requirePackaged(file);
     const content = read(file);
     if (content === null) continue;
+    const skillDir = file.split('/')[1];
+    const lineLimit = skillDir === 'dw-file-governance' ? 120 : 200;
+    if (lfBytes(content) >= 18000) add('SKILL_SIZE_EXCEEDED', file, 'Expected fewer than 18000 UTF-8 bytes after LF normalization');
+    if (content.split(/\r?\n/).length > lineLimit) add('SKILL_LINES_EXCEEDED', file, `Maximum ${lineLimit} lines`);
     let fields;
     try { fields = frontmatter(content); }
     catch (error) {
@@ -314,7 +374,7 @@ function checkSkillStructure({ pluginRoot = DEFAULT_ROOT, routes = ROUTES, skill
       add('SKILL_FRONTMATTER_YAML_INVALID', file, error.message);
       continue;
     }
-    if (fields.name !== file.split('/')[1]) add('SKILL_NAME_MISMATCH', file, 'Frontmatter name must match its directory');
+    if (fields.name !== skillDir) add('SKILL_NAME_MISMATCH', file, 'Frontmatter name must match its directory');
     if (!fields.description) add('SKILL_DESCRIPTION_MISSING', file, 'Discovery description is required');
     else {
       const metadata = content.split(/\r?\n---(?:\r?\n|$)/, 1)[0];
@@ -353,8 +413,12 @@ function checkSkillStructure({ pluginRoot = DEFAULT_ROOT, routes = ROUTES, skill
     }
     return anchorCache.get(relMdFile);
   }
-  for (const file of files.filter(file => file.endsWith('.md'))) {
-    for (const { raw, target, anchor } of markdownLinks(read(file) || '')) {
+  const runtimeSources = files.filter(isProductionSource).sort();
+  for (const file of files.filter(file => file.toLowerCase().endsWith('.md'))) {
+    const { prose, linkProse, unclosedLine } = scanMarkdown(read(file) || '');
+    if (unclosedLine) add('MARKDOWN_FENCE_UNCLOSED', file, `Unclosed code fence at line ${unclosedLine}`);
+    if (!companion && file === COVERAGE_DOC) checkCoverageDoc(prose, skills, ruleFiles.length, runtimeSources.length, add);
+    for (const { raw, target, anchor } of linksFromProse(linkProse)) {
       if (!target) {
         if (anchor && !getAnchors(file).has(anchor.toLowerCase())) {
           add('LINK_ANCHOR_MISSING', file, raw);
@@ -415,7 +479,6 @@ function checkSkillStructure({ pluginRoot = DEFAULT_ROOT, routes = ROUTES, skill
     }
   }
   const scripts = files.filter(file => /^(?:hooks\/|skills\/[^/]+\/scripts\/).+\.(?:js|ps1)$/.test(file));
-  const runtimeSources = files.filter(isProductionSource).sort();
   let testFiles = [];
   if (!companion) {
     const all = manifest && manifest.suites && manifest.suites.all;

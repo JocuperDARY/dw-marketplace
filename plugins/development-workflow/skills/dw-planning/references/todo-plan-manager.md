@@ -6,9 +6,9 @@
 
 ## 核心定位与边界
 
-- **单一结构化真相源**：以 `DwTodoPlan1` JSON 文件（默认显式通过 `--file <path>` 或环境变量 `DW_TODO_PLAN_PATH` 指定）维护 **阶段（Phase） → 子任务（Task）** 两层结构与依赖 DAG。
-- **派生视图非真相源**：同步生成的 Markdown（`TODO.md`）与静态 HTML（`progress.html`）只是只读派生快照；界面或视图写入失败（`VIEW_SYNC_FAILED`）会附带告警但不会覆盖或回滚主 JSON 状态。
-- **完成门控边界**：`check-complete` 仅核对所声明 TODO 条目的状态是否全部为 `completed` 且无空阶段；它**不证明**外部测试通过、代码审查完成或宿主验收成立，真实行为与验收仍需通过 [dw-verification](../../dw-verification/SKILL.md) 独立核验。
+- **单一结构化真相源**：以 `DwTodoPlan1` JSON 文件（默认显式通过 `--file <path>` 或环境变量 `DW_TODO_PLAN_PATH` 指定）维护 **阶段（Phase） → 子任务（Task）** 两层结构与依赖 DAG，并可选记录计划级 `globalConstraints` 与 `closingChecks`。
+- **派生视图非真相源**：同步生成的 Markdown（`TODO.md`）与静态 HTML（`progress.html`）以及终端/摘要视图均完整展示阶段、任务及可选的 `globalConstraints`、`closingChecks`（经 HTML 转义）；界面或视图写入失败（`VIEW_SYNC_FAILED`）会附带告警但不会覆盖或回滚主 JSON 状态。
+- **完成条件边界**：`check-complete` 核对所声明 TODO 条目是否全部 `completed`、无空阶段且可选 `closingChecks` 均已 `completed`；它**不证明**外部测试通过、代码审查完成或宿主验收成立，真实行为与验收仍需通过 [dw-verification](../../dw-verification/SKILL.md) 独立核验。
 
 ---
 
@@ -16,8 +16,10 @@
 
 ### Schema（`DwTodoPlan1`，`schemaVersion: 1`）
 
-- 顶层字段：`planId`、`title`、`goal`、`revision`（单调递增）、`createdAt`、`updatedAt`、`nextPhaseSeq`、`nextTaskSeq`、`maxHistoryEntries`（默认 `200`）、`truncatedHistoryCount`、`views`（`{ markdownPath, htmlPath }`）、`phases[]`、`archived[]`、`history[]`、`recentRequests[]`（保留最近 `128` 条幂等指纹）。
-- 边界与净化：递归拒绝包含自身键 `__proto__`、`constructor`、`prototype` 的载荷与控制字符（`INVALID_ARGUMENT`）；ID 满足 `/^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/`；单计划上限 `maxPhases = 100`、`maxTasks = 2000`、`maxFileBytes = 2 MiB`。
+- 顶层字段：`planId`、`title`、`goal`、`revision`（单调递增）、`createdAt`、`updatedAt`、`nextPhaseSeq`、`nextTaskSeq`、`maxHistoryEntries`（默认 `200`）、`truncatedHistoryCount`、`views`（`{ markdownPath, htmlPath }`）、`phases[]`、`archived[]`、`history[]`、`recentRequests[]`（保留最近 `128` 条幂等指纹），以及向后兼容的可选 `globalConstraints` 与 `closingChecks`。
+- 可选 `globalConstraints` 与 `closingChecks`：`globalConstraints` 若存在须为非空安全字符串数组（缺省不影响旧版计划，可通过 `init --stdin`、`init --global-constraint`、`set-global-constraints` 或 `apply --stdin` 的 `set_global_constraints` 维护）。`closingChecks` 若存在须为对象数组 `{ id, title, status, statusReason? }`（仅允许上述四键），校验 `id` 满足 `ID_PATTERN` 且全局不重复（`DUPLICATE_ID`）、`title` 非空安全、状态属于 `VALID_STATUSES`，`error`/`impossible` 须附非空 `statusReason`（否则 `REASON_REQUIRED`）；当任一收尾检查项为 `pending`、`in_progress`、`error` 或 `impossible` 且计划非空时，`checkComplete`/`check-complete` 返回 `PLAN_INCOMPLETE`（退出码 `1`）并在 `summary.closingChecks` 返回检查明细。可通过 `add-closing-check`、`set-closing-check`、`setClosingCheck`/`addClosingCheck` 或 `apply --stdin`（`set_closing_check`/`add_closing_check`）在文件锁与版本递增保护下推进收尾检查项状态（`author` 不可改写）。
+- 多行文本围栏闭合校验：`validatePlan` 会在初始化、加载及每次变更时校验 `plan.title`、`plan.goal`、`phase.title`、`phase.goal`、`task.title`、`task.acceptance`、`task.note`、`task.statusReason`、`task.evidence[]` 与 `globalConstraints` / `closingChecks` 文本中的反引号及波浪号代码围栏是否按长度匹配正确闭合（允许四反引号嵌套包裹三反引号，忽略行内成对代码片段与四空格缩进代码块；未闭合围栏报 `INVALID_SCHEMA`）。
+- 边界与净化：递归拒绝包含自身键 `__proto__`、`constructor`、`prototype` 的载荷与控制字符（`INVALID_ARGUMENT`，`globalConstraints`/`closingChecks` 内控制字符报 `INVALID_SCHEMA`）；ID 满足 `/^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/`；单计划上限 `maxPhases = 100`、`maxTasks = 2000`、`maxFileBytes = 2 MiB`。
 - 单调唯一 ID：阶段 ID（`P1`、`P2`…）与任务 ID（`P1-T1`…）在活动项与 `archived[]` 间全局唯一，删除或重排均不复用、不重编号。
 
 ### 任务 5 态与阶段派生状态
@@ -45,12 +47,12 @@
 - `--actor <id>`、`--role <coordinator|author|verifier>`（默认 `coordinator`）、`--lock-wait-ms <n>`（默认 `5000`）
 - `--no-sync`、`--sync-md <path|none>`、`--sync-html <path|none>`、`--stdin`（自动剥离 UTF-8 BOM `\uFEFF`）
 
-### 25 个子命令分类
+### 28 个子命令分类
 
 | 类别 | 子命令 | 说明 |
 |---|---|---|
-| 初始化与视图 | `init`、`configure-views`、`validate` | 创建 `DwTodoPlan1`（`--title`/`--goal`/`--plan-id`/`--force`）、绑定侧车视图路径、离线校验结构与 DAG |
-| 状态流转 | `start`、`claim-next`、`pause`、`complete`、`reopen`、`mark-impossible`、`mark-error`、`set-status` | 驱动 5 态变更；`claim-next --owner <id>` 原子认领首个就绪任务（无就绪返回 `NO_READY_TASK`） |
+| 初始化与视图 | `init`、`configure-views`、`validate` | 创建 `DwTodoPlan1`（`--title`/`--goal`/`--plan-id`/`--force`/`--global-constraint`/`--stdin`）、绑定侧车视图路径、离线校验结构与 DAG |
+| 状态流转 | `start`、`claim-next`、`pause`、`complete`、`reopen`、`mark-impossible`、`mark-error`、`set-status`、`add-closing-check`、`set-closing-check`、`set-global-constraints` | 驱动 5 态变更与收尾检查项/全局约束流转；`claim-next --owner <id>` 原子认领首个就绪任务（无就绪返回 `NO_READY_TASK`） |
 | 阶段调整 | `add-phase`、`update-phase`、`remove-phase`、`reorder-phases` | 动态增删改排阶段；`remove-phase` 默认归档，被引用时报 `DEPENDENCY_IN_USE`（需 `--unlink-deps`），`--purge` 硬删除 |
 | 任务调整 | `add-task`、`update-task`、`split-task`、`remove-task`、`reorder-tasks` | 支持 `--before`/`--after`/`--during`（记录 `origin`）、`--move-to-phase`；`split-task --into ... --chain \| --parallel` 归档原任务并重绑下游依赖 |
 | 批量与观测 | `apply`、`status`、`check-complete`、`render`、`recover-lock` | `apply --stdin` 单锁原子执行多条 ops；`render --format terminal\|text\|brief\|markdown\|html`（`--watch` 在非 TTY 必须同时带 `--allow-non-tty` 与有界 `--max-seconds`/`--max-events`） |
@@ -61,7 +63,7 @@
 
 `todo-plan.js` 导出 `{ runCli, ...store, ...render }`，也可直接引入子模块：
 
-- **`lib/todo-plan-store.js`**：导出 `TodoPlanError`、`EXIT_CODES`、`VALID_STATUSES`、`VALID_ROLES`、`SCHEMA_NAME`、`SCHEMA_VERSION`、`sleepSync`、`resolvePlanPath`、`resolveSidecarPath`、`createAtomicWriter`、`atomicWriteFile`、`readPublishedPlan`、`validatePlan`、`derivePhaseStatus`、`getSummary`、`checkComplete`、`initPlan`、`configureViews`、`loadAndValidate`、`startTask`、`claimNextTask`、`pauseTask`、`completeTask`、`reopenTask`、`markImpossible`、`markError`、`setTaskStatus`、`addPhase`、`updatePhase`、`removePhase`、`reorderPhases`、`addTask`、`updateTask`、`splitTask`、`removeTask`、`reorderTasks`、`applyPatch`、`statusPlan`、`checkCompletePlan`、`recoverLock`。
+- **`lib/todo-plan-store.js`**：导出 `TodoPlanError`、`EXIT_CODES`、`VALID_STATUSES`、`VALID_ROLES`、`SCHEMA_NAME`、`SCHEMA_VERSION`、`sleepSync`、`resolvePlanPath`、`resolveSidecarPath`、`createAtomicWriter`、`atomicWriteFile`、`readPublishedPlan`、`validatePlan`、`derivePhaseStatus`、`getSummary`、`checkComplete`、`initPlan`、`configureViews`、`loadAndValidate`、`startTask`、`claimNextTask`、`pauseTask`、`completeTask`、`reopenTask`、`markImpossible`、`markError`、`setTaskStatus`、`addClosingCheck`、`setClosingCheck`、`setGlobalConstraints`、`addPhase`、`updatePhase`、`removePhase`、`reorderPhases`、`addTask`、`updateTask`、`splitTask`、`removeTask`、`reorderTasks`、`applyPatch`、`statusPlan`、`checkCompletePlan`、`recoverLock`。
 - **`lib/todo-plan-render.js`**：导出 `STATUS_META`、`escapeHtml`、`safeJsonForScript`、`renderTerminal`、`renderBrief`、`renderMarkdown`、`renderHtml`、`renderPlan`（HTML 自带严格 CSP `default-src 'none'`、`role="progressbar"`、无 JS 完整 DOM 与 XSS 转义）。
 
 ---

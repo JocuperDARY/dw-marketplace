@@ -25,6 +25,7 @@ const BOOLEAN_FLAGS = new Set([
   '--watch',
   '--allow-non-tty',
   '--shared',
+  '--clear',
 ]);
 
 const REPEATABLE_FLAGS = new Set([
@@ -32,6 +33,7 @@ const REPEATABLE_FLAGS = new Set([
   '--into',
   '--depends-on',
   '--order',
+  '--global-constraint',
 ]);
 
 const VALUE_FLAGS = new Set([
@@ -52,6 +54,7 @@ const VALUE_FLAGS = new Set([
   '--acceptance',
   '--owner',
   '--status',
+  '--status-reason',
   '--reason',
   '--note',
   '--before',
@@ -322,6 +325,9 @@ function getHelpText() {
     '  mark-impossible <id> Mark a task as impossible (requires --reason)',
     '  mark-error <id>     Mark a task as error (requires --reason)',
     '  set-status [id]     Set task status directly (--status ...)',
+    '  add-closing-check   Add a plan-level closing check (--id, --title)',
+    '  set-closing-check   Update a closing check status (--status, --reason)',
+    '  set-global-constraints Set or --clear plan-level globalConstraints',
     '  add-phase           Add a phase',
     '  update-phase <id>   Update phase metadata/dependencies',
     '  remove-phase <id>   Archive (or --purge) a phase',
@@ -397,7 +403,11 @@ function formatHumanResult(command, res, noColor) {
     }
   } else if (command === 'check-complete' && res && res.summary && res.summary.counts) {
     const c = res.summary.counts;
-    lines.push(`Progress: ${c.completed}/${c.totalTasks} completed (unfinished=${c.unfinished}, impossible=${c.impossible}, error=${c.error}, emptyPhases=${c.emptyPhases})`);
+    const checks = Array.isArray(res.summary.closingChecks) ? res.summary.closingChecks : null;
+    const checkSuffix = checks
+      ? `, closingChecks=${checks.filter((x) => x.status === 'completed').length}/${checks.length}`
+      : '';
+    lines.push(`Progress: ${c.completed}/${c.totalTasks} completed (unfinished=${c.unfinished}, impossible=${c.impossible}, error=${c.error}, emptyPhases=${c.emptyPhases}${checkSuffix})`);
   } else if (res && res.summary && res.summary.counts) {
     const c = res.summary.counts;
     lines.push(`Tasks: ${c.completed}/${c.totalTasks} completed, ${c.inProgress} in_progress, ${c.error} error, ${c.impossible} impossible`);
@@ -701,6 +711,8 @@ async function runCli(argv, io = {}) {
           title: flags['--title'] !== undefined ? flags['--title'] : s.title,
           goal: flags['--goal'] !== undefined ? flags['--goal'] : s.goal,
           force: Boolean(flags['--force'] || s.force),
+          globalConstraints: provided.has('--global-constraint') ? flags['--global-constraint'] : s.globalConstraints,
+          closingChecks: s.closingChecks,
           phases: s.phases,
           views: s.views,
           syncMd: flags['--sync-md'] !== undefined ? flags['--sync-md'] : (s.syncMd !== undefined ? s.syncMd : (s.views && s.views.markdownPath)),
@@ -825,6 +837,66 @@ async function runCli(argv, io = {}) {
           exclusive: Boolean(flags['--exclusive'] || s.exclusive),
           reassign: Boolean(flags['--reassign'] || s.reassign),
           allowUnmetDeps: Boolean(flags['--allow-unmet-deps'] || s.allowUnmetDeps),
+        });
+        break;
+      }
+
+      case 'add-closing-check': {
+        const s = stdinData || {};
+        res = store.addClosingCheck({
+          ...commonOpts,
+          id: flags['--id'] !== undefined ? flags['--id'] : (rest[0] || s.id || s.checkId),
+          title: flags['--title'] !== undefined ? flags['--title'] : s.title,
+          status: flags['--status'] !== undefined ? flags['--status'] : s.status,
+          statusReason: provided.has('--status-reason') ? flags['--status-reason'] : s.statusReason,
+          reason: flags['--reason'] !== undefined ? flags['--reason'] : s.reason,
+        });
+        break;
+      }
+
+      case 'set-closing-check': {
+        const s = stdinData || {};
+        const checkId = rest[0] || flags['--id'] || s.checkId || s.id;
+        if (!checkId) {
+          throw makeError('INVALID_ARGUMENT', 'Missing required <checkId> for set-closing-check');
+        }
+        res = store.setClosingCheck({
+          ...commonOpts,
+          id: checkId,
+          title: provided.has('--title') ? flags['--title'] : s.title,
+          status: flags['--status'] !== undefined ? flags['--status'] : s.status,
+          statusReason: provided.has('--status-reason') ? flags['--status-reason'] : s.statusReason,
+          reason: flags['--reason'] !== undefined ? flags['--reason'] : s.reason,
+        });
+        break;
+      }
+
+      case 'set-global-constraints': {
+        if (rest.length > 0) {
+          throw makeError(
+            'INVALID_ARGUMENT',
+            `Unexpected positional argument "${rest[0]}" for set-global-constraints`
+          );
+        }
+        const s = stdinData || {};
+        if (s.clear !== undefined && typeof s.clear !== 'boolean') {
+          throw makeError('INVALID_ARGUMENT', 'clear must be a boolean');
+        }
+        const clear = Boolean(flags['--clear']) || s.clear === true;
+        if (clear && (provided.has('--global-constraint') || (s.globalConstraints !== undefined && s.globalConstraints !== null))) {
+          throw makeError('INVALID_ARGUMENT', 'Cannot combine --clear with --global-constraint');
+        }
+        const nextConstraints = clear
+          ? null
+          : (provided.has('--global-constraint') ? flags['--global-constraint'] : s.globalConstraints);
+        if (!clear && nextConstraints === undefined) {
+          throw makeError('INVALID_ARGUMENT', 'set-global-constraints requires --clear or at least one --global-constraint');
+        }
+        res = store.setGlobalConstraints({
+          ...commonOpts,
+          clear: flags['--clear'] ? true : s.clear,
+          globalConstraints: nextConstraints,
+          reason: flags['--reason'] !== undefined ? flags['--reason'] : s.reason,
         });
         break;
       }

@@ -18,6 +18,46 @@ function write(file, content) { fs.mkdirSync(path.dirname(file), { recursive: tr
 function link(target, destination) { fs.symlinkSync(target, destination, process.platform === 'win32' ? 'junction' : 'dir'); }
 function route(prompt) { const selected = router.routePrompt(prompt); return selected && selected.id; }
 
+test('known routing answers distinguish a request from the same words in data or a prohibition', () => {
+  for (const [action, id, skills] of [
+    ['运行全量回归', 'verification', ['dw-verification']],
+    ['质询这份设计', 'design-challenge', ['dw-planning']],
+    ['回收过期临时目录', 'file-governance', ['dw-file-governance']],
+  ]) {
+    const request = '请' + action;
+    const selected = router.routePrompt(request);
+    assert.strictEqual(selected?.id, id, request);
+    assert.deepStrictEqual(selected.skills, skills, request);
+    for (const inert of ['不要' + action, '> ' + request, '~~~text\n' + request + '\n~~~',
+      '<CONTEXT_SUMMARY>' + request + '</CONTEXT_SUMMARY>']) {
+      assert.strictEqual(router.routePrompt(inert), null, inert);
+      const next = router.routePrompt(inert + '\n\n请汇报进度');
+      assert.strictEqual(next?.id, 'progress', inert);
+      assert.deepStrictEqual(next.skills, ['dw-writing'], inert);
+    }
+  }
+  assert.strictEqual(route('Run acceptance checksums'), null);
+  assert.strictEqual(route('Run acceptance checks'), 'verification');
+});
+
+test('structure CLI resolves the shipped plugin, sources and complete suite from an unrelated cwd', () => {
+  const script = require.resolve('../skills/dw-tooling/scripts/check-skill-structure.js');
+  const result = spawnSync(process.execPath, [script, '--json'], {
+    cwd: os.tmpdir(), encoding: 'utf8', windowsHide: true, timeout: 30000,
+  });
+  assert.ifError(result.error);
+  assert.strictEqual(result.status, 0, result.stderr + result.stdout);
+  const inventory = JSON.parse(result.stdout);
+  assert.strictEqual(inventory.ok, true);
+  assert.deepStrictEqual(inventory.issues, []);
+  assert.deepStrictEqual(inventory.skills, [...router.SKILL_IDS].sort());
+  const catalog = require('../skills/dw-tooling/references/automation-coverage.json');
+  assert.deepStrictEqual(inventory.runtimeSources, catalog.entries.map(entry => entry.path).sort());
+  const all = require('./test-manifest.json').suites.all;
+  const tests = all.tests.flatMap(task => task.args).filter(arg => arg.endsWith('.test.js'));
+  assert.deepStrictEqual(inventory.testFiles.sort(), tests.sort());
+});
+
 test('summary history is inert for explicit, ordinary and whole-request routes', () => {
   const history = '<CONTEXT_SUMMARY>\n提交\n推送\n$dw-tooling\n修复 bug\n</context_summary>';
   assert.strictEqual(route(history), null);

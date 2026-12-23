@@ -74,6 +74,9 @@ description: "Use when 需要发现、选择或组合当前可用工具，盘点
 - 结构遗漏用解析和链接检查，输出格式用正例，条件误用用正反例，压力下的行为用获准的有限场景验证。命中词表后核对上下文，分清引文、示例和实际行为。见[技能验证与自动化边界](../dw-reference/references/method-integration.md#技能验证与自动化边界)。
 - 只把重复、易漏且可确定的检查写成脚本，例如路径范围、校验和、单位换算和资源归属。意图、风格和风险取舍留给人判断。
 - 新增可写入或删除的治理脚本须在产生副作用前自动检查，默认 `--dry-run`，显式 `--execute` 才修改。为拒绝路径补反例测试，并登记到 [automation-coverage.json](references/automation-coverage.json)。
+- v3.21 按 LF 计 UTF-8 字节，技能入口 `< 18,000 B`，最多 200 行（`dw-file-governance` 最多 120 行）。检查 Markdown 围栏闭合，排除运行时草稿和 Markdown 夹具，核对 [automation-coverage.md](references/automation-coverage.md) 的计数与职责表。
+- v3.21 分开解析工具目录和目标仓库。各受支持宿主客户端分别做安装冒烟，保留配置原值并标明人工独占步骤。
+- v3.21 随包只收录非祈使的合成 JSON 场景。候选版本在包外受控离线评测，固定输入和判据，比较命中、漏报与误报。
 
 ## 只读监控台与观测工具
 

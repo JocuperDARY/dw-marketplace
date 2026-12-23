@@ -8,6 +8,7 @@ description: "Use when 规范项目目录分类、分配或回收临时工作区
 > **Scope**: Govern paths, temporary leases, recoverable cleanup and archival.
 
 新建文件、分配临时目录、清理根目录、盘点空间或归档实验结果时，先确认哪些内容必须保留。可复算的大文件可用重建清单替代，称为“脱水”。已完成且需要原样保留的批次可封存为冷归档。
+首次写入前核查隔离工作树来源、分支与子模块边界；清理前盘点被忽略的独有目录，去向未明即 `HOLD`，见 [目录与临时区](references/temp-and-directory-governance.md)。
 
 ## 四项硬原则
 

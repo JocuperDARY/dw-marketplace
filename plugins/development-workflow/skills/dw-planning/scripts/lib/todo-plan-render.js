@@ -53,19 +53,67 @@ function safeJsonForScript(value) {
     .replace(/\u2029/g, '\\u2029');
 }
 
+function hasOwn(obj, key) {
+  return obj !== null && obj !== undefined && Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+function readOwnArray(obj, key, objectsOnly = false) {
+  if (!hasOwn(obj, key) || !Array.isArray(obj[key])) return undefined;
+  const src = obj[key];
+  const out = [];
+  for (let i = 0; i < src.length; i += 1) {
+    if (!hasOwn(src, i)) continue;
+    const item = src[i];
+    if (objectsOnly && (!item || typeof item !== 'object' || Array.isArray(item))) continue;
+    out.push(objectsOnly ? { ...item } : item);
+  }
+  return out;
+}
+
+function computeClosingChecksState(source) {
+  const hasClosingChecks = hasOwn(source, 'closingChecks') && source.closingChecks !== undefined;
+  const closingChecks = readOwnArray(source, 'closingChecks', true);
+  let checksComplete = true;
+  if (hasClosingChecks) {
+    if (!Array.isArray(source.closingChecks)) {
+      checksComplete = false;
+    } else {
+      for (let i = 0; i < source.closingChecks.length; i += 1) {
+        const check = hasOwn(source.closingChecks, i) ? source.closingChecks[i] : undefined;
+        const status = check && typeof check === 'object' && !Array.isArray(check) && hasOwn(check, 'status')
+          ? check.status
+          : undefined;
+        if (status !== 'completed') {
+          checksComplete = false;
+          break;
+        }
+      }
+    }
+  }
+  return { hasClosingChecks, closingChecks, checksComplete };
+}
+
 function derivePhaseStatusFallback(phase) {
-  const tasks = Array.isArray(phase && phase.tasks) ? phase.tasks : [];
+  const tasks = hasOwn(phase, 'tasks') && Array.isArray(phase.tasks) ? phase.tasks : [];
   if (tasks.length === 0) return 'empty';
   let completed = 0;
   let pending = 0;
   let inProgress = 0;
   let impossible = 0;
   let error = 0;
-  for (const task of tasks) {
-    if (task.status === 'completed') completed += 1;
-    else if (task.status === 'in_progress') inProgress += 1;
-    else if (task.status === 'impossible') impossible += 1;
-    else if (task.status === 'error') error += 1;
+  for (let i = 0; i < tasks.length; i += 1) {
+    if (!hasOwn(tasks, i)) {
+      pending += 1;
+      continue;
+    }
+    const task = tasks[i];
+    const status = task && typeof task === 'object' && !Array.isArray(task) && hasOwn(task, 'status')
+      ? task.status
+      : undefined;
+    if (status === 'completed') completed += 1;
+    else if (status === 'in_progress') inProgress += 1;
+    else if (status === 'impossible') impossible += 1;
+    else if (status === 'error') error += 1;
     else pending += 1;
   }
   if (completed === tasks.length) return 'completed';
@@ -77,7 +125,7 @@ function derivePhaseStatusFallback(phase) {
 
 function normalizeSummary(plan, summary) {
   const safePlan = plan && typeof plan === 'object' ? plan : {};
-  const phases = Array.isArray(safePlan.phases) ? safePlan.phases : [];
+  const phases = hasOwn(safePlan, 'phases') && Array.isArray(safePlan.phases) ? safePlan.phases : [];
   if (summary && typeof summary === 'object' && summary.counts) {
     const c = summary.counts;
     const totalTasks = Number(c.totalTasks || 0);
@@ -87,14 +135,32 @@ function normalizeSummary(plan, summary) {
     const unfinished = c.unfinished !== undefined ? Number(c.unfinished) : pending + inProgress;
     const impossible = Number(c.impossible || 0);
     const error = Number(c.error || 0);
-    const archived = Number(c.archived !== undefined ? c.archived : (Array.isArray(safePlan.archived) ? safePlan.archived.length : 0));
+    const archived = Number(c.archived !== undefined
+      ? c.archived
+      : (hasOwn(safePlan, 'archived') && Array.isArray(safePlan.archived) ? safePlan.archived.length : 0));
     const phaseCount = Number(c.phases !== undefined ? c.phases : phases.length);
     const emptyPhasesCount = Number(c.emptyPhases || 0);
     const pct = totalTasks > 0 ? Math.round((completed / totalTasks) * 100) : 0;
+    const hasPlanStructure = hasOwn(safePlan, 'closingChecks') || hasOwn(safePlan, 'phases');
+    const closingState = hasPlanStructure
+      ? computeClosingChecksState(safePlan)
+      : computeClosingChecksState(summary);
+    const globalConstraints = hasOwn(safePlan, 'phases')
+      ? readOwnArray(safePlan, 'globalConstraints')
+      : (readOwnArray(safePlan, 'globalConstraints') || readOwnArray(summary, 'globalConstraints'));
+    const isComplete = totalTasks >= 1
+      && emptyPhasesCount === 0
+      && completed === totalTasks
+      && closingState.checksComplete;
+    const completeGateCode = totalTasks === 0 || emptyPhasesCount > 0
+      ? 'PLAN_EMPTY'
+      : (isComplete ? 'PLAN_COMPLETE' : 'PLAN_INCOMPLETE');
     return {
       planId: summary.planId || safePlan.planId || '',
       title: summary.title || safePlan.title || '',
       goal: summary.goal !== undefined ? summary.goal : (safePlan.goal || ''),
+      ...(globalConstraints && { globalConstraints }),
+      ...(closingState.closingChecks && { closingChecks: closingState.closingChecks }),
       revision: summary.revision !== undefined ? summary.revision : (safePlan.revision || 0),
       updatedAt: summary.updatedAt || safePlan.updatedAt || '',
       counts: {
@@ -110,8 +176,8 @@ function normalizeSummary(plan, summary) {
         archived,
         completionRate: pct,
       },
-      isComplete: Boolean(summary.isComplete),
-      completeGateCode: summary.completeGateCode || null,
+      isComplete,
+      completeGateCode,
       inProgressTasks: Array.isArray(summary.inProgressTasks) ? summary.inProgressTasks : [],
       readyTasks: Array.isArray(summary.readyTasks) ? summary.readyTasks : [],
       upstreamBlocked: Array.isArray(summary.upstreamBlocked) ? summary.upstreamBlocked : [],
@@ -134,28 +200,51 @@ function normalizeSummary(plan, summary) {
   const emptyPhases = [];
   const phaseSummaries = [];
 
-  for (const phase of phases) {
-    const tasks = Array.isArray(phase.tasks) ? phase.tasks : [];
-    const status = phase.status || derivePhaseStatusFallback(phase);
+  let hasMalformedStructure = hasOwn(safePlan, 'phases') && !Array.isArray(safePlan.phases);
+  for (let i = 0; i < phases.length; i += 1) {
+    if (!hasOwn(phases, i)) {
+      hasMalformedStructure = true;
+      continue;
+    }
+    const phase = phases[i];
+    if (!phase || typeof phase !== 'object' || Array.isArray(phase)) {
+      hasMalformedStructure = true;
+      continue;
+    }
+    if (!hasOwn(phase, 'tasks') || !Array.isArray(phase.tasks)) {
+      hasMalformedStructure = true;
+    }
+    const tasks = hasOwn(phase, 'tasks') && Array.isArray(phase.tasks) ? phase.tasks : [];
+    const status = (hasOwn(phase, 'status') && phase.status) || derivePhaseStatusFallback(phase);
     let pDone = 0;
     if (tasks.length === 0) {
       emptyPhasesCount += 1;
       emptyPhases.push(phase.id);
     }
-    for (const task of tasks) {
+    for (let j = 0; j < tasks.length; j += 1) {
+      if (!hasOwn(tasks, j)) {
+        hasMalformedStructure = true;
+        continue;
+      }
+      const task = tasks[j];
+      if (!task || typeof task !== 'object' || Array.isArray(task)) {
+        hasMalformedStructure = true;
+        continue;
+      }
       totalTasks += 1;
-      if (task.status === 'completed') {
+      const taskStatus = hasOwn(task, 'status') ? task.status : undefined;
+      if (taskStatus === 'completed') {
         completed += 1;
         pDone += 1;
-      } else if (task.status === 'in_progress') {
+      } else if (taskStatus === 'in_progress') {
         inProgress += 1;
         inProgressTasks.push({ id: task.id, phaseId: phase.id, title: task.title, owner: task.owner || null });
-      } else if (task.status === 'impossible') {
+      } else if (taskStatus === 'impossible') {
         impossible += 1;
-        issues.push({ id: task.id, phaseId: phase.id, status: task.status, title: task.title, statusReason: task.statusReason || null });
-      } else if (task.status === 'error') {
+        issues.push({ id: task.id, phaseId: phase.id, status: taskStatus, title: task.title, statusReason: task.statusReason || null });
+      } else if (taskStatus === 'error') {
         error += 1;
-        issues.push({ id: task.id, phaseId: phase.id, status: task.status, title: task.title, statusReason: task.statusReason || null });
+        issues.push({ id: task.id, phaseId: phase.id, status: taskStatus, title: task.title, statusReason: task.statusReason || null });
       } else {
         pending += 1;
       }
@@ -169,13 +258,21 @@ function normalizeSummary(plan, summary) {
     });
   }
 
-  const archived = Array.isArray(safePlan.archived) ? safePlan.archived.length : 0;
+  const archived = hasOwn(safePlan, 'archived') && Array.isArray(safePlan.archived) ? safePlan.archived.length : 0;
   const pct = totalTasks > 0 ? Math.round((completed / totalTasks) * 100) : 0;
-  const isComplete = totalTasks >= 1 && emptyPhasesCount === 0 && completed === totalTasks;
+  const closingState = computeClosingChecksState(safePlan);
+  const globalConstraints = readOwnArray(safePlan, 'globalConstraints');
+  const isComplete = !hasMalformedStructure
+    && totalTasks >= 1
+    && emptyPhasesCount === 0
+    && completed === totalTasks
+    && closingState.checksComplete;
   return {
     planId: safePlan.planId || '',
     title: safePlan.title || '',
     goal: safePlan.goal || '',
+    ...(globalConstraints && { globalConstraints }),
+    ...(closingState.closingChecks && { closingChecks: closingState.closingChecks }),
     revision: safePlan.revision || 0,
     updatedAt: safePlan.updatedAt || '',
     counts: {
@@ -237,7 +334,7 @@ function formatHistoryLine(entry) {
   }
   const time = entry.at || entry.timestamp || entry.createdAt || '';
   const action = entry.action || entry.type || entry.event || 'change';
-  const target = entry.targetId || entry.taskId || entry.phaseId || '';
+  const target = entry.targetId || entry.taskId || entry.checkId || entry.phaseId || '';
   const actor = entry.actor ? ` by ${entry.actor}` : '';
   const rev = entry.revision !== undefined && entry.revision !== null ? ` #${entry.revision}` : '';
   const detailParts = [];
@@ -292,6 +389,13 @@ function renderTerminal(plan, summary, options = {}) {
   lines.push(`Plan ID: ${safePlan.planId || sum.planId} | Revision: #${safePlan.revision ?? sum.revision} | Updated: ${safePlan.updatedAt || sum.updatedAt || '-'}`);
   if (safePlan.goal) {
     lines.push(`目标: ${safePlan.goal}`);
+  }
+  const constraints = Array.isArray(sum.globalConstraints) ? sum.globalConstraints : [];
+  if (constraints.length > 0) {
+    lines.push(`全局约束 (${constraints.length}):`);
+    for (const rule of constraints) {
+      lines.push(`  - ${rule}`);
+    }
   }
   lines.push(`进度: ${buildProgressBar(counts.completionRate)} ${counts.completionRate}% (${counts.completed}/${counts.totalTasks})`);
   lines.push(
@@ -353,6 +457,19 @@ function renderTerminal(plan, summary, options = {}) {
     }
   }
 
+  const closingChecks = Array.isArray(sum.closingChecks) ? sum.closingChecks : [];
+  if (closingChecks.length > 0) {
+    lines.push('');
+    lines.push(`收尾检查 (${closingChecks.length}):`);
+    for (const check of closingChecks) {
+      const meta = getStatusMeta(check.status);
+      lines.push(`  ${paint(check.status, meta.badge)} ${check.id} ${check.title}`);
+      if (check.statusReason) {
+        lines.push(`     原因: ${check.statusReason}`);
+      }
+    }
+  }
+
   const history = Array.isArray(safePlan.history) ? safePlan.history : [];
   if (maxHistory > 0 && history.length > 0) {
     const shown = history.slice(-maxHistory);
@@ -410,12 +527,20 @@ function renderBrief(plan, summary) {
     `下一批可执行 (readyTasks): ${readyItems.length > 0 ? readyItems.join(' ; ') : '无'}`,
     `阶段进度: ${phaseProgress.length > 0 ? phaseProgress.join(' | ') : '无阶段'}`,
   ];
+  const constraints = Array.isArray(sum.globalConstraints) ? sum.globalConstraints : [];
+  if (constraints.length > 0) {
+    lines.push(`全局约束 (${constraints.length}): ${constraints.join(' ; ')}`);
+  }
+  const closingChecks = Array.isArray(sum.closingChecks) ? sum.closingChecks : [];
+  if (closingChecks.length > 0) {
+    lines.push(`收尾检查 (${closingChecks.length}): ${closingChecks.map((c) => `${c.id}[${getStatusMeta(c.status).label}]`).join(' | ')}`);
+  }
 
   return `${lines.join('\n')}\n`;
 }
 
 function escapeMdInline(value) {
-  return String(value === null || value === undefined ? '' : value).replace(/\r?\n/g, ' ');
+  return String(value === null || value === undefined ? '' : value).replace(/\r\n|\r|\n/g, ' ');
 }
 
 function renderMarkdown(plan, summary, options = {}) {
@@ -433,6 +558,15 @@ function renderMarkdown(plan, summary, options = {}) {
   lines.push(`- **updatedAt**: \`${escapeMdInline(safePlan.updatedAt || sum.updatedAt || '-')}\``);
   lines.push(`- **renderedAt**: \`${escapeMdInline(renderedAt)}\``);
   lines.push(`- **goal**: ${escapeMdInline(safePlan.goal || '（无）')}`);
+  const constraints = Array.isArray(sum.globalConstraints) ? sum.globalConstraints : [];
+  if (constraints.length > 0) {
+    lines.push('');
+    lines.push('## 全局约束');
+    lines.push('');
+    for (const rule of constraints) {
+      lines.push(`- ${escapeMdInline(rule)}`);
+    }
+  }
   lines.push('');
   lines.push('| 已完成 | 未完成 | 进行中 | 无法完成 | 出错 | 已归档 | 总任务 | 完成率 |');
   lines.push('| --- | --- | --- | --- | --- | --- | --- | --- |');
@@ -497,6 +631,21 @@ function renderMarkdown(plan, summary, options = {}) {
     }
   }
 
+  const closingChecks = Array.isArray(sum.closingChecks) ? sum.closingChecks : [];
+  if (closingChecks.length > 0) {
+    lines.push('');
+    lines.push('## 收尾检查');
+    lines.push('');
+    for (const check of closingChecks) {
+      const checkMeta = getStatusMeta(check.status);
+      const box = check.status === 'completed' ? 'x' : ' ';
+      lines.push(`- [${box}] **${checkMeta.badge}** \`${escapeMdInline(check.id)}\` ${escapeMdInline(check.title)}`);
+      if (check.statusReason) {
+        lines.push(`  - **statusReason**: ${escapeMdInline(check.statusReason)}`);
+      }
+    }
+  }
+
   const history = Array.isArray(safePlan.history) ? safePlan.history : [];
   const truncatedNote = safePlan.truncatedHistoryCount ? `，已截断 ${safePlan.truncatedHistoryCount} 条` : '';
   lines.push('');
@@ -538,8 +687,38 @@ function renderHtml(plan, summary, options = {}) {
   const renderedAt = options.renderedAt || new Date().toISOString();
   const blockedMap = buildBlockedMap(sum);
   const phases = Array.isArray(safePlan.phases) ? safePlan.phases : [];
+  const constraints = Array.isArray(sum.globalConstraints) ? sum.globalConstraints : [];
+  const closingChecks = Array.isArray(sum.closingChecks) ? sum.closingChecks : [];
   const history = Array.isArray(safePlan.history) ? safePlan.history : [];
   const archived = Array.isArray(safePlan.archived) ? safePlan.archived : [];
+
+  const constraintsHtml = constraints.length > 0
+    ? `<section class="card" aria-label="全局约束">
+        <h2>全局约束 (${constraints.length})</h2>
+        <ul class="log-list">
+          ${constraints.map((rule) => `<li>${escapeHtml(rule)}</li>`).join('\n          ')}
+        </ul>
+      </section>`
+    : '';
+
+  const closingChecksHtml = closingChecks.length > 0
+    ? `<section class="card" aria-label="收尾检查">
+        <h2>收尾检查 (${closingChecks.length})</h2>
+        <ul class="task-list">
+          ${closingChecks.map((check) => {
+            const checkMeta = getStatusMeta(check.status);
+            return `<li class="closing-check-item status-${escapeHtml(check.status)}" data-check-id="${escapeHtml(check.id)}" data-status="${escapeHtml(check.status)}">
+              <div class="task-head">
+                <span class="badge badge-${escapeHtml(check.status)}">${escapeHtml(checkMeta.badge)}</span>
+                <code class="task-id">${escapeHtml(check.id)}</code>
+                <span class="task-title">${escapeHtml(check.title)}</span>
+              </div>
+              ${check.statusReason ? `<div class="task-meta"><div class="meta-reason"><span class="meta-label">状态原因:</span> ${escapeHtml(check.statusReason)}</div></div>` : ''}
+            </li>`;
+          }).join('\n          ')}
+        </ul>
+      </section>`
+    : '';
 
   const warningsHtml = sum.dependencyWarnings.length > 0
     ? `<section class="alert-banner" role="alert" aria-label="依赖告警">
@@ -768,17 +947,17 @@ function renderHtml(plan, summary, options = {}) {
     }
     .phase-goal, .phase-meta { margin: 4px 0 10px; font-size: 0.92rem; color: var(--muted); }
     .task-list { list-style: none; margin: 10px 0 0; padding: 0; }
-    .task-item {
+    .task-item, .closing-check-item {
       border: 1px solid var(--border);
       border-left: 4px solid var(--pending);
       border-radius: 8px;
       padding: 10px 12px;
       margin-bottom: 10px;
     }
-    .task-item.status-completed { border-left-color: var(--completed); }
-    .task-item.status-in_progress { border-left-color: var(--in-progress); background: #f0f9ff; }
-    .task-item.status-impossible { border-left-color: var(--impossible); }
-    .task-item.status-error { border-left-color: var(--error); background: #fef2f2; }
+    .task-item.status-completed, .closing-check-item.status-completed { border-left-color: var(--completed); }
+    .task-item.status-in_progress, .closing-check-item.status-in_progress { border-left-color: var(--in-progress); background: #f0f9ff; }
+    .task-item.status-impossible, .closing-check-item.status-impossible { border-left-color: var(--impossible); }
+    .task-item.status-error, .closing-check-item.status-error { border-left-color: var(--error); background: #fef2f2; }
     .task-item.is-hidden { display: none; }
     .task-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
     .task-id { font-weight: 700; font-size: 0.88rem; }
@@ -860,6 +1039,7 @@ function renderHtml(plan, summary, options = {}) {
     </header>
 
     ${warningsHtml}
+    ${constraintsHtml}
 
     <nav class="filter-bar" role="toolbar" aria-label="按任务状态筛选">
       <button type="button" class="filter-btn" data-filter="all" aria-pressed="true">全部 (${counts.totalTasks})</button>
@@ -873,6 +1053,8 @@ function renderHtml(plan, summary, options = {}) {
     <section aria-label="阶段与任务列表">
       ${phasesHtml}
     </section>
+
+    ${closingChecksHtml}
 
     <details class="card">
       <summary>变更历史 (${history.length} 条${escapeHtml(truncatedNote)})</summary>

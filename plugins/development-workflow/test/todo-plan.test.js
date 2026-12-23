@@ -69,6 +69,20 @@ function readPlanJson(planFile) {
   return JSON.parse(fs.readFileSync(planFile, 'utf8'));
 }
 
+function completedTaskPlan(file, options = {}) {
+  return store.initPlan({
+    file,
+    title: 'Export',
+    goal: 'Publish a report',
+    phases: [{ id: 'P1', title: 'Write', tasks: [{ id: 'T1', title: 'Save', status: 'completed' }] }],
+    ...options,
+  }).plan;
+}
+
+function planError(code) {
+  return (err) => err instanceof store.TodoPlanError && err.code === code && err.exitCode === 2;
+}
+
 function mustJson(args, options = {}) {
   const res = runCliSync(['--json', ...args], options);
   assert.strictEqual(res.status, 0, `expected exit 0 for ${args.join(' ')}, got ${res.status}: ${res.stdout} ${res.stderr}`);
@@ -117,6 +131,7 @@ async function main() {
       'resolvePlanPath', 'resolveSidecarPath', 'validatePlan', 'derivePhaseStatus', 'getSummary',
       'checkComplete', 'initPlan', 'configureViews', 'loadAndValidate', 'startTask', 'claimNextTask',
       'pauseTask', 'completeTask', 'reopenTask', 'markImpossible', 'markError', 'setTaskStatus',
+      'addClosingCheck', 'setClosingCheck', 'setGlobalConstraints',
       'addPhase', 'updatePhase', 'removePhase', 'reorderPhases', 'addTask', 'updateTask',
       'splitTask', 'removeTask', 'reorderTasks', 'applyPatch', 'statusPlan', 'checkCompletePlan', 'recoverLock',
     ]) {
@@ -155,6 +170,522 @@ async function main() {
     const inProc = await cli.runCli(['--json', 'status', '--file', planFile], silentIo());
     assert.strictEqual(inProc.exitCode, 0);
     assert.strictEqual(inProc.payload.planId, plan.planId);
+  });
+
+  await test('rejects unclosed fences independently in each plan text field', async (tmpDir) => {
+    const plan = completedTaskPlan(path.join(tmpDir, 'plan.json'));
+    const phase = plan.phases[0];
+    const task = phase.tasks[0];
+    const check = { id: 'C1', title: 'Read back', status: 'completed' };
+    plan.globalConstraints = ['Keep units'];
+    plan.closingChecks = [check];
+    for (const [target, key, text] of [
+      [plan, 'title', 'Title\n```js\nopen'],
+      [plan, 'goal', 'Intro\n```js\nbody'],
+      [phase, 'title', 'Phase\n~~~\nopen'],
+      [phase, 'goal', '   ````md\r\n```'],
+      [task, 'title', 'Task\n```\nopen'],
+      [task, 'acceptance', '~~~text\r~~~trailing'],
+      [task, 'note', '```\n~~~'],
+      [task, 'statusReason', '~~~\n    ~~~'],
+      [plan.globalConstraints, 0, '~~~~\n~~~'],
+      [check, 'title', '```\n  ``` more'],
+      [check, 'statusReason', '~~~`example`\nbody'],
+      [plan, 'goal', '~~~unclosed~~~'],
+    ]) {
+      const before = target[key];
+      target[key] = text;
+      assert.throws(() => store.validatePlan(plan), planError('INVALID_SCHEMA'), text);
+      target[key] = before;
+    }
+    task.evidence = ['ok.log', 'bad\n```\nopen'];
+    assert.throws(() => store.validatePlan(plan), planError('INVALID_SCHEMA'));
+    task.evidence = [];
+  });
+
+  await test('legacy plans accept nested shorter fences, inline spans and indented code', async (tmpDir) => {
+    const file = path.join(tmpDir, 'plan.json');
+    const plan = completedTaskPlan(file, { goal: '    ```plain text' });
+    assert(!Object.hasOwn(plan, 'globalConstraints') && !Object.hasOwn(plan, 'closingChecks'));
+    for (const goal of [
+      'inline ```code```',
+      'prefix ~~~inline~~~',
+      '```code```',
+      '```js `info`',
+      '~~~info~~~\ncode\n~~~',
+      '\t~~~',
+      '  ``',
+      '   ````md\r\n```js\r\ncode\r\n```\r\n   ````` \t',
+      '~~~`info`\r```\r~~~~\t\r```\r```',
+    ]) {
+      store.validatePlan({ ...plan, goal });
+    }
+    store.validatePlan({ ...plan, globalConstraints: ['prefix ~~~inline~~~', '  Keep units  '] });
+    const normalizedCheck = { id: 'C1', title: '  Check trim  ', status: 'completed' };
+    const validated = store.validatePlan({ ...plan, globalConstraints: ['  Keep units  '], closingChecks: [normalizedCheck] });
+    assert.strictEqual(validated.globalConstraints[0], 'Keep units');
+    assert.strictEqual(validated.closingChecks[0].title, 'Check trim');
+    assert.strictEqual(store.checkCompletePlan({ file }).code, 'PLAN_COMPLETE');
+  });
+
+  await test('invalid fences cannot change the published task or its revision', async (tmpDir) => {
+    const file = path.join(tmpDir, 'plan.json');
+    const original = completedTaskPlan(file);
+    assert.throws(() => store.updateTask({ file, taskId: 'T1', note: '~~~\nopen' }), planError('INVALID_SCHEMA'));
+    assert.deepStrictEqual(readPlanJson(file), original);
+  });
+
+  await test('global constraints require a nonempty array of safe nonblank strings', async (tmpDir) => {
+    const file = path.join(tmpDir, 'plan.json');
+    const plan = completedTaskPlan(file);
+    for (const globalConstraints of [null, 'rule', [], [42], ['ok', ' \t'], ['bad\0text'], ['```']]) {
+      assert.throws(() => store.validatePlan({ ...plan, globalConstraints }), planError('INVALID_SCHEMA'));
+    }
+    const unsafe = { globalConstraints: ['bad\x1btext'] };
+    assert.throws(() => completedTaskPlan(file, { force: true, ...unsafe }), planError('INVALID_SCHEMA'));
+    assert.deepStrictEqual(readPlanJson(file), plan);
+    fs.writeFileSync(file, JSON.stringify({ ...plan, ...unsafe }));
+    mustFailJson(['validate', '--file', file], 2, 'INVALID_SCHEMA');
+  });
+
+  await test('closing checks require unique valid IDs, safe titles, known states and reasons', async (tmpDir) => {
+    const plan = completedTaskPlan(path.join(tmpDir, 'plan.json'));
+    const valid = { id: 'C1', title: 'Compare totals', status: 'completed', statusReason: null };
+    const validate = (closingChecks) => store.validatePlan({ ...plan, closingChecks });
+    store.validatePlan({ ...plan, closingChecks: [valid] });
+    for (const value of [null, {}, [null], [[]], [1], [{}]]) {
+      assert.throws(() => validate(value), planError('INVALID_SCHEMA'));
+    }
+    for (const item of [
+      { id: 'x y' }, { id: 1 }, { id: 'x'.repeat(81) }, { title: 0 }, { title: ' ' },
+      { title: 'bad\0' }, { status: 'done' }, { statusReason: false }, { statusReason: '\x1b' },
+      { extraUnknownField: 'nope' },
+    ]) {
+      assert.throws(() => validate([{ ...valid, ...item }]), planError('INVALID_SCHEMA'));
+    }
+    assert.throws(() => validate([valid, { ...valid }]), planError('DUPLICATE_ID'));
+    assert.throws(() => validate([{ ...valid, id: 'T1' }]), planError('DUPLICATE_ID'));
+    for (const status of ['error', 'impossible']) {
+      for (const statusReason of [undefined, null, 42, ' \n']) {
+        assert.throws(() => validate([{ ...valid, status, statusReason }]), planError('REASON_REQUIRED'));
+      }
+    }
+  });
+
+  await test('each unfinished closing check blocks completion even when every task is done', async (tmpDir) => {
+    const file = path.join(tmpDir, 'plan.json');
+    const plan = completedTaskPlan(file);
+    const first = { id: 'C1', title: 'Compare totals', status: 'completed' };
+    for (const status of ['pending', 'in_progress', 'error', 'impossible']) {
+      const closingChecks = [first, { id: 'C2', title: 'Read back', status, statusReason: 'Missing reader' }];
+      const candidate = { ...plan, closingChecks };
+      const result = store.checkComplete(store.validatePlan(candidate));
+      assert.strictEqual(result.code, 'PLAN_INCOMPLETE');
+      assert.strictEqual(result.summary.isComplete, false);
+      assert.strictEqual(result.summary.counts.completed, 1);
+      assert.deepStrictEqual(result.summary.closingChecks, closingChecks);
+      fs.writeFileSync(file, JSON.stringify(candidate));
+      const cliResult = mustFailJson(['check-complete', '--file', file], 1, 'PLAN_INCOMPLETE');
+      assert.deepStrictEqual(cliResult.summary.closingChecks, closingChecks);
+    }
+    const emptyPlan = store.initPlan({ file: path.join(tmpDir, 'empty.json'), title: 'Empty', goal: 'Test' }).plan;
+    emptyPlan.closingChecks = [{ id: 'C1', title: 'Check', status: 'pending' }];
+    assert.strictEqual(store.checkComplete(emptyPlan).code, 'PLAN_EMPTY');
+  });
+
+  await test('init and later changes preserve plan constraints and completed closing checks', async (tmpDir) => {
+    const file = path.join(tmpDir, 'plan.json');
+    const globalConstraints = ['Keep units', '````md\n```\n````'];
+    const closingChecks = [{ id: 'C1', title: 'Check inline ```code```', status: 'completed' }];
+    completedTaskPlan(file, { globalConstraints, closingChecks });
+    store.updateTask({ file, taskId: 'T1', note: '~~~\nread back\n~~~' });
+    const plan = readPlanJson(file);
+    assert.deepStrictEqual(plan.globalConstraints, globalConstraints);
+    assert.deepStrictEqual(plan.closingChecks, closingChecks);
+    const done = mustJson(['check-complete', '--file', file]);
+    assert.strictEqual(done.code, 'PLAN_COMPLETE');
+    assert.deepStrictEqual(done.summary.closingChecks, closingChecks);
+    plan.phases[0].tasks[0].status = 'pending';
+    assert.strictEqual(store.checkComplete(plan).code, 'PLAN_INCOMPLETE');
+  });
+
+  await test('closingChecks and globalConstraints support locked transactional updates via store and apply CLI', async (tmpDir) => {
+    const file = path.join(tmpDir, 'plan.json');
+    completedTaskPlan(file, {
+      closingChecks: [{ id: 'C1', title: 'Verify global invariants', status: 'pending' }],
+    });
+    mustFailJson(['check-complete', '--file', file], 1, 'PLAN_INCOMPLETE');
+
+    assert.throws(
+      () => store.setClosingCheck({ file, id: 'C1', status: 'completed', actor: 'w1', role: 'author' }),
+      (err) => err instanceof store.TodoPlanError && err.code === 'ROLE_FORBIDDEN' && err.exitCode === 3,
+    );
+    assert.throws(
+      () => store.setClosingCheck({ file, id: 'MISSING', status: 'completed' }),
+      (err) => err instanceof store.TodoPlanError && err.code === 'NOT_FOUND' && err.exitCode === 2,
+    );
+    assert.throws(
+      () => store.setClosingCheck({ file, id: 'C1', status: 'error', role: 'verifier', actor: 'v1' }),
+      (err) => err instanceof store.TodoPlanError && err.code === 'REASON_REQUIRED' && err.exitCode === 2,
+    );
+
+    const revBefore = readPlanJson(file).revision;
+    const inProg = store.setClosingCheck({
+      file,
+      id: 'C1',
+      status: 'in_progress',
+      role: 'verifier',
+      actor: 'v1',
+      expectedRevision: revBefore,
+    });
+    assert.strictEqual(inProg.revision, revBefore + 1);
+    assert.strictEqual(inProg.plan.closingChecks[0].status, 'in_progress');
+    assert.strictEqual(inProg.plan.history.at(-1).action, 'set_closing_check');
+
+    const errRes = mustJson(['apply', '--file', file, '--role', 'verifier', '--actor', 'v1', '--stdin'], {
+      input: JSON.stringify({
+        ops: [{ op: 'set_closing_check', id: 'C1', status: 'error', reason: 'stale unit' }],
+      }),
+    });
+    assert.strictEqual(errRes.plan.closingChecks[0].statusReason, 'stale unit');
+    mustFailJson(['check-complete', '--file', file], 1, 'PLAN_INCOMPLETE');
+
+    const fixed = mustJson(['apply', '--file', file, '--stdin'], {
+      input: JSON.stringify({
+        ops: [
+          { op: 'set_closing_check', id: 'C1', status: 'completed', reason: 'unit aligned' },
+          { op: 'add_closing_check', id: 'C2', title: 'Confirm docs', status: 'completed' },
+          { op: 'set_global_constraints', globalConstraints: ['prefix ~~~inline~~~', 'Keep zero jargon'] },
+        ],
+      }),
+    });
+    assert.strictEqual(fixed.plan.closingChecks[0].statusReason, null);
+    assert.strictEqual(fixed.plan.closingChecks.length, 2);
+    assert.deepStrictEqual(fixed.plan.globalConstraints, ['prefix ~~~inline~~~', 'Keep zero jargon']);
+    const completeRes = mustJson(['check-complete', '--file', file]);
+    assert.strictEqual(completeRes.code, 'PLAN_COMPLETE');
+    assert.strictEqual(completeRes.summary.closingChecks.length, 2);
+
+    // Direct CLI subcommands + init --stdin + render views (terminal/brief/markdown/html + XSS escape)
+    const cliPlan = path.join(tmpDir, 'cli-plan.json');
+    mustJson(['init', '--file', cliPlan, '--title', 'CLI Plan', '--goal', 'Verify views', '--stdin'], {
+      input: JSON.stringify({
+        globalConstraints: ['Enforce <tag> safety'],
+        closingChecks: [{ id: 'C1', title: 'Check <script>alert(1)</script>', status: 'pending' }],
+        phases: [{ id: 'P1', title: 'Build', tasks: [{ id: 'T1', title: 'Done', status: 'completed' }] }],
+      }),
+    });
+    mustFailJson(['check-complete', '--file', cliPlan], 1, 'PLAN_INCOMPLETE');
+    mustFailJson(['set-closing-check', 'C1', '--file', cliPlan, '--status', 'completed', '--actor', 'w1', '--role', 'author'], 3, 'ROLE_FORBIDDEN');
+    mustJson(['set-closing-check', 'C1', '--file', cliPlan, '--status', 'completed', '--role', 'verifier', '--actor', 'v1', '--reason', 'verified']);
+    mustJson(['add-closing-check', '--file', cliPlan, '--id', 'C2', '--title', 'Second check', '--status', 'completed']);
+    mustJson(['set-global-constraints', '--file', cliPlan, '--global-constraint', 'Rule <one>', '--global-constraint', 'Rule two']);
+    const cliDone = mustJson(['check-complete', '--file', cliPlan]);
+    assert.strictEqual(cliDone.code, 'PLAN_COMPLETE');
+
+    for (const [fmt, token] of [
+      ['text', 'Rule <one>'],
+      ['brief', 'C1'],
+      ['markdown', 'Check <script>alert(1)</script>'],
+    ]) {
+      const out = runCliSync(['render', '--file', cliPlan, '--format', fmt]);
+      assert.strictEqual(out.status, 0);
+      assert(out.stdout.includes(token), `${fmt} render missing ${token}`);
+      assert(out.stdout.includes('C2'), `${fmt} render missing C2`);
+    }
+    const htmlOut = runCliSync(['render', '--file', cliPlan, '--format', 'html']);
+    assert.strictEqual(htmlOut.status, 0);
+    assert(htmlOut.stdout.includes('Rule &lt;one&gt;'), 'html must escape globalConstraints');
+    assert(htmlOut.stdout.includes('Check &lt;script&gt;alert(1)&lt;/script&gt;'), 'html must escape closingChecks');
+    assert(!htmlOut.stdout.includes('Check <script>alert(1)</script>'), 'raw script tag must not leak into html body');
+
+    // B04: bare CR (\r) must be escaped to space in markdown inline rendering
+    const bareCrPlan = completedTaskPlan(path.join(tmpDir, 'bare-cr.json'), {
+      goal: 'Line1\rLine2',
+      globalConstraints: ['Rule1\rRule2'],
+      closingChecks: [{ id: 'C1', title: 'Check1\rCheck2', status: 'completed' }],
+    });
+    const bareCrMd = render.renderMarkdown(bareCrPlan, store.getSummary(bareCrPlan));
+    assert(!bareCrMd.includes('\r'), 'renderMarkdown must strip bare \\r carriage returns');
+    assert(bareCrMd.includes('Line1 Line2') && bareCrMd.includes('Rule1 Rule2') && bareCrMd.includes('Check1 Check2'));
+
+    // B02 & B03: in-memory checkComplete validates closingChecks/globalConstraints, rejects sparse arrays,
+    // ignores prototype-inherited fields, and resists overridden Array.prototype.every / instance .every
+    const badCheckTargets = [
+      false,
+      null,
+      'invalid',
+      // eslint-disable-next-line no-sparse-arrays
+      [,],
+      [{ id: 'C1', title: 'Missing status' }],
+    ];
+    for (const badChecks of badCheckTargets) {
+      assert.throws(
+        () => store.checkComplete({ ...bareCrPlan, closingChecks: badChecks }),
+        planError('INVALID_SCHEMA'),
+      );
+    }
+    assert.throws(
+      () => store.checkComplete({ ...bareCrPlan, globalConstraints: [] }),
+      planError('INVALID_SCHEMA'),
+    );
+    const protoInheritedCheck = Object.create({ id: 'C9', title: 'Inherited', status: 'completed' });
+    assert.throws(
+      () => store.validatePlan({ ...bareCrPlan, closingChecks: [protoInheritedCheck] }),
+      planError('INVALID_SCHEMA'),
+    );
+    const spoofedEveryArray = [{ id: 'C1', title: 'Pending', status: 'pending' }];
+    spoofedEveryArray.every = () => true;
+    const spoofedPlan = { ...bareCrPlan, closingChecks: spoofedEveryArray };
+    assert.strictEqual(store.checkComplete(spoofedPlan).code, 'PLAN_INCOMPLETE');
+    assert.strictEqual(render.renderBrief(spoofedPlan).includes('C1[未完成]'), true);
+    const fallbackHtml = render.renderHtml({ ...bareCrPlan, closingChecks: spoofedEveryArray });
+    assert(fallbackHtml.includes('data-status="pending"'));
+
+    // S2-1: omitting summary when closingChecks is non-array must keep checksComplete=false (PLAN_INCOMPLETE)
+    // and ignore prototype-inherited globalConstraints across renderers; in-memory checkComplete must throw
+    // INVALID_SCHEMA on sparse/invalid phases, tasks, or dependsOn and resist spoofed .every() on dependencies/tasks
+    for (const badChecks of [false, null, {}]) {
+      const rawBadPlan = { ...bareCrPlan, closingChecks: badChecks };
+      const termOut = render.renderTerminal(rawBadPlan, undefined, { noColor: true });
+      const mdOut = render.renderMarkdown(rawBadPlan);
+      const htmlBadOut = render.renderHtml(rawBadPlan);
+      assert(typeof termOut === 'string' && termOut.includes(bareCrPlan.title));
+      assert(typeof mdOut === 'string' && mdOut.includes(bareCrPlan.title));
+      const snapMatch = htmlBadOut.match(/<script id="dw-todo-plan-data" type="application\/json">([\s\S]*?)<\/script>/);
+      assert(snapMatch, 'html output must include embedded snapshot script');
+      const snapshot = JSON.parse(snapMatch[1]);
+      assert.strictEqual(snapshot.summary.isComplete, false, `closingChecks=${String(badChecks)} must set isComplete=false`);
+      assert.strictEqual(snapshot.summary.completeGateCode, 'PLAN_INCOMPLETE', `closingChecks=${String(badChecks)} must set PLAN_INCOMPLETE`);
+    }
+    const protoConstraintsPlan = Object.assign(
+      Object.create({ globalConstraints: ['InheritedProtoRule'] }),
+      bareCrPlan,
+    );
+    delete protoConstraintsPlan.globalConstraints;
+    assert(!render.renderTerminal(protoConstraintsPlan, undefined, { noColor: true }).includes('InheritedProtoRule'));
+    assert(!render.renderMarkdown(protoConstraintsPlan).includes('InheritedProtoRule'));
+    assert(!render.renderHtml(protoConstraintsPlan).includes('InheritedProtoRule'));
+
+    const { dependsOn: _missingPhaseDeps, ...phaseWithoutDeps } = bareCrPlan.phases[0];
+    // eslint-disable-next-line no-sparse-arrays
+    const sparsePhases = new Array(1);
+    for (const badPhases of [
+      sparsePhases,
+      [{ id: 'P1', title: 'P1', goal: '', dependsOn: [], tasks: null }],
+      [phaseWithoutDeps],
+      [{ ...bareCrPlan.phases[0], dependsOn: 'bad' }],
+    ]) {
+      assert.throws(
+        () => store.checkComplete({ ...bareCrPlan, phases: badPhases }),
+        planError('INVALID_SCHEMA'),
+      );
+    }
+
+    const spoofedTasks = [{ id: 'T1', title: 'Pending', status: 'pending', dependsOn: [] }];
+    spoofedTasks.every = () => true;
+    const spoofedTaskArrayPlan = {
+      ...bareCrPlan,
+      closingChecks: [{ id: 'C1', title: 'Done', status: 'completed' }],
+      phases: [{ id: 'P1', title: 'P1', goal: '', dependsOn: [], tasks: spoofedTasks }],
+    };
+    assert.strictEqual(store.checkComplete(spoofedTaskArrayPlan).code, 'PLAN_INCOMPLETE');
+
+    const spoofedPhaseDeps = ['P1'];
+    spoofedPhaseDeps.every = () => true;
+    const spoofedTaskDeps = ['T1'];
+    spoofedTaskDeps.every = () => true;
+    const spoofedDepsPlan = {
+      ...bareCrPlan,
+      closingChecks: [{ id: 'C1', title: 'Done', status: 'completed' }],
+      phases: [
+        { id: 'P1', title: 'P1', goal: '', dependsOn: [], tasks: [{ id: 'T1', title: 'Pending 1', status: 'pending', dependsOn: [] }] },
+        { id: 'P2', title: 'P2', goal: '', dependsOn: spoofedPhaseDeps, tasks: [{ id: 'T2', title: 'Pending 2', status: 'pending', dependsOn: spoofedTaskDeps }] },
+      ],
+    };
+    const depCheck = store.checkComplete(spoofedDepsPlan);
+    assert.strictEqual(depCheck.code, 'PLAN_INCOMPLETE');
+    assert.deepStrictEqual(depCheck.summary.readyTasks.map((t) => t.id), ['T1']);
+
+    // S2-01: set-global-constraints missing args / invalid shapes fail without wiping existing constraints
+    const gcPlan = readPlanJson(cliPlan);
+    const gcBeforeRev = gcPlan.revision;
+    assert.deepStrictEqual(gcPlan.globalConstraints, ['Rule <one>', 'Rule two']);
+    mustFailJson(['set-global-constraints', '--file', cliPlan], 2, 'INVALID_ARGUMENT');
+    mustFailJson(['set-global-constraints', '--file', cliPlan, '--clear', 'false'], 2, 'INVALID_ARGUMENT');
+    mustFailJson(['set-global-constraints', '--file', cliPlan, '--clear', '--global-constraint', 'Conflict'], 2, 'INVALID_ARGUMENT');
+    mustFailJson(['set-global-constraints', '--file', cliPlan, '--stdin'], 2, 'INVALID_ARGUMENT', {
+      input: JSON.stringify({ clear: 'false' }),
+    });
+    mustFailJson(['set-global-constraints', '--file', cliPlan, '--stdin'], 2, 'INVALID_ARGUMENT', {
+      input: JSON.stringify({ clear: 1 }),
+    });
+    mustFailJson(['set-global-constraints', '--file', cliPlan, '--stdin'], 2, 'INVALID_ARGUMENT', {
+      input: JSON.stringify({ clear: false }),
+    });
+    mustFailJson(['apply', '--file', cliPlan, '--stdin'], 2, 'INVALID_ARGUMENT', {
+      input: JSON.stringify({ ops: [{ op: 'set_global_constraints', globalConstrainst: ['typo'] }] }),
+    });
+    mustFailJson(['apply', '--file', cliPlan, '--stdin'], 2, 'INVALID_ARGUMENT', {
+      input: JSON.stringify({ ops: [{ op: 'set_global_constraints', clear: 'false' }] }),
+    });
+    for (const badConstraints of [undefined, [], {}, 'scalar', ['  '], [42]]) {
+      assert.throws(
+        () => store.setGlobalConstraints({ file: cliPlan, globalConstraints: badConstraints }),
+        planError('INVALID_ARGUMENT'),
+      );
+    }
+    assert.throws(
+      () => store.setGlobalConstraints({ file: cliPlan, clear: 'false' }),
+      planError('INVALID_ARGUMENT'),
+    );
+    const gcAfterBad = readPlanJson(cliPlan);
+    assert.strictEqual(gcAfterBad.revision, gcBeforeRev);
+    assert.deepStrictEqual(gcAfterBad.globalConstraints, ['Rule <one>', 'Rule two']);
+    mustJson(['set-global-constraints', '--file', cliPlan, '--stdin'], {
+      input: JSON.stringify({ clear: false, globalConstraints: ['Rule <one>', 'Rule two'] }),
+    });
+    mustJson(['set-global-constraints', '--file', cliPlan, '--clear']);
+    assert.strictEqual(Object.hasOwn(readPlanJson(cliPlan), 'globalConstraints'), false);
+    store.setGlobalConstraints({ file: cliPlan, globalConstraints: ['Restored rule'] });
+    store.setGlobalConstraints({ file: cliPlan, globalConstraints: null });
+    assert.strictEqual(Object.hasOwn(readPlanJson(cliPlan), 'globalConstraints'), false);
+
+    // S2-02 & S2-06: in-memory checkComplete must be read-only on frozen plans and validate IDs, DAG, evidence, reasons
+    const deepFreeze = (obj) => {
+      if (!obj || typeof obj !== 'object') return obj;
+      Object.freeze(obj);
+      for (const k of Object.keys(obj)) deepFreeze(obj[k]);
+      return obj;
+    };
+    const frozenValidPlan = deepFreeze({
+      ...bareCrPlan,
+      globalConstraints: ['  Untrimmed rule  '],
+      closingChecks: [{ id: 'C1', title: '  Untrimmed check  ', status: 'completed' }],
+    });
+    assert.strictEqual(store.checkComplete(frozenValidPlan).code, 'PLAN_COMPLETE');
+
+    const dupTaskPlan = {
+      ...bareCrPlan,
+      phases: [{
+        id: 'P1',
+        title: 'Build',
+        goal: '',
+        dependsOn: [],
+        tasks: [
+          { id: 'T1', title: 'First', status: 'completed', dependsOn: [] },
+          { id: 'T1', title: 'Dup', status: 'completed', dependsOn: [] },
+        ],
+      }],
+    };
+    assert.throws(() => store.checkComplete(dupTaskPlan), planError('DUPLICATE_ID'));
+    assert.throws(
+      () => store.checkComplete({
+        ...bareCrPlan,
+        phases: [{
+          id: 'P1',
+          title: 'Build',
+          goal: '',
+          dependsOn: [],
+          tasks: [{ id: 'T1', title: 'Dangling', status: 'completed', dependsOn: ['NO_SUCH_TASK'] }],
+        }],
+      }),
+      (err) => err instanceof store.TodoPlanError && err.code === 'DEPENDENCY_MISSING' && err.exitCode === 2,
+    );
+    assert.throws(
+      () => store.checkComplete({
+        ...bareCrPlan,
+        phases: [
+          { id: 'P1', title: 'P1', goal: '', dependsOn: ['P2'], tasks: [{ id: 'T1', title: 'A', status: 'completed', dependsOn: [] }] },
+          { id: 'P2', title: 'P2', goal: '', dependsOn: ['P1'], tasks: [{ id: 'T2', title: 'B', status: 'completed', dependsOn: [] }] },
+        ],
+      }),
+      (err) => err instanceof store.TodoPlanError && err.code === 'DEPENDENCY_CYCLE' && err.exitCode === 2,
+    );
+    // W3-S2-D: joint phase + task dependency cycle must throw DEPENDENCY_CYCLE (not PLAN_COMPLETE)
+    const baseTask = bareCrPlan.phases[0].tasks[0];
+    const crossLevelDeadlockPlan = {
+      ...bareCrPlan,
+      phases: [
+        { id: 'P1', title: 'P1', goal: '', dependsOn: [], tasks: [{ ...baseTask, id: 'T1', title: 'A', status: 'completed', dependsOn: ['T2'] }] },
+        { id: 'P2', title: 'P2', goal: '', dependsOn: ['P1'], tasks: [{ ...baseTask, id: 'T2', title: 'B', status: 'completed', dependsOn: [] }] },
+      ],
+    };
+    assert.throws(
+      () => store.checkComplete(crossLevelDeadlockPlan),
+      (err) => err instanceof store.TodoPlanError && err.code === 'DEPENDENCY_CYCLE' && err.exitCode === 2,
+    );
+    assert.throws(
+      () => store.validatePlan(structuredClone(crossLevelDeadlockPlan)),
+      (err) => err instanceof store.TodoPlanError && err.code === 'DEPENDENCY_CYCLE' && err.exitCode === 2,
+    );
+    const deadlockFile = path.join(tmpDir, 'deadlock-cycle.json');
+    mustJson(['init', '--file', deadlockFile, '--title', 'Deadlock', '--goal', 'Check']);
+    mustJson(['add-phase', '--file', deadlockFile, '--id', 'P1', '--title', 'P1', '--goal', 'G1']);
+    mustJson(['add-phase', '--file', deadlockFile, '--id', 'P2', '--title', 'P2', '--goal', 'G2', '--depends-on', 'P1']);
+    mustJson(['add-task', '--file', deadlockFile, '--id', 'T1', '--phase', 'P1', '--title', 'T1']);
+    mustJson(['add-task', '--file', deadlockFile, '--id', 'T2', '--phase', 'P2', '--title', 'T2']);
+    mustFailJson(['update-task', 'T1', '--file', deadlockFile, '--depends-on', 'T2'], 2, 'DEPENDENCY_CYCLE');
+    for (const badEvidence of [[null], ['   '], ['```\nunclosed']]) {
+      assert.throws(
+        () => store.checkComplete({
+          ...bareCrPlan,
+          phases: [{
+            id: 'P1',
+            title: 'Build',
+            goal: '',
+            dependsOn: [],
+            tasks: [{ id: 'T1', title: 'Bad ev', status: 'completed', dependsOn: [], evidence: badEvidence }],
+          }],
+        }),
+        planError('INVALID_SCHEMA'),
+      );
+    }
+    assert.throws(
+      () => store.checkComplete({
+        ...bareCrPlan,
+        phases: [{
+          id: 'P1',
+          title: 'Build',
+          goal: '',
+          dependsOn: [],
+          tasks: [{ id: 'T1', title: 'Err without reason', status: 'error', dependsOn: [] }],
+        }],
+      }),
+      planError('REASON_REQUIRED'),
+    );
+
+    // S2-04, S2-05, S2-07: renderers must recompute closingChecks over stale summary, guard prototype/sparse tasks,
+    // and isolate .closing-check-item from .task-item task filters
+    const staleDoneSummary = store.getSummary(bareCrPlan);
+    assert.strictEqual(staleDoneSummary.isComplete, true);
+    const reopenedCheckPlan = {
+      ...bareCrPlan,
+      closingChecks: [{ id: 'C1', title: 'Reopened check', status: 'pending' }],
+    };
+    const staleHtml = render.renderHtml(reopenedCheckPlan, staleDoneSummary);
+    const staleSnapMatch = staleHtml.match(/<script id="dw-todo-plan-data" type="application\/json">([\s\S]*?)<\/script>/);
+    assert(staleSnapMatch);
+    const staleSnap = JSON.parse(staleSnapMatch[1]);
+    assert.strictEqual(staleSnap.summary.isComplete, false);
+    assert.strictEqual(staleSnap.summary.completeGateCode, 'PLAN_INCOMPLETE');
+    assert(staleHtml.includes('class="closing-check-item status-pending" data-check-id="C1"'));
+    assert(!staleHtml.includes('class="task-item status-pending" data-check-id="C1"'));
+
+    const protoTask = Object.create({ id: 'T1', title: 'Proto', status: 'completed', dependsOn: [] });
+    // eslint-disable-next-line no-sparse-arrays
+    const sparseTasks = [bareCrPlan.phases[0].tasks[0], ,];
+    for (const malformedPlan of [
+      { ...bareCrPlan, phases: [{ id: 'P1', title: 'P1', goal: '', dependsOn: [], tasks: [protoTask] }] },
+      { ...bareCrPlan, phases: [{ id: 'P1', title: 'P1', goal: '', dependsOn: [], tasks: sparseTasks }] },
+    ]) {
+      const mHtml = render.renderHtml(malformedPlan);
+      const mSnapMatch = mHtml.match(/<script id="dw-todo-plan-data" type="application\/json">([\s\S]*?)<\/script>/);
+      assert(mSnapMatch);
+      const mSnap = JSON.parse(mSnapMatch[1]);
+      assert.strictEqual(mSnap.summary.isComplete, false);
+      assert.strictEqual(mSnap.summary.completeGateCode, 'PLAN_INCOMPLETE');
+    }
   });
 
   await test('rejects prototype pollution payloads and NUL control characters', async (tmpDir) => {
