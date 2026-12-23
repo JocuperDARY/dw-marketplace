@@ -18,6 +18,8 @@ import { isRetiredModel, validateModelSyntax } from './src/model-policy.js';
 import { resolveScopedPath, validateWorkspaceCwd } from './src/path-policy.js';
 import { GptAgentManager } from './src/agent-manager.js';
 import { APP_SERVER_TOOL_DEFS, handleAppServerToolCall } from './src/app-server-tools.js';
+import { classifyQuotaOrAuthError } from './src/agent-manager.js';
+import { classifyTaskStoreError } from './src/task-store.js';
 
 // Resolve codex binary: prefer CODEX_PATH env, then PATH, then common locations
 function resolveCodexPath() {
@@ -657,14 +659,29 @@ async function runCodex({ prompt, model, mode, files, images, outputSchema, outp
           .filter(l => !/^\s*(?:Tracing initialized\b|OpenAI Codex\b|-{3,}\s*$|(?:workdir|model|provider|approval|sandbox|reasoning(?: effort| summaries)?|session id)\s*:)/i.test(l))
           .join('\n').trim();
         const combinedError = [stderrClean, ...jsonErrors].filter(Boolean).join('; ');
+        let errorText;
         if (timedOut) {
-          resolve({ success: false, error: `codex timed out after ${timeout || 300}s${combinedError ? `: ${combinedError}` : ''}` });
+          errorText = `codex timed out after ${timeout || 300}s${combinedError ? `: ${combinedError}` : ''}`;
         } else if (code === null) {
-          const msg = combinedError || output.trim() || 'Process terminated by signal';
-          resolve({ success: false, error: msg });
+          errorText = combinedError || output.trim() || 'Process terminated by signal';
         } else {
-          resolve({ success: false, error: combinedError || `codex exited with code ${code}` });
+          errorText = combinedError || `codex exited with code ${code}`;
         }
+        const classified = classifyQuotaOrAuthError(errorText);
+        if (classified.quotaExhausted) {
+          const resetNote = classified.quotaResetsAt ? ` (resets at ${classified.quotaResetsAt})` : '';
+          errorText = `[QUOTA_EXHAUSTED]${resetNote} ${errorText}. Wait for quota reset or switch account before retrying.`;
+        }
+        resolve({
+          success: false,
+          error: errorText,
+          ...(classified.errorCode ? { errorCode: classified.errorCode } : {}),
+          ...(classified.quotaExhausted ? {
+            quotaExhausted: true,
+            quotaResetsAt: classified.quotaResetsAt,
+            retryAfterSec: classified.retryAfterSec,
+          } : {}),
+        });
       }
     });
 
@@ -689,9 +706,17 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
   const { name, arguments: rawArgs } = request.params;
   const args = rawArgs || {};
-  const appServerResult = await handleAppServerToolCall(name, args, defaultAgentManager);
-  if (appServerResult) {
-    return appServerResult;
+  try {
+    const appServerResult = await handleAppServerToolCall(name, args, defaultAgentManager);
+    if (appServerResult) {
+      return appServerResult;
+    }
+  } catch (err) {
+    const tsErr = classifyTaskStoreError(err);
+    const payload = tsErr
+      ? { ok: false, ...tsErr }
+      : { ok: false, errorCode: 'INTERNAL_TOOL_ERROR', error: err?.message || String(err) };
+    return { content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }], isError: true };
   }
   if (name !== 'gpt') {
     return { content: [{ type: 'text', text: `Unknown tool: ${name}` }], isError: true };

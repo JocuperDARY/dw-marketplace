@@ -1,10 +1,11 @@
 import { PROFILES } from './model-policy.js';
+import { classifyTaskStoreError } from './task-store.js';
 
 export const APP_SERVER_TOOL_DEFS = [
   {
     name: 'gpt_doctor',
     description:
-      'Run a zero-model-call readiness check on local Codex CLI / codex app-server, auth method (without exposing tokens), and live available GPT models & resolved fast/balanced/max presets.',
+      'Run a zero-model-call readiness check on local Codex CLI / codex app-server, auth method (without exposing tokens), background account-switch hot reload state, recoverable checkpoints, and live available GPT models & resolved fast/balanced/max presets.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -12,6 +13,20 @@ export const APP_SERVER_TOOL_DEFS = [
           type: 'boolean',
           default: false,
           description: 'Include hidden models from codex app-server model/list (retired models remain filtered unless GPT_BRIDGE_ALLOW_RETIRED=1).',
+        },
+        reloadAuth: {
+          type: 'boolean',
+          default: false,
+          description: 'Explicitly restart codex app-server (when idle, or immediately with forceReload) to refresh authentication status and model catalog after a background account switch.',
+        },
+        forceReload: {
+          type: 'boolean',
+          default: false,
+          description: 'When true, gently interrupt active turns, persist their checkpoints, and restart codex app-server immediately even if agents are currently running.',
+        },
+        cwd: {
+          type: 'string',
+          description: 'Optional workspace directory filter for scoping recoverableCheckpoints metadata.',
         },
       },
       additionalProperties: false,
@@ -100,6 +115,21 @@ export const APP_SERVER_TOOL_DEFS = [
         requestId: {
           type: 'string',
           description: 'Optional idempotency key so retries return the existing agent handle instead of spawning a duplicate.',
+        },
+        reloadAuth: {
+          type: 'boolean',
+          default: false,
+          description: 'Force an auth/app-server reload check before validating models or starting/resuming this thread.',
+        },
+        resumeCheckpoint: {
+          type: 'boolean',
+          default: true,
+          description: 'When true (default) and prompt is omitted on a quota-exhausted/interrupted taskKey or threadId, automatically resume using the persisted interruptedPrompt and workspace diff guidance.',
+        },
+        allowAccountRollover: {
+          type: 'boolean',
+          default: true,
+          description: 'When true (default), automatically roll over a persisted taskKey or checkpointed thread into a fresh thread with a compact [Checkpoint Continuation Packet] if cross-account thread/resume is rejected after an account switch. Set false to fail closed.',
         },
       },
       additionalProperties: false,
@@ -202,6 +232,16 @@ export const APP_SERVER_TOOL_DEFS = [
           type: 'string',
           description: 'Optional idempotency key for safe retries.',
         },
+        reloadAuth: {
+          type: 'boolean',
+          default: false,
+          description: 'Force an auth/app-server reload check before validating models or forking.',
+        },
+        allowAccountRollover: {
+          type: 'boolean',
+          default: true,
+          description: 'When true (default), roll over into a fresh thread seeded with a compact [Checkpoint Continuation Packet] if cross-account thread/fork is rejected after an account switch. Set false to fail closed.',
+        },
       },
       additionalProperties: false,
     },
@@ -267,6 +307,21 @@ export const APP_SERVER_TOOL_DEFS = [
         outputSchema: {
           type: 'object',
           description: 'Optional JSON Schema constraining this turn output.',
+        },
+        reloadAuth: {
+          type: 'boolean',
+          default: false,
+          description: 'Force an auth/app-server reload check before continuing or resuming.',
+        },
+        resumeCheckpoint: {
+          type: 'boolean',
+          default: true,
+          description: 'When true (default) and prompt is omitted on a quota-exhausted/interrupted agent or taskKey, automatically continue from the persisted interruptedPrompt with workspace diff guidance.',
+        },
+        allowAccountRollover: {
+          type: 'boolean',
+          default: true,
+          description: 'When true (default), automatically roll over into a new thread with a compact [Checkpoint Continuation Packet] when cross-account thread/resume is rejected after an account switch. Set false to fail closed.',
         },
       },
       additionalProperties: false,
@@ -340,6 +395,7 @@ export const APP_SERVER_TOOL_DEFS = [
       properties: {
         includeClosed: { type: 'boolean', default: false },
         includeSavedTasks: { type: 'boolean', default: true },
+        cwd: { type: 'string', description: 'Optional workspace directory filter for scoping checkpoint metadata.' },
       },
       additionalProperties: false,
     },
@@ -373,28 +429,40 @@ function formatMcpJson(payload) {
  * @param {import('./agent-manager.js').GptAgentManager} manager
  */
 export async function handleAppServerToolCall(name, args = {}, manager) {
-  switch (name) {
-    case 'gpt_doctor':
-      return formatMcpJson(await manager.doctor(args));
-    case 'gpt_spawn_agent':
-      return formatMcpJson(await manager.spawnAgent(args));
-    case 'gpt_fork_agent':
-      return formatMcpJson(await manager.forkAgent(args));
-    case 'gpt_steer':
-      return formatMcpJson(await manager.steerAgent(args));
-    case 'gpt_followup':
-      return formatMcpJson(await manager.followupAgent(args));
-    case 'gpt_interrupt':
-      return formatMcpJson(await manager.interruptAgent(args));
-    case 'gpt_wait_agents':
-      return formatMcpJson(await manager.waitAgents(args));
-    case 'gpt_result':
-      return formatMcpJson(manager.getResult(args));
-    case 'gpt_list_agents':
-      return formatMcpJson(manager.listAgents(args));
-    case 'gpt_close_agent':
-      return formatMcpJson(await manager.closeAgent(args));
-    default:
-      return null;
+  try {
+    switch (name) {
+      case 'gpt_doctor':
+        return formatMcpJson(await manager.doctor(args));
+      case 'gpt_spawn_agent':
+        return formatMcpJson(await manager.spawnAgent(args));
+      case 'gpt_fork_agent':
+        return formatMcpJson(await manager.forkAgent(args));
+      case 'gpt_steer':
+        return formatMcpJson(await manager.steerAgent(args));
+      case 'gpt_followup':
+        return formatMcpJson(await manager.followupAgent(args));
+      case 'gpt_interrupt':
+        return formatMcpJson(await manager.interruptAgent(args));
+      case 'gpt_wait_agents':
+        return formatMcpJson(await manager.waitAgents(args));
+      case 'gpt_result':
+        return formatMcpJson(manager.getResult(args));
+      case 'gpt_list_agents':
+        return formatMcpJson(manager.listAgents(args));
+      case 'gpt_close_agent':
+        return formatMcpJson(await manager.closeAgent(args));
+      default:
+        return null;
+    }
+  } catch (err) {
+    const tsErr = classifyTaskStoreError(err);
+    if (tsErr) {
+      return formatMcpJson({ ok: false, ...tsErr });
+    }
+    return formatMcpJson({
+      ok: false,
+      errorCode: 'INTERNAL_TOOL_ERROR',
+      error: err?.message || String(err),
+    });
   }
 }

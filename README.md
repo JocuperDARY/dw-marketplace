@@ -7,8 +7,10 @@ Development Workflow 工具集 —— AI 编程助手的开发方法、GPT 桥�
 | 插件 | 版本 | 说明 |
 |------|------|------|
 | [development-workflow](./plugins/development-workflow/) | 6.1.0 | 按任务风险调整计划、实现、验证与协作，原生适配 Antigravity、Codex 与 Claude Code 三端，含四层技能架构、文件治理与槽位级租约脱水、分层 TODO 计划管理、泛化团队选模、红蓝紫对抗编组、人机配合、方案质询、自动化覆盖清单、Windows 命令资源适配与测试进程回收、16个 Skill（1个总纲 + 15个子 Skill）、2 个 hooks 和 8 组规则 |
-| [gpt-bridge](./plugins/gpt-bridge/) | 5.0.0 | MCP Server：基于 `codex app-server` 的持续 GPT 子智能体、Swarm 写域隔离、持久 `taskKey` 与 `thread/fork` 分叉桥接 |
+| [gpt-bridge](./plugins/gpt-bridge/) | 5.1.0 | MCP Server：基于 `codex app-server` 的持续 GPT 子智能体、Swarm 写域隔离、后台切号热更新、配额耗尽断点续接、持久 `taskKey` 与 `thread/fork` 分叉桥接 |
 | [deepseek-harness-bridge](./plugins/deepseek-harness-bridge/) | 5.0.0 | Codex MCP：持续子智能体、持久约束与运行中通信 |
+
+**gpt-bridge 5.1.0**：新增后台切换账号热更新与配额耗尽断点续接能力。通过仅读取文件元信息的无密文指纹（`fs.statSync`）与服务端 `account/updated` / `auth/*` 通知感知账号切换，空闲时自动重启 `codex app-server` 刷新认证状态（始终禁用原始令牌传输）与模型目录，存在在途任务时延迟热更新且不中断运行中会话，同时支持 `gpt_doctor({ reloadAuth, forceReload })` 显式刷新；在 [task-store.js](./plugins/gpt-bridge/src/task-store.js) 与 [agent-manager.js](./plugins/gpt-bridge/src/agent-manager.js) 中扩展有界断点存储（LRU 上限 200）及配额/认证错误分类，在发布终止事件前原子落盘断点，支持额度恢复后省略提示词调用 `gpt_followup({ taskKey })` 原位续跑，以及跨账号恢复被拒时携带精简续接摘要自动切换新线程（可设 `allowAccountRollover: false` 严格中止）；同步修复省略 `model` 时分叉继承退休默认模型 ID 的误判，在同步 `gpt` 工具错误出口附加 `[QUOTA_EXHAUSTED]` 提示，并补齐双技能文档说明。离线验证使用本地替身 `app-server` 夹具，真实模型推理与宿主验收保持暂缓。
 
 **development-workflow 6.1.0**（方法论总纲 [development-workflow](./plugins/development-workflow/skills/development-workflow/SKILL.md) v3.20）：
 - **防静默降级单兵、前置独立审查与写域边界**：在 [dw-planning](./plugins/development-workflow/skills/dw-planning/SKILL.md)、[dw-collaboration](./plugins/development-workflow/skills/dw-collaboration/SKILL.md)、[按任务组织协作](./plugins/development-workflow/skills/dw-collaboration/references/ordinary-collaboration.md) 与 [dw-interaction](./plugins/development-workflow/skills/dw-interaction/SKILL.md) 明确规划阶段前置安排独立审查与四类兄弟路径排查，多席位或独立审查启用后不得在后续波次、热修、`merge`/`tag`/`push` 或长耗时基准中静默退回单人自改或自审；风险分级仅调节合资格任务的审查深度，绝不豁免跨 `>= 2` 模块、共享契约/协议/状态机/编解码/比较或阈值方向/默认预设/计费评估定义，以及 `merge`/`tag`/`push` 与长耗时基准前的强制独立审查触发条件；用户同意调整编制不等于同意跳过测试、独立复核或远端推送；缺乏合格独立复核能力或授权时受影响步骤标 `HOLD`、验证缺口记 `UNVERIFIED`，自审绝不视作 `CLEAR`；越出已分配 `write_domain` 先停手申请扩权。

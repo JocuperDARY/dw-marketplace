@@ -1,6 +1,21 @@
-# gpt-bridge (`5.0.0`)
+# gpt-bridge (`5.1.0`)
 
-Persistent **Codex `app-server`** subagent bridge for **Antigravity**, **Claude Code**, and **Codex**, with **Swarm** write-domain isolation, durable disk threads, `taskKey` continuity, and `thread/fork` cache-sharing branches.
+Persistent **Codex `app-server`** subagent bridge for **Antigravity**, **Claude Code**, and **Codex**, with **Swarm** write-domain isolation, background account-switch hot reload, quota-exhaustion checkpoint continuation, durable disk threads, `taskKey` continuity, and `thread/fork` cache-sharing branches.
+
+## What `5.1.0` Adds
+
+- **Background Account-Switch Hot Reload (Zero-Secret Metadata Fingerprint)**:
+  - Tracks `CODEX_HOME` (`auth.json`, `.credentials.json`, `config.toml`) via `fs.statSync` metadata only (`size`/`mtimeMs`/`ctimeMs`, never reading credential file contents) plus server `account/updated` and `auth/*` notifications.
+  - Serializes `app-server` restarts via monotonic client instance generations, calls `getAuthStatus({ refreshToken: true })` (with `includeToken: false` hardcoded), and refreshes live `model/list` automatically before model validation or session resumption.
+  - Defers hot reload while active agents are `running` or `waiting_input` (`authReloadDeferred: true`) so in-flight work is never killed; supports explicit `gpt_doctor({ reloadAuth: true })` and `gpt_doctor({ reloadAuth: true, forceReload: true })` (gentle interrupt + checkpoint save + reload).
+- **Quota Exhaustion Checkpointing & Cross-Account Rollover**:
+  - Extended `TaskStore` (`{ schemaVersion: 1, tasks, checkpoints }`, checkpoint LRU cap `200`, bounded UTF-16 safe fields, zero credentials) and added `classifyQuotaOrAuthError` (covering `QUOTA_EXHAUSTED` and `AUTH_REQUIRED`, extracting `quotaResetsAt` and finite non-negative `retryAfterSec`).
+  - Atomically saves checkpoints before publishing turn/error events so `gpt_wait_agents`, `gpt_result`, `gpt_list_agents`, and `gpt_doctor().recoverableCheckpoints` expose persisted checkpoint and quota metadata immediately.
+  - Supports prompt-less recovery (`gpt_followup({ taskKey })` / `gpt_spawn_agent({ taskKey })` with `resumeCheckpoint: true` default) and automatic cross-account thread rollover (`allowAccountRollover: true` default) using a compact `[Checkpoint Continuation Packet]` when the new account rejects native `thread/resume` or `thread/fork` (pass `allowAccountRollover: false` to fail closed).
+  - Attaches `[QUOTA_EXHAUSTED]` hints on usage-limit failures in the legacy synchronous `gpt` tool.
+- **Retired Model Inheritance Fix (`#407`) & Skill Docs**:
+  - Skips retired model IDs returned as server defaults when inheriting models during `thread/fork` or `thread/resume` without an explicit `model` override.
+  - Updated `gpt-subagent` and `gpt-swarm-worker` skills with hot-reload, quota-checkpoint resumption, Pattern C `ro -> rw` `developerInstructions` isolation, and Windows `%TEMP%` `--no-hardlinks` `EPERM` notes.
 
 ## What `5.0.0` Changes
 

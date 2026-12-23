@@ -1,6 +1,6 @@
 {
   "name": "gpt-bridge",
-  "version": "5.0.0",
+  "version": "5.1.0",
   "description": "Persistent Codex app-server GPT subagents and Swarm-compatible MCP bridge",
   "author": {
     "name": "JocuperDARY"

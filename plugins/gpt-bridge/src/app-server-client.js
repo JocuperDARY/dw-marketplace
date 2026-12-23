@@ -306,11 +306,12 @@ export class AppServerClient {
 
   /**
    * Non-inference auth metadata check (`includeToken: false` prevents putting secrets on the wire).
+   * @param {{ refreshToken?: boolean }} [options]
    */
-  async getAuthStatus() {
+  async getAuthStatus({ refreshToken = false } = {}) {
     return this.request('getAuthStatus', {
       includeToken: false,
-      refreshToken: false,
+      refreshToken: Boolean(refreshToken),
     });
   }
 
