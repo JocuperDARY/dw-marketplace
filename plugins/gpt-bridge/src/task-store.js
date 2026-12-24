@@ -1054,7 +1054,7 @@ export class TaskStore {
   }
 
   /**
-   * Persist or update a bounded zero-credential checkpoint keyed by `threadId` (LRU cap 200).
+   * Persist or update a bounded zero-credential checkpoint keyed by `threadId` (oldest-checkpointSavedAt eviction cap 200).
    * Mirrors safe metadata fields (never raw plaintext prompt/summary/plan) onto `tasks[taskKey]` when bound to the same `threadId`.
    */
   upsertCheckpoint(entry) {

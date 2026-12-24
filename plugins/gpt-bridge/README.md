@@ -1,6 +1,19 @@
-# gpt-bridge (`5.1.0`)
+# gpt-bridge (`5.1.1`)
 
 Persistent **Codex `app-server`** subagent bridge for **Antigravity**, **Claude Code**, and **Codex**, with **Swarm** write-domain isolation, background account-switch hot reload, quota-exhaustion checkpoint continuation, durable disk threads, `taskKey` continuity, and `thread/fork` cache-sharing branches.
+
+## What `5.1.1` Fixes
+
+- **OAuth Self-Refresh Hot-Reload Stabilization & Bounded Lineage**:
+  - Replaced naive fingerprint comparison with a serialized refresh transaction (`F0`–`F5` metadata sampling, bounded notification settlement window, monotonic `workEpoch` / `hardInvalidationEpoch`, and bounded credential lineage capped at `32`) so controlled token rotations with trailing `account/updated` notifications no longer trigger reload loops or lose same-account continuity, while contested refreshes, `auth/*` notifications, and real account switches remain fail-closed.
+  - Separated config-only `CODEX_HOME` (`config.toml` without `auth.json`/`.credentials.json`) into a self-describing `afp_cfg_<16hex>` fingerprint so config edits still trigger reloads without granting keychain identity or rotation exemptions (`resolveAuthRelation` returns `'unknown'` for `afp_none`, `afp_cfg_*`, and invalid inputs).
+  - Hardened `shutdown()` with epoch fencing, concurrent-call coalescing, immediate `_pendingDrainWaiters` wakeup, single `agent_closed` notification per newly closed agent, and clean post-shutdown recovery; stripped caller-supplied `_authSync` from public `spawnAgent`.
+- **Cold-Start Model Catalog Single-Flight Retry**:
+  - Added per-`(client, generation, catalogEpoch)` single-flight coalescing with cancellable short backoff (`modelListRetryDelaysMs`, default `[80, 160]` ms, dense integer bounds `0..60000`, max length `10`) for cold empty `model/list` responses and transient errors (including `Temporary model service failure`), while sharing `catalogOutcome` with `gpt_doctor` to avoid duplicate fetches and avoiding thread orphaning when notifications arrive after thread RPCs.
+- **Thread-Level Model, Effort & Fork Sandbox Synchronization (`#407`)**:
+  - Tracked `appliedTurnModel` symmetrically across `thread/start`, `thread/resume`, `thread/fork`, and rollover using whitespace-safe server model extraction without masking retired or missing `thread/start` defaults, so the first `turn/start` sends an explicit corrective `model` and subsequent turns resume prefix-preserving omission.
+  - Preserved local `reasoningEffort` priority on omitted-effort `fork`/`resume` and enforced bidirectional least-privilege `mode` merging on omitted-mode `forkAgent` so read-only parents cannot be silently escalated to writable sandboxes.
+  - Added 43 deterministic offline regression tests in `test/live-auth-reload-511.test.js` registered in `npm test` and `npm run test:app-server`.
 
 ## What `5.1.0` Adds
 
@@ -9,7 +22,7 @@ Persistent **Codex `app-server`** subagent bridge for **Antigravity**, **Claude 
   - Serializes `app-server` restarts via monotonic client instance generations, calls `getAuthStatus({ refreshToken: true })` (with `includeToken: false` hardcoded), and refreshes live `model/list` automatically before model validation or session resumption.
   - Defers hot reload while active agents are `running` or `waiting_input` (`authReloadDeferred: true`) so in-flight work is never killed; supports explicit `gpt_doctor({ reloadAuth: true })` and `gpt_doctor({ reloadAuth: true, forceReload: true })` (gentle interrupt + checkpoint save + reload).
 - **Quota Exhaustion Checkpointing & Cross-Account Rollover**:
-  - Extended `TaskStore` (`{ schemaVersion: 1, tasks, checkpoints }`, checkpoint LRU cap `200`, bounded UTF-16 safe fields, zero credentials) and added `classifyQuotaOrAuthError` (covering `QUOTA_EXHAUSTED` and `AUTH_REQUIRED`, extracting `quotaResetsAt` and finite non-negative `retryAfterSec`).
+  - Extended `TaskStore` (`{ schemaVersion: 1, tasks, checkpoints }`, checkpoint cap `200` evicted by oldest `checkpointSavedAt`, bounded UTF-16 safe fields, zero credentials) and added `classifyQuotaOrAuthError` (covering `QUOTA_EXHAUSTED` and `AUTH_REQUIRED`, extracting `quotaResetsAt` and finite non-negative `retryAfterSec`).
   - Atomically saves checkpoints before publishing turn/error events so `gpt_wait_agents`, `gpt_result`, `gpt_list_agents`, and `gpt_doctor().recoverableCheckpoints` expose persisted checkpoint and quota metadata immediately.
   - Supports prompt-less recovery (`gpt_followup({ taskKey })` / `gpt_spawn_agent({ taskKey })` with `resumeCheckpoint: true` default) and automatic cross-account thread rollover (`allowAccountRollover: true` default) using a compact `[Checkpoint Continuation Packet]` when the new account rejects native `thread/resume` or `thread/fork` (pass `allowAccountRollover: false` to fail closed).
   - Attaches `[QUOTA_EXHAUSTED]` hints on usage-limit failures in the legacy synchronous `gpt` tool.
