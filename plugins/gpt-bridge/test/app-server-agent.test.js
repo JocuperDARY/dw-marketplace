@@ -315,11 +315,12 @@ function handleMessage(msg) {
       saveState(st);
       const finishStart = () => {
         const st2 = loadState();
+        const startModel = msg.params.model || st2.defaultConfigModel || null;
         st2.threads.push({
           threadId,
           ownerAccount: startupAccount.accountId,
           cwd: msg.params.cwd,
-          model: msg.params.model,
+          model: startModel,
           sandbox: msg.params.sandbox,
           approvalPolicy: msg.params.approvalPolicy,
           ephemeral: Boolean(msg.params.ephemeral),
@@ -331,7 +332,7 @@ function handleMessage(msg) {
           id: msg.id,
           result: {
             thread: { id: threadId, ephemeral: Boolean(msg.params.ephemeral) },
-            model: msg.params.model,
+            model: startModel,
             modelProvider: 'openai',
             reasoningEffort: 'medium',
             cwd: msg.params.cwd,
@@ -371,7 +372,11 @@ function handleMessage(msg) {
       const passedModel = msg.params.model ?? null;
       const passedSandbox = msg.params.sandbox ?? null;
       if (msg.params.cwd) entry.cwd = msg.params.cwd;
-      if (msg.params.model) entry.model = msg.params.model;
+      if (msg.params.model) {
+        entry.model = msg.params.model;
+      } else if (st.defaultConfigModel) {
+        entry.model = st.defaultConfigModel;
+      }
       if (msg.params.sandbox && !st.ignoreResumeSandbox) entry.sandbox = msg.params.sandbox;
       st.resumed.push({
         threadId: entry.threadId,
@@ -425,15 +430,16 @@ function handleMessage(msg) {
       }
       st.nextThreadSeq = (st.nextThreadSeq || 0) + 1;
       const forkedId = 'thr_fork_' + st.nextThreadSeq;
-      const reportedModel = (!msg.params.model && source.simulateRetiredForkDefault)
-        ? 'gpt-6-astra'
-        : (msg.params.model || source.model);
+      const effectiveForkModel = source.simulateRetiredForkDefault
+        ? (st.defaultConfigModel || 'gpt-6-astra')
+        : (msg.params.model || (st.defaultConfigModel ? st.defaultConfigModel : source.model));
+      const reportedModel = effectiveForkModel;
       const forkedEntry = {
         threadId: forkedId,
         parentThreadId: source.threadId,
         ownerAccount: st.allowCrossAccountResumeFailOnTurnStart ? source.ownerAccount : startupAccount.accountId,
         cwd: msg.params.cwd || source.cwd,
-        model: msg.params.model || source.model,
+        model: effectiveForkModel,
         sandbox: msg.params.sandbox || source.sandbox,
         approvalPolicy: msg.params.approvalPolicy || source.approvalPolicy,
         ephemeral: Boolean(msg.params.ephemeral),
@@ -481,6 +487,9 @@ function handleMessage(msg) {
       if (threadEntry && msg.params.effort) {
         threadEntry.reasoningEffort = msg.params.effort;
       }
+      if (threadEntry && msg.params.model) {
+        threadEntry.model = msg.params.model;
+      }
       st.nextTurnSeq = (st.nextTurnSeq || 0) + 1;
       const turnId = 'turn_' + st.nextTurnSeq;
       const promptText = (msg.params.input || []).map((i) => i.text || i.path || '').join('\\n');
@@ -494,6 +503,7 @@ function handleMessage(msg) {
         effort: msg.params.effort,
         sandboxPolicy: msg.params.sandboxPolicy || null,
         model: msg.params.model || null,
+        effectiveModel: threadEntry ? threadEntry.model : (msg.params.model || null),
         promptText,
       });
       saveState(st);
@@ -1441,11 +1451,11 @@ test('taskKey auto-persists threadId across closeAgent and full manager restarts
 
     const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
     assert.equal(state.resumed.length, 2);
-    // Prefix-preserving resume omits model when caller did not override it, while explicitly passing sandbox (G02)
+    // Explicit parent/persisted model prevents silent config.toml fallback while explicitly passing sandbox (G02)
     assert.equal(state.resumed[0].passedSandbox, 'read-only');
-    assert.equal(state.resumed[0].passedModel, null);
+    assert.equal(state.resumed[0].passedModel, 'gpt-6.3-astra');
     assert.equal(state.resumed[1].passedSandbox, 'read-only');
-    assert.equal(state.resumed[1].passedModel, null);
+    assert.equal(state.resumed[1].passedModel, 'gpt-6.3-astra');
   } finally {
     await manager3.shutdown();
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -1563,9 +1573,9 @@ test('forkAgent forks warmed parent context into parallel isolated branches with
     await manager2.waitAgents({ agentIds: [branch1.agentId, branch2.agentId], timeoutMs: 3000 });
 
     const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
-    assert.equal(state.forked[0].passedModel, null, 'omitting model on fork preserves parent cache prefix');
+    assert.equal(state.forked[0].passedModel, 'gpt-6.3-astra', 'fork explicitly pins non-retired parent model to prevent config.toml fallback');
     assert.equal(state.forked[0].lastTurnId, parentTurnId);
-    assert.equal(state.forked[1].passedModel, null);
+    assert.equal(state.forked[1].passedModel, 'gpt-6.3-astra');
   } finally {
     await manager2.shutdown();
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -1965,6 +1975,9 @@ test('forkAgent without explicit model safely ignores retired default model retu
     assert.equal(forked.model, 'gpt-6.3-astra');
     const waitFork = await manager.waitAgents({ agentIds: [forked.agentId], timeoutMs: 3000 });
     assert.equal(waitFork.agentsSummary[0].state, 'completed');
+    const st407 = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    assert.equal(st407.turns.at(-1).model, 'gpt-6.3-astra', 'turn/start must explicitly override retired server fork default');
+    assert.equal(st407.turns.at(-1).effectiveModel, 'gpt-6.3-astra');
   } finally {
     await manager.shutdown();
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -3985,4 +3998,476 @@ test('all gpt-bridge manifests, lockfile, and marketplace entry share package.js
   assert.equal(codexPlugin.version, expectedVersion);
   assert.ok(marketEntry, 'marketplace.json must include gpt-bridge');
   assert.equal(marketEntry.version, expectedVersion);
+});
+
+test('all 4 sibling fork/resume/followup paths block silent fallback to retired config.toml default model (gpt-6-astra)', async () => {
+  const tmp = makeTempDir('gpt-bridge-no-retired-fallback-');
+  const mainRepo = path.join(tmp, 'main');
+  const forkSharePrompt = path.join(tmp, 'fork-prompt');
+  const forkShareAttach = path.join(tmp, 'fork-attach');
+  const forkShareAlias = path.join(tmp, 'fork-alias');
+  const forkShareProfile = path.join(tmp, 'fork-profile');
+  const rawSharePrompt = path.join(tmp, 'raw-prompt');
+  const rawShareAttach = path.join(tmp, 'raw-attach');
+  const rollbackRepo = path.join(tmp, 'rollback-repo');
+  for (const d of [mainRepo, forkSharePrompt, forkShareAttach, forkShareAlias, forkShareProfile, rawSharePrompt, rawShareAttach, rollbackRepo]) {
+    fs.mkdirSync(d, { recursive: true });
+  }
+  const stateFile = path.join(tmp, 'state.json');
+  const fakeBin = writeFakeAppServerFixture(tmp, stateFile);
+  const env = makeTestEnv(tmp, fakeBin, { GPT_BRIDGE_MAX_MODEL: 'gpt-6.3-astra' });
+  const envRaw = { ...env, GPT_BRIDGE_STATE_DIR: path.join(tmp, 'bridge-state-raw') };
+
+  try {
+    let parentThreadId;
+    const manager1 = new GptAgentManager({ env });
+    try {
+      const parent = await manager1.spawnAgent({
+        taskKey: 'astra-ultra-base',
+        role: 'architect',
+        prompt: 'Analyze repo architecture on gpt-6.3-astra',
+        cwd: mainRepo,
+        model: 'gpt-6.3-astra',
+        mode: 'ro',
+        reasoningEffort: 'ultra',
+      });
+      assert.equal(parent.ok, true);
+      assert.equal(parent.model, 'gpt-6.3-astra');
+      parentThreadId = parent.threadId;
+      await manager1.waitAgents({ agentIds: [parent.agentId], timeoutMs: 3000 });
+      await manager1.closeAgent({ agentId: parent.agentId });
+    } finally {
+      await manager1.shutdown();
+    }
+
+    // Simulate ~/.codex/config.toml carrying retired default model = "gpt-6-astra"
+    const st0 = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    st0.defaultConfigModel = 'gpt-6-astra';
+    fs.writeFileSync(stateFile, JSON.stringify(st0, null, 2), 'utf8');
+
+    const startsBeforeReload = st0.processStarts;
+    let forkPromptThreadId;
+    let forkAttachThreadId;
+
+    const manager2 = new GptAgentManager({ env });
+    try {
+      // (a) forkAgent from persisted taskKey omitting model (both prompt-bearing and attach-only)
+      const forkPrompt = await manager2.forkAgent({
+        sourceTaskKey: 'astra-ultra-base',
+        taskKey: 'fork-prompt-child',
+        cwd: forkSharePrompt,
+        mode: 'rw',
+        reasoningEffort: 'max',
+        prompt: 'Implement forked branch omitting model',
+      });
+      assert.equal(forkPrompt.ok, true);
+      assert.equal(forkPrompt.model, 'gpt-6.3-astra');
+      forkPromptThreadId = forkPrompt.threadId;
+      await manager2.waitAgents({ agentIds: [forkPrompt.agentId], timeoutMs: 3000 });
+
+      const forkAttach = await manager2.forkAgent({
+        sourceTaskKey: 'astra-ultra-base',
+        taskKey: 'fork-attach-child',
+        cwd: forkShareAttach,
+        mode: 'rw',
+        reasoningEffort: 'max',
+      });
+      assert.equal(forkAttach.ok, true);
+      assert.equal(forkAttach.model, 'gpt-6.3-astra');
+      forkAttachThreadId = forkAttach.threadId;
+      const followAttached = await manager2.followupAgent({
+        agentId: forkAttach.agentId,
+        prompt: 'Run first turn on attach-only fork',
+      });
+      assert.equal(followAttached.ok, true);
+      assert.equal(followAttached.model, 'gpt-6.3-astra');
+      await manager2.waitAgents({ agentIds: [followAttached.agentId], timeoutMs: 3000 });
+      await manager2.closeAgent({ agentId: forkAttach.agentId });
+
+      // Explicit profile override on forkAgent preserves parent ultra effort when reasoningEffort is omitted, and resolves balanced profile cleanly when switching effort
+      const forkProfile = await manager2.forkAgent({
+        sourceTaskKey: 'astra-ultra-base',
+        cwd: forkShareProfile,
+        profile: 'max',
+        mode: 'rw',
+        prompt: 'Explicit profile max override on fork',
+      });
+      assert.equal(forkProfile.ok, true);
+      assert.equal(forkProfile.model, 'gpt-6.3-astra');
+      assert.equal(forkProfile.reasoningEffort, 'ultra');
+      await manager2.waitAgents({ agentIds: [forkProfile.agentId], timeoutMs: 3000 });
+      await manager2.closeAgent({ agentId: forkProfile.agentId });
+
+      const forkBalanced = await manager2.forkAgent({
+        sourceTaskKey: 'astra-ultra-base',
+        cwd: forkShareProfile,
+        profile: 'balanced',
+        mode: 'rw',
+        reasoningEffort: 'high',
+        prompt: 'Explicit profile balanced override on fork',
+      });
+      assert.equal(forkBalanced.ok, true);
+      assert.equal(forkBalanced.model, 'gpt-6.2-sol');
+      assert.equal(forkBalanced.reasoningEffort, 'high');
+      await manager2.waitAgents({ agentIds: [forkBalanced.agentId], timeoutMs: 3000 });
+      await manager2.closeAgent({ agentId: forkBalanced.agentId });
+
+      // (d) In-memory followupAgent across app-server reload (needsResume === true, modelChanged === false)
+      const stBeforeReload = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+      const genBeforeReload = stBeforeReload.processStarts;
+      writeFakeAuthFile(env.CODEX_HOME, { accountId: 'default-acct', authMethod: 'chatgpt', generation: 2 }, 5000);
+      const reloaded = await manager2.doctor({ reloadAuth: true });
+      assert.equal(reloaded.ok, true);
+      assert.equal(reloaded.auth.authReloaded, true);
+      const followAfterReload = await manager2.followupAgent({
+        agentId: forkPrompt.agentId,
+        prompt: 'Followup in memory after app-server reload omitting model',
+      });
+      assert.equal(followAfterReload.ok, true);
+      assert.equal(followAfterReload.model, 'gpt-6.3-astra');
+      await manager2.waitAgents({ agentIds: [followAfterReload.agentId], timeoutMs: 3000 });
+      await manager2.closeAgent({ agentId: forkPrompt.agentId });
+
+      const stAfterReload = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+      assert.ok(stAfterReload.processStarts > genBeforeReload && stAfterReload.processStarts > startsBeforeReload, 'doctor reloadAuth must restart app-server process');
+
+      // (c1) Cross-restart taskKey resume via spawnAgent({ taskKey }) omitting model
+      const resumeBySpawn = await manager2.spawnAgent({
+        taskKey: 'astra-ultra-base',
+        prompt: 'Resume base by taskKey omitting model',
+      });
+      assert.equal(resumeBySpawn.ok, true);
+      assert.equal(resumeBySpawn.resumed, true);
+      assert.equal(resumeBySpawn.model, 'gpt-6.3-astra');
+      await manager2.waitAgents({ agentIds: [resumeBySpawn.agentId], timeoutMs: 3000 });
+      await manager2.closeAgent({ agentId: resumeBySpawn.agentId });
+    } finally {
+      await manager2.shutdown();
+    }
+
+    // (c2) Separate fresh manager3: cross-restart followupAgent({ taskKey }) omitting model + P1 rollback verification
+    const manager3 = new GptAgentManager({ env });
+    try {
+      const followByTaskRestart = await manager3.followupAgent({
+        taskKey: 'astra-ultra-base',
+        prompt: 'Cross-restart followup base by taskKey omitting model',
+      });
+      assert.equal(followByTaskRestart.ok, true);
+      assert.equal(followByTaskRestart.resumed, true);
+      assert.equal(followByTaskRestart.model, 'gpt-6.3-astra');
+      await manager3.waitAgents({ agentIds: [followByTaskRestart.agentId], timeoutMs: 3000 });
+      await manager3.closeAgent({ agentId: followByTaskRestart.agentId });
+
+      // Resumed-turn failure rollback verification (P1): explicit override on resumed existingAgent must roll back cleanly on startTurn failure
+      const baseAgent = await manager3.spawnAgent({
+        role: 'rollback-check',
+        prompt: 'Initial stable turn',
+        cwd: rollbackRepo,
+        mode: 'rw',
+        model: 'gpt-6.2-sol',
+        reasoningEffort: 'low',
+      });
+      assert.equal(baseAgent.ok, true);
+      await manager3.waitAgents({ agentIds: [baseAgent.agentId], timeoutMs: 3000 });
+
+      const failOverride = await manager3.spawnAgent({
+        threadId: baseAgent.threadId,
+        mode: 'rw',
+        model: 'gpt-6.3-astra',
+        reasoningEffort: 'ultra',
+        prompt: '[TRANSIENT_TIMEOUT_TEST] trigger startTurn error after resumeThread',
+      });
+      assert.equal(failOverride.ok, false);
+      const agentObj = manager3.agents.get(baseAgent.agentId);
+      assert.equal(agentObj.model, 'gpt-6.2-sol', 'failed resumed startTurn must restore pre-call agent.model');
+      assert.equal(agentObj.reasoningEffort, 'low', 'failed resumed startTurn must restore pre-call agent.reasoningEffort');
+      assert.equal(agentObj.appliedTurnModel, 'gpt-6.3-astra', 'appliedTurnModel must reflect post-resumeThread remote server model');
+
+      // Resumed >16K prompt failure must preserve interruptedPromptTruncated so promptless followup fails closed
+      const truncFail = await manager3.spawnAgent({
+        threadId: baseAgent.threadId,
+        prompt: `[QUOTA_RPC_ERROR_TEST] ${'Z'.repeat(16200)}`,
+      });
+      assert.equal(truncFail.ok, false);
+      assert.equal(truncFail.errorCode, 'QUOTA_EXHAUSTED');
+      assert.equal(agentObj.interruptedPromptTruncated, true);
+      const blockedPromptless = await manager3.followupAgent({ agentId: baseAgent.agentId });
+      assert.equal(blockedPromptless.ok, false);
+      assert.equal(blockedPromptless.errorCode, 'CHECKPOINT_PROMPT_TRUNCATED');
+
+      await manager3.closeAgent({ agentId: baseAgent.agentId });
+    } finally {
+      await manager3.shutdown();
+    }
+
+    // (b) Raw unknown sourceThreadId / threadId alias fork + raw threadId resume (both prompt-bearing and attach-only) with no TaskStore metadata
+    const managerRaw = new GptAgentManager({ env: envRaw });
+    try {
+      const rawFork = await managerRaw.forkAgent({
+        sourceThreadId: parentThreadId,
+        cwd: rawSharePrompt,
+        mode: 'rw',
+        reasoningEffort: 'high',
+        prompt: 'Raw sourceThreadId fork without TaskStore metadata',
+      });
+      assert.equal(rawFork.ok, true, `rawFork failed: ${JSON.stringify(rawFork)}`);
+      assert.notEqual(rawFork.model, 'gpt-6-astra');
+      await managerRaw.waitAgents({ agentIds: [rawFork.agentId], timeoutMs: 3000 });
+      await managerRaw.closeAgent({ agentId: rawFork.agentId });
+
+      const rawForkAlias = await managerRaw.forkAgent({
+        threadId: parentThreadId,
+        cwd: forkShareAlias,
+        mode: 'rw',
+        model: 'gpt-6.3-astra',
+        reasoningEffort: 'ultra',
+        prompt: 'Raw threadId alias fork with explicit model override',
+      });
+      assert.equal(rawForkAlias.ok, true);
+      assert.equal(rawForkAlias.model, 'gpt-6.3-astra');
+      await managerRaw.waitAgents({ agentIds: [rawForkAlias.agentId], timeoutMs: 3000 });
+      await managerRaw.closeAgent({ agentId: rawForkAlias.agentId });
+
+      const rawAttach = await managerRaw.forkAgent({
+        sourceThreadId: parentThreadId,
+        cwd: rawShareAttach,
+        mode: 'rw',
+      });
+      assert.equal(rawAttach.ok, true, `rawAttach failed: ${JSON.stringify(rawAttach)}`);
+      assert.notEqual(rawAttach.model, 'gpt-6-astra');
+      assert.equal(managerRaw.agents.get(rawAttach.agentId).appliedTurnModel, 'gpt-6-astra');
+      const rawAttachTurn = await managerRaw.followupAgent({
+        agentId: rawAttach.agentId,
+        prompt: 'Turn after promptless raw fork',
+      });
+      assert.equal(rawAttachTurn.ok, true);
+      assert.notEqual(rawAttachTurn.model, 'gpt-6-astra');
+      assert.notEqual(managerRaw.agents.get(rawAttachTurn.agentId).appliedTurnModel, 'gpt-6-astra');
+      await managerRaw.waitAgents({ agentIds: [rawAttachTurn.agentId], timeoutMs: 3000 });
+      await managerRaw.closeAgent({ agentId: rawAttachTurn.agentId });
+
+      const rawResumePrompt = await managerRaw.spawnAgent({
+        threadId: parentThreadId,
+        reasoningEffort: 'high',
+        prompt: 'Raw unknown threadId resume prompt',
+      });
+      assert.equal(rawResumePrompt.ok, true, `rawResumePrompt failed: ${JSON.stringify(rawResumePrompt)}`);
+      assert.notEqual(rawResumePrompt.model, 'gpt-6-astra');
+      await managerRaw.waitAgents({ agentIds: [rawResumePrompt.agentId], timeoutMs: 3000 });
+      await managerRaw.closeAgent({ agentId: rawResumePrompt.agentId });
+    } finally {
+      await managerRaw.shutdown();
+    }
+
+    // Separate cold managerRaw2 so parentThreadId is not in threadToAgent (truly unknown attach-only resume)
+    const managerRaw2 = new GptAgentManager({ env: { ...env, GPT_BRIDGE_STATE_DIR: path.join(tmp, 'bridge-state-raw-2') } });
+    try {
+      const rawResumeAttach = await managerRaw2.spawnAgent({
+        threadId: parentThreadId,
+      });
+      assert.equal(rawResumeAttach.ok, true, `rawResumeAttach failed: ${JSON.stringify(rawResumeAttach)}`);
+      assert.notEqual(rawResumeAttach.model, 'gpt-6-astra');
+      assert.equal(managerRaw2.agents.get(rawResumeAttach.agentId).appliedTurnModel, 'gpt-6-astra');
+      const rawResumeFollow = await managerRaw2.followupAgent({
+        agentId: rawResumeAttach.agentId,
+        prompt: 'Turn after promptless raw threadId resume',
+      });
+      assert.equal(rawResumeFollow.ok, true);
+      assert.notEqual(rawResumeFollow.model, 'gpt-6-astra');
+      assert.notEqual(managerRaw2.agents.get(rawResumeFollow.agentId).appliedTurnModel, 'gpt-6-astra');
+      await managerRaw2.waitAgents({ agentIds: [rawResumeFollow.agentId], timeoutMs: 3000 });
+      await managerRaw2.closeAgent({ agentId: rawResumeAttach.agentId });
+    } finally {
+      await managerRaw2.shutdown();
+    }
+
+    // P1 + P2 #1 regressions: stale completed rw checkpoint must not escalate current ro agent/task on normal resume or rollover; malformed implicit effort recovers while explicit fails closed
+    const envStale = {
+      ...env,
+      CODEX_HOME: path.join(tmp, 'codex-home-stale'),
+      GPT_BRIDGE_STATE_DIR: path.join(tmp, 'bridge-state-stale'),
+    };
+    fs.mkdirSync(envStale.CODEX_HOME, { recursive: true });
+    writeFakeAuthFile(envStale.CODEX_HOME, { accountId: 'acct-1', authMethod: 'chatgpt', quotaCleared: false }, 1000);
+    const managerStale = new GptAgentManager({ env: envStale });
+    let managerStale2 = null;
+    try {
+      const staleNorm = await managerStale.spawnAgent({
+        taskKey: 'stale-rw-normal',
+        role: 'stale-norm',
+        mode: 'rw',
+        cwd: rollbackRepo,
+        prompt: 'Complete initial rw turn',
+      });
+      assert.equal(staleNorm.ok, true);
+      await managerStale.waitAgents({ agentIds: [staleNorm.agentId], timeoutMs: 3000 });
+      assert.equal(managerStale.taskStore.getCheckpoint(staleNorm.threadId)?.mode, 'rw');
+
+      const normDown = await managerStale.spawnAgent({
+        taskKey: 'stale-rw-normal',
+        mode: 'ro',
+        resumeCheckpoint: false,
+      });
+      assert.equal(normDown.ok, true);
+      assert.equal(normDown.mode, 'ro');
+      assert.equal(managerStale.taskStore.getCheckpoint(staleNorm.threadId)?.mode, 'rw');
+
+      const normResume = await managerStale.spawnAgent({
+        taskKey: 'stale-rw-normal',
+        prompt: 'Resume omitting mode must stay ro',
+      });
+      assert.equal(normResume.ok, true);
+      assert.equal(normResume.mode, 'ro', 'stale completed rw checkpoint must not escalate ro task/agent on normal resume');
+      await managerStale.waitAgents({ agentIds: [normResume.agentId], timeoutMs: 3000 });
+      await managerStale.closeAgent({ agentId: normResume.agentId });
+
+      // 3-way guard: recoverable rw checkpoint + current ro agent/task + remote full resume response must stay ro
+      const recovFull = await managerStale.spawnAgent({
+        taskKey: 'recov-rw-remote-full',
+        role: 'recov-guard',
+        mode: 'rw',
+        cwd: rollbackRepo,
+        prompt: '[QUOTA_RPC_ERROR_TEST] seed recoverable rw checkpoint',
+      });
+      assert.equal(recovFull.ok, false);
+      assert.equal(recovFull.errorCode, 'QUOTA_EXHAUSTED');
+
+      const recovDown = await managerStale.spawnAgent({
+        taskKey: 'recov-rw-remote-full',
+        mode: 'ro',
+        resumeCheckpoint: false,
+      });
+      assert.equal(recovDown.ok, true);
+      assert.equal(recovDown.mode, 'ro');
+      assert.equal(managerStale.taskStore.getCheckpoint(recovFull.threadId)?.mode, 'rw');
+
+      const stFull = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+      const prevIgnoreResumeSandbox = stFull.ignoreResumeSandbox;
+      const prevQuotaCleared = stFull.quotaCleared;
+      const targetRecovThread = stFull.threads.find((t) => t.threadId === recovFull.threadId);
+      assert.ok(targetRecovThread, 'missing recov-rw-remote-full thread entry in fake server state');
+      targetRecovThread.sandbox = 'danger-full-access';
+      stFull.ignoreResumeSandbox = true;
+      stFull.quotaCleared = true;
+      fs.writeFileSync(stateFile, JSON.stringify(stFull, null, 2), 'utf8');
+      try {
+        const recovResume = await managerStale.spawnAgent({
+          taskKey: 'recov-rw-remote-full',
+          prompt: 'Must stay ro despite recoverable rw checkpoint and remote full response',
+        });
+        assert.equal(recovResume.ok, true, `recovResume failed: ${JSON.stringify(recovResume)}`);
+        assert.equal(recovResume.mode, 'ro', 'recoverable rw checkpoint + remote full must not escalate authoritative ro mode');
+        await managerStale.waitAgents({ agentIds: [recovResume.agentId], timeoutMs: 3000 });
+        await managerStale.closeAgent({ agentId: recovResume.agentId });
+      } finally {
+        const stRestore = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+        if (prevIgnoreResumeSandbox === undefined) delete stRestore.ignoreResumeSandbox;
+        else stRestore.ignoreResumeSandbox = prevIgnoreResumeSandbox;
+        if (prevQuotaCleared === undefined) delete stRestore.quotaCleared;
+        else stRestore.quotaCleared = prevQuotaCleared;
+        fs.writeFileSync(stateFile, JSON.stringify(stRestore, null, 2), 'utf8');
+      }
+
+      const staleRoll = await managerStale.spawnAgent({
+        taskKey: 'stale-rw-roll',
+        role: 'stale-roll',
+        mode: 'rw',
+        cwd: forkShareProfile,
+        prompt: 'Complete initial rw turn before rollover',
+      });
+      assert.equal(staleRoll.ok, true);
+      await managerStale.waitAgents({ agentIds: [staleRoll.agentId], timeoutMs: 3000 });
+      assert.equal(managerStale.taskStore.getCheckpoint(staleRoll.threadId)?.mode, 'rw');
+
+      const rollDown = await managerStale.spawnAgent({
+        taskKey: 'stale-rw-roll',
+        mode: 'ro',
+        resumeCheckpoint: false,
+      });
+      assert.equal(rollDown.ok, true);
+      assert.equal(rollDown.mode, 'ro');
+      assert.equal(managerStale.taskStore.getCheckpoint(staleRoll.threadId)?.mode, 'rw');
+      await managerStale.closeAgent({ agentId: rollDown.agentId });
+
+      writeFakeAuthFile(envStale.CODEX_HOME, { accountId: 'acct-2', authMethod: 'chatgpt', quotaCleared: true }, 5000);
+      const rollResume = await managerStale.spawnAgent({
+        taskKey: 'stale-rw-roll',
+        reloadAuth: true,
+        prompt: 'Rollover omitting mode must stay ro',
+      });
+      assert.equal(rollResume.ok, true);
+      assert.equal(rollResume.rolledOver, true);
+      assert.equal(rollResume.mode, 'ro', 'stale completed rw checkpoint must not escalate ro task on rollover');
+      await managerStale.waitAgents({ agentIds: [rollResume.agentId], timeoutMs: 3000 });
+      await managerStale.closeAgent({ agentId: rollResume.agentId });
+
+      const curRollTask = managerStale.taskStore.get('stale-rw-roll');
+      managerStale.taskStore.upsert({ ...curRollTask, reasoningEffort: 'bad effort!' });
+      managerStale2 = new GptAgentManager({ env: envStale });
+      const implicitBadEffort = await managerStale2.spawnAgent({
+        taskKey: 'stale-rw-roll',
+        prompt: 'Implicit malformed effort recovers cleanly',
+      });
+      assert.equal(implicitBadEffort.ok, true, `expected implicit malformed effort recovery, got: ${JSON.stringify(implicitBadEffort)}`);
+      await managerStale2.waitAgents({ agentIds: [implicitBadEffort.agentId], timeoutMs: 3000 });
+      await managerStale2.closeAgent({ agentId: implicitBadEffort.agentId });
+
+      const explicitBadEffort = await managerStale2.spawnAgent({
+        taskKey: 'stale-rw-roll',
+        reasoningEffort: 'bad effort!',
+        prompt: 'Explicit malformed effort fails closed',
+      });
+      assert.equal(explicitBadEffort.ok, false);
+      assert.equal(explicitBadEffort.errorCode, 'INVALID_REASONING_EFFORT');
+    } finally {
+      if (managerStale2) {
+        await managerStale2.shutdown();
+      }
+      await managerStale.shutdown();
+    }
+
+    const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    // Every turn in the entire test must run on a non-retired effectiveModel and non-retired wire model when overridden
+    const retiredTurns = state.turns.filter((t) => t.effectiveModel === 'gpt-6-astra' || t.model === 'gpt-6-astra');
+    assert.equal(retiredTurns.length, 0, `found turns running on retired gpt-6-astra: ${JSON.stringify(retiredTurns)}`);
+
+    // Correlate specific fork/resume/turn records by threadId and promptText (no weak global index assumptions)
+    const forkPromptRec = state.forked.find((f) => f.threadId === forkPromptThreadId);
+    const forkAttachRec = state.forked.find((f) => f.threadId === forkAttachThreadId);
+    assert.equal(forkPromptRec?.passedModel, 'gpt-6.3-astra');
+    assert.equal(forkAttachRec?.passedModel, 'gpt-6.3-astra');
+
+    const reloadResumeRec = state.resumed.find((r) => r.threadId === forkPromptThreadId);
+    assert.equal(reloadResumeRec?.passedModel, 'gpt-6.3-astra');
+    const reloadTurnRec = state.turns.find((t) => t.threadId === forkPromptThreadId && t.promptText.includes('after app-server reload'));
+    assert.equal(reloadTurnRec?.model, 'gpt-6.3-astra', 'restart followup turn must explicitly send wire model');
+
+    const baseResumes = state.resumed.filter((r) => r.threadId === parentThreadId);
+    assert.equal(baseResumes[0]?.passedModel, 'gpt-6.3-astra');
+    assert.equal(baseResumes[1]?.passedModel, 'gpt-6.3-astra');
+    const restartFollowTurn = state.turns.find((t) => t.threadId === parentThreadId && t.promptText.includes('Cross-restart followup base'));
+    assert.equal(restartFollowTurn?.model, 'gpt-6.3-astra');
+
+    // Explicit threadId alias fork pinned model directly on thread/fork wire call and ran on gpt-6.3-astra
+    const aliasTurnRec = state.turns.find((t) => t.promptText.includes('Raw threadId alias fork'));
+    assert.ok(aliasTurnRec, 'missing turn record for "Raw threadId alias fork"');
+    assert.equal(aliasTurnRec.effectiveModel, 'gpt-6.3-astra');
+    const aliasForkRec = state.forked.find((f) => f.threadId === aliasTurnRec.threadId);
+    assert.equal(aliasForkRec?.passedModel, 'gpt-6.3-astra');
+
+    // Every omitted-model raw turn (without TaskStore metadata) must have explicitly overridden the retired server model on turn/start
+    for (const marker of [
+      'Raw sourceThreadId fork without TaskStore metadata',
+      'Turn after promptless raw fork',
+      'Raw unknown threadId resume prompt',
+      'Turn after promptless raw threadId resume',
+    ]) {
+      const turnRec = state.turns.find((t) => t.promptText.includes(marker));
+      assert.ok(turnRec, `missing turn record for "${marker}"`);
+      assert.ok(turnRec.model && turnRec.model !== 'gpt-6-astra', `expected explicit non-retired turn.model for "${marker}", got: ${turnRec.model}`);
+      assert.notEqual(turnRec.effectiveModel, 'gpt-6-astra');
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

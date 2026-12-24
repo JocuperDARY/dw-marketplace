@@ -138,7 +138,7 @@ export const APP_SERVER_TOOL_DEFS = [
   {
     name: 'gpt_fork_agent',
     description:
-      'Fork an existing persisted GPT thread (by sourceAgentId, sourceThreadId, or sourceTaskKey) via codex app-server thread/fork, creating an independent child branch that inherits parent history and maximizes prompt-cache prefix reuse.',
+      'Fork an existing persisted GPT thread (by sourceAgentId, sourceThreadId, or sourceTaskKey) via codex app-server thread/fork, creating an independent child branch that inherits parent history and preserves parent prefix instructions unless overridden.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -186,7 +186,7 @@ export const APP_SERVER_TOOL_DEFS = [
         },
         model: {
           type: 'string',
-          description: 'Optional model override. Omit to inherit source model and maximize prompt-cache prefix reuse.',
+          description: 'Optional model override (defaults to the non-retired source model when available, or the active profile/catalog default if unknown or retired). Pass the explicit model ID (e.g., "gpt-6.3-astra") to pin the forked thread directly instead of relying on codex config.toml defaults.',
         },
         mode: {
           type: 'string',
@@ -276,7 +276,7 @@ export const APP_SERVER_TOOL_DEFS = [
         taskKey: { type: 'string', description: 'Saved persistent taskKey to continue (automatically looks up threadId on disk and resumes across MCP restarts).' },
         prompt: { type: 'string', description: 'Follow-up task prompt (or plain text answer when answering waiting_input).' },
         cwd: { type: 'string', description: 'Optional workspace cwd when resuming by threadId across an MCP restart.' },
-        model: { type: 'string', description: 'Optional model override for this turn and subsequent turns.' },
+        model: { type: 'string', description: 'Optional model override for this turn and subsequent turns (when omitted, preserves the known non-retired thread model, or falls back to a non-retired default if unknown or retired, blocking retired config.toml defaults).' },
         mode: {
           type: 'string',
           enum: ['ro', 'rw', 'full'],

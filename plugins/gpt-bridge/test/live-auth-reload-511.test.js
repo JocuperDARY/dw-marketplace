@@ -1145,8 +1145,8 @@ test('T36: end-to-end fork, rotation, follow-up, actual switch, rollover, inspec
     assert.equal(wire.processStarts, 3, 'Only the explicit rotation and the external switch restart the process');
   }));
 
-test('T37: #407 prompted fork sends an explicit turn model only for a mismatched server default', () =>
-  fixture(async ({ manager, wire, spawn }) => {
+test('T37: #407 prompted fork pins known parent model and cold raw fork repairs mismatched server default', () =>
+  fixture(async ({ manager, wire, spawn, makeManager, env, cwd }) => {
     const parent = await finish(manager, wire, spawn({ reasoningEffort: 'ultra' }));
     const turns = [];
     for (const serverModel of [ASTRA, RETIRED]) {
@@ -1156,13 +1156,28 @@ test('T37: #407 prompted fork sends an explicit turn model only for a mismatched
       }));
       assert.equal(child.model, ASTRA);
       assert.equal(child.reasoningEffort, 'ultra');
-      assert.equal(wire.calls('thread/fork').at(-1).params.model ?? null, null);
+      assert.equal(wire.calls('thread/fork').at(-1).params.model ?? null, ASTRA);
       const { params } = wire.calls('turn/start').at(-1);
       assert.equal(params.threadId, child.threadId);
       assert.equal(params.effort, 'ultra');
       turns.push(params.model ?? null);
     }
     assert.deepEqual(turns, [null, ASTRA], 'Preserve prefix reuse on match and repair the retired fork default on mismatch');
+
+    // Cold manager with fresh stateDir (no local metadata for sourceThreadId):
+    // thread/fork sends params.model === null, and when server returns RETIRED, turn/start sends explicit ASTRA.
+    const coldStateDir = path.join(path.dirname(env.GPT_BRIDGE_STATE_DIR), 'cold-state-t37');
+    fs.mkdirSync(coldStateDir, { recursive: true });
+    const coldEnv = { ...env, GPT_BRIDGE_STATE_DIR: coldStateDir, GPT_BRIDGE_BALANCED_MODEL: ASTRA };
+    const coldStore = new TaskStore({ env: coldEnv });
+    const coldManager = makeManager({ env: coldEnv, taskStore: coldStore });
+    wire.next('thread/fork', req => { req.serverModel = RETIRED; });
+    const coldChild = await finish(coldManager, wire, coldManager.forkAgent({
+      sourceThreadId: parent.threadId, cwd, mode: 'ro', prompt: 'cold raw fork repair',
+    }));
+    assert.equal(wire.calls('thread/fork').at(-1).params.model ?? null, null);
+    assert.equal(coldChild.model, ASTRA);
+    assert.equal(wire.calls('turn/start').at(-1).params.model, ASTRA);
   }));
 
 test('T38: #407 promptless fork, failed turns, same-manager rollback, closed reopen and cross-restart resumes preserve effort and repair model', () =>
@@ -1185,7 +1200,7 @@ test('T38: #407 promptless fork, failed turns, same-manager rollback, closed reo
       assert.equal(child.turnId, null);
       assert.equal(child.model, ASTRA);
       assert.equal(child.reasoningEffort, 'ultra');
-      assert.equal(wire.calls('thread/fork').at(-1).params.model ?? null, null);
+      assert.equal(wire.calls('thread/fork').at(-1).params.model ?? null, ASTRA);
       return child;
     };
     const child = await promptlessFork();
@@ -1213,11 +1228,11 @@ test('T38: #407 promptless fork, failed turns, same-manager rollback, closed reo
     await finish(manager, wire, manager.followupAgent({ agentId: inMemTask.agentId, prompt: 'after rollback' }));
     observed.inMemRollback = lastTurn(inMemTask.threadId);
 
-    // Same-manager closed agent reopen omitting model keeps thread/resume params.model === null and repairs retired model.
+    // Same-manager closed agent reopen omitting model pins known ASTRA on thread/resume and repairs retired model.
     ok(await manager.closeAgent({ agentId: closedTask.agentId, forgetTask: false }));
     wire.next('thread/resume', mismatched);
     const reopened = await finish(manager, wire, manager.followupAgent({ taskKey: closedTask.taskKey, prompt: 'reopen closed' }));
-    assert.equal(wire.calls('thread/resume').at(-1).params.model ?? null, null);
+    assert.equal(wire.calls('thread/resume').at(-1).params.model ?? null, ASTRA);
     assert.equal(reopened.reasoningEffort, 'ultra');
     observed.closedReopen = lastTurn(closedTask.threadId);
 
@@ -1235,7 +1250,7 @@ test('T38: #407 promptless fork, failed turns, same-manager rollback, closed reo
       assert.equal(resumed.threadId, source.threadId);
       const rpc = wire.calls('thread/resume').at(-1);
       assert.equal(rpc.params.threadId, source.threadId);
-      assert.equal(rpc.params.model ?? null, null);
+      assert.equal(rpc.params.model ?? null, ASTRA);
       observed[kind] = lastTurn(source.threadId);
       // Second turn converges back to model: null while keeping ultra effort.
       await finish(restarted, wire, restarted.followupAgent({ agentId: resumed.agentId, prompt: 'second turn' }));
@@ -1245,7 +1260,7 @@ test('T38: #407 promptless fork, failed turns, same-manager rollback, closed reo
     wire.next('turn/start', req => { req.error = fault('Temporary backend capacity failure'); });
     const rejected = await restarted.spawnAgent({ threadId: retryTask.threadId, prompt: 'retry on restart' });
     fails(rejected, 'TURN_START_FAILED');
-    assert.equal(wire.calls('thread/resume').at(-1).params.model ?? null, null);
+    assert.equal(wire.calls('thread/resume').at(-1).params.model ?? null, ASTRA);
     observed.failedResume = lastTurn(retryTask.threadId);
     await finish(restarted, wire, restarted.followupAgent({ agentId: rejected.agentId, prompt: 'retry' }));
     observed.retryResume = lastTurn(retryTask.threadId);
@@ -1417,10 +1432,45 @@ test('T41: CR-06/SEC-08/SEC-16 — contested refresh never pollutes lineage, con
     wire.notify('account/updated');
     await expectReload(manager, wire);
     assert.equal(resolveAuthRelation(cfg1, { fingerprint: cfg1, lineage: new Set([cfg1]) }), 'unknown');
+
+    // 5) P1-B: !cleanRefresh fails closed on spawnAgent, forkAgent, and followupAgent (zero business RPCs), then recovers cleanly on next call.
+    wire.writeAuth('C');
+    await expectReload(manager, wire);
+    const parentC = await finish(manager, wire, f.spawn({ taskKey: 'p1b-parent' }));
+    const bizCount = () => (
+      wire.calls('thread/start').length
+      + wire.calls('thread/fork').length
+      + wire.calls('thread/resume').length
+      + wire.calls('turn/start').length
+    );
+    for (const [label, runOp] of [
+      ['spawn', () => f.spawn({ reloadAuth: true, prompt: 'blocked spawn on tainted refresh' })],
+      ['fork', () => manager.forkAgent({ sourceAgentId: parentC.agentId, reloadAuth: true, prompt: 'blocked fork on tainted refresh' })],
+      ['followup', () => manager.followupAgent({ agentId: parentC.agentId, reloadAuth: true, prompt: 'blocked followup on tainted refresh' })],
+    ]) {
+      const beforeBiz = bizCount();
+      const gateTainted = wire.gate('getAuthStatus');
+      const opPromise = runOp();
+      const reqT = await gateTainted.entered;
+      wire.notify('auth/updated', {}, reqT.child);
+      gateTainted.release();
+      const resT = await opPromise;
+      fails(resT, 'AUTH_RELOAD_DEFERRED');
+      assert.equal(resT.authReloaded, true, label);
+      assert.equal(resT.authReloadDeferred, true, label);
+      assert.equal(bizCount(), beforeBiz, `${label} must not dispatch business RPCs on tainted refresh`);
+      // Next call performs a clean reload and succeeds.
+      const recoveredOp = await finish(manager, wire, label === 'spawn'
+        ? f.spawn({ prompt: 'clean retry spawn' })
+        : (label === 'fork'
+          ? manager.forkAgent({ sourceAgentId: parentC.agentId, prompt: 'clean retry fork' })
+          : manager.followupAgent({ agentId: parentC.agentId, prompt: 'clean retry followup' })));
+      assert.equal(recoveredOp.authReloaded, true, label);
+    }
   }));
 
-test('T42: CR-07/SEC-12/H10 — concurrent invalid/dedup/ro spawn does not break settling, public spawn strips _authSync, and resolveAuthRelation B5 guards', () =>
-  fixture(async ({ manager, wire, spawn }) => {
+test('T42: CR-07/SEC-12/H10 — concurrent invalid/dedup/ro spawn does not break settling, public spawn strips _authSync, and B5/prototype/zero-window guards', () =>
+  fixture(async ({ manager, wire, spawn, makeManager, cwd }) => {
     ok(await manager.doctor());
     // 1) CR-07: concurrent invalid spawn + ro spawn while doctor reload is settling does not double-fetch or break +56ms settlement.
     const gate = wire.gate('model/list');
@@ -1451,18 +1501,38 @@ test('T42: CR-07/SEC-12/H10 — concurrent invalid/dedup/ro spawn does not break
     assert.equal(forgedSpawn.authReloaded, true);
     assert.equal(forgedSpawn.authFingerprint, fpB);
 
-    // 3) H10: resolveAuthRelation strict five-state & non-Set lineage rejection.
+    // 3) H10 + P2-2: resolveAuthRelation strict five-state, malformed afp_bad, & non-Set lineage rejection.
     const validFp = 'afp_0123456789abcdef';
-    for (const bad of [null, undefined, '', '   ', ' ' + validFp, validFp + ' ', 'afp_none', 'afp_cfg_0123456789abcdef', 123, true, {}]) {
+    for (const bad of [null, undefined, '', '   ', ' ' + validFp, validFp + ' ', 'afp_none', 'afp_cfg_0123456789abcdef', 'afp_bad', 'afp_zzzzzzzzzzzzzzzz', 123, true, {}]) {
       assert.equal(resolveAuthRelation(bad, { fingerprint: validFp, lineage: new Set([validFp]) }), 'unknown');
       assert.equal(resolveAuthRelation(validFp, { fingerprint: bad, lineage: new Set([validFp]) }), 'unknown');
     }
     assert.equal(resolveAuthRelation(validFp, { fingerprint: validFp, lineage: new Set([validFp]), identifiable: false }), 'unknown');
     assert.equal(resolveAuthRelation(validFp, { fingerprint: 'afp_fedcba9876543210', lineage: [validFp] }), 'different');
     assert.equal(resolveAuthRelation(validFp, { fingerprint: 'afp_fedcba9876543210', lineage: null }), 'different');
+
+    // 4) P2-1: prototype keys ('toString', 'constructor') in corrupted persisted mode must never pollute strictest-mode merge.
+    const protoParent = await finish(manager, wire, spawn({ taskKey: 'proto-parent', mode: 'ro' }));
+    const savedProto = manager.taskStore.get('proto-parent');
+    manager.taskStore.upsert({ ...savedProto, mode: 'toString' });
+    manager.agents.get(protoParent.agentId).mode = 'constructor';
+    wire.next('thread/fork', req => { req.serverSandbox = { type: 'readOnly' }; });
+    const protoFork = await finish(manager, wire, manager.forkAgent({
+      sourceAgentId: protoParent.agentId, cwd, prompt: 'ignore prototype mode keys',
+    }));
+    assert.equal(protoFork.mode, 'ro');
+
+    // 5) P2-3: refreshSettlementWindowMs: 0 constructs cleanly and settles synchronously without delaying reload.
+    const zeroWinMgr = makeManager({ refreshSettlementWindowMs: 0 });
+    ok(await zeroWinMgr.doctor());
+    wire.rotateNext();
+    const zeroReload = ok(await zeroWinMgr.doctor({ reloadAuth: true }));
+    assert.equal(zeroReload.auth.authReloaded, true);
+    wire.notify('account/updated');
+    await expectReload(zeroWinMgr, wire);
   }));
 
-test('T43: CR-08/SEC-21 — shutdown during force-reload/drain/wait settles cleanly with single agent_closed and recovers on next doctor', () =>
+test('T43: CR-08/SEC-21/P1-A — shutdown during force-reload/drain/wait/idle-doctor/ensureReady settles cleanly with APP_SERVER_NOT_RUNNING and recovers', () =>
   fixture(async ({ manager, wire, spawn }) => {
     // 1) Active agent + waitAgents wakes immediately on concurrent shutdown() with exactly ONE agent_closed event.
     const active = ok(await spawn());
@@ -1513,6 +1583,33 @@ test('T43: CR-08/SEC-21 — shutdown during force-reload/drain/wait settles clea
     assert.equal(authOutcome.status, 'fulfilled', authOutcome.reason?.message);
     fails(authOutcome.value, 'APP_SERVER_NOT_RUNNING');
     assert.equal(wire.processStarts, startsMid + 1);
+
+    // 5) P1-A: idle doctor() preempted during getAuthStatus({ refreshToken: false }) returns fulfilled APP_SERVER_NOT_RUNNING and recovers after.
+    ok(await manager.doctor());
+    const idleAuthGate = wire.gate('getAuthStatus');
+    const idleDoctor = Promise.allSettled([manager.doctor()]);
+    const idleAuthReq = await idleAuthGate.entered;
+    assert.equal(idleAuthReq.params.refreshToken, false);
+    const shutIdle = manager.shutdown();
+    idleAuthGate.release();
+    await shutIdle;
+    const [idleOutcome] = await within(idleDoctor, 500, 'shutdown-preempted idle doctor');
+    assert.equal(idleOutcome.status, 'fulfilled', idleOutcome.reason?.message);
+    fails(idleOutcome.value, 'APP_SERVER_NOT_RUNNING');
+
+    // 6) P1-A sibling: spawnAgent() preempted during initialize (ensureReady) returns fulfilled APP_SERVER_NOT_RUNNING with zero zombie respawn.
+    const initGate = wire.gate('initialize');
+    const startsBeforeInit = wire.processStarts;
+    const spawnInit = Promise.allSettled([spawn({ prompt: 'preempted during initialize' })]);
+    await initGate.entered;
+    const shutInit = manager.shutdown();
+    initGate.release();
+    await shutInit;
+    const [spawnOutcome] = await within(spawnInit, 500, 'shutdown-preempted spawn initialize');
+    assert.equal(spawnOutcome.status, 'fulfilled', spawnOutcome.reason?.message);
+    fails(spawnOutcome.value, 'APP_SERVER_NOT_RUNNING');
+    assert.equal(wire.processStarts, startsBeforeInit + 1, 'No zombie child spawned after shutdown');
+
     const finalDoc = ok(await manager.doctor());
     catalog(finalDoc);
   }, { forceReloadDrainTimeoutMs: 5000 }));

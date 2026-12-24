@@ -56,7 +56,12 @@ function nowIso() {
 }
 
 function isStricterMode(candidateMode, currentMode) {
-  if (!(candidateMode in MODE_PRIVILEGE_RANK) || !(currentMode in MODE_PRIVILEGE_RANK)) {
+  if (
+    typeof candidateMode !== 'string'
+    || typeof currentMode !== 'string'
+    || !Object.prototype.hasOwnProperty.call(MODE_PRIVILEGE_RANK, candidateMode)
+    || !Object.prototype.hasOwnProperty.call(MODE_PRIVILEGE_RANK, currentMode)
+  ) {
     return false;
   }
   return MODE_PRIVILEGE_RANK[candidateMode] < MODE_PRIVILEGE_RANK[currentMode];
@@ -65,7 +70,12 @@ function isStricterMode(candidateMode, currentMode) {
 function pickStrictestMode(...modes) {
   let strictest = null;
   for (const candidate of modes) {
-    if (!(candidate in MODE_PRIVILEGE_RANK)) continue;
+    if (
+      typeof candidate !== 'string'
+      || !Object.prototype.hasOwnProperty.call(MODE_PRIVILEGE_RANK, candidate)
+    ) {
+      continue;
+    }
     if (strictest === null || MODE_PRIVILEGE_RANK[candidate] < MODE_PRIVILEGE_RANK[strictest]) {
       strictest = candidate;
     }
@@ -81,11 +91,7 @@ function isCredentialAuthFingerprint(fp) {
 }
 
 function isNonIdentifiableAuthFingerprint(fp) {
-  return typeof fp !== 'string'
-    || !fp.trim()
-    || fp.trim() !== fp
-    || fp === 'afp_none'
-    || fp.startsWith('afp_cfg_');
+  return !isCredentialAuthFingerprint(fp);
 }
 
 /**
@@ -979,6 +985,89 @@ export class GptAgentManager extends EventEmitter {
     return undefined;
   }
 
+  _resolveModelAndEffortFromSources({
+    sources = [],
+    hasExplicitModelOrProfile = false,
+    model,
+    profile,
+    reasoningEffort,
+    mode,
+    liveModels,
+    remoteAppliedModel = null,
+  }) {
+    const hasExplicitEffort = reasoningEffort !== undefined && reasoningEffort !== null;
+    const sourceList = (Array.isArray(sources) ? sources : [])
+      .filter((src) => src && typeof src === 'object');
+
+    let effectiveModelInput;
+    if (hasExplicitModelOrProfile) {
+      effectiveModelInput = model ?? undefined;
+    } else {
+      for (const src of sourceList) {
+        const candidate = src?.model;
+        if (typeof candidate === 'string' && candidate.trim() && !isRetiredModel(candidate, this.env)) {
+          effectiveModelInput = candidate.trim();
+          break;
+        }
+      }
+    }
+
+    let effectiveEffortInput;
+    if (hasExplicitEffort) {
+      effectiveEffortInput = reasoningEffort;
+    } else {
+      const localSources = sourceList.filter((src) => src.isRemote !== true);
+      const remoteSources = sourceList.filter((src) => src.isRemote === true);
+      for (const src of localSources) {
+        const srcModel = typeof src.model === 'string' && src.model.trim() ? src.model.trim() : null;
+        if (!hasExplicitModelOrProfile) {
+          if (srcModel && isRetiredModel(srcModel, this.env)) continue;
+          if (effectiveModelInput && srcModel && srcModel !== effectiveModelInput) continue;
+        }
+        if (typeof src.reasoningEffort === 'string' && src.reasoningEffort.trim()) {
+          effectiveEffortInput = src.reasoningEffort.trim();
+          break;
+        }
+      }
+      if (
+        effectiveEffortInput === undefined
+        && remoteAppliedModel !== null
+        && remoteAppliedModel === effectiveModelInput
+      ) {
+        for (const src of remoteSources) {
+          if (typeof src.reasoningEffort === 'string' && src.reasoningEffort.trim()) {
+            effectiveEffortInput = src.reasoningEffort.trim();
+            break;
+          }
+        }
+      }
+    }
+
+    let resolved = selectModelAndEffort({
+      model: effectiveModelInput,
+      profile,
+      reasoningEffort: effectiveEffortInput,
+      mode,
+      liveModels,
+      env: this.env,
+    });
+    if (
+      !resolved.ok
+      && !hasExplicitEffort
+      && (resolved.errorCode === 'UNSUPPORTED_REASONING_EFFORT' || resolved.errorCode === 'INVALID_REASONING_EFFORT')
+    ) {
+      resolved = selectModelAndEffort({
+        model: effectiveModelInput,
+        profile,
+        reasoningEffort: undefined,
+        mode,
+        liveModels,
+        env: this.env,
+      });
+    }
+    return resolved;
+  }
+
   _persistTaskBinding(agent, { allowRebind = false, expectedPreviousThreadId = null } = {}) {
     if (!agent?.taskKey || agent.ephemeral) {
       return { ok: true, saved: false, skipped: true, errorCode: null, error: null };
@@ -1248,24 +1337,60 @@ export class GptAgentManager extends EventEmitter {
   }
 
   // A cancelled load must never turn into a preset-only dispatch on a detached client.
-  async _prepareWork(client) {
-    await client.ensureReady();
+  async _prepareWork(client, shutdownEpoch = this._shutdownEpoch) {
+    const isPreReadyStopped = () => (
+      this._shuttingDown
+      || this._shutdownEpoch !== shutdownEpoch
+      || client !== this.client
+      || client.closing
+    );
+    const isPostReadyStopped = () => isPreReadyStopped() || !client.isRunning();
+    const stoppedResult = () => ({
+      generation: '0:0',
+      epoch: this._catalogEpoch,
+      status: 'aborted',
+      liveModels: [],
+      stopped: true,
+    });
+
+    if (isPreReadyStopped()) return stoppedResult();
+    try {
+      await client.ensureReady();
+    } catch (err) {
+      if (isPreReadyStopped()) return stoppedResult();
+      throw err;
+    }
+    if (isPostReadyStopped()) return stoppedResult();
+
     const generation = this._currentClientGeneration(client);
     const loading = this._ensureModelsLoadedWithOutcome(client);
     // Starting a load may synchronously retire the previous generation's cache.
     const epoch = this._catalogEpoch;
-    const { status, models } = await loading;
-    return { generation, epoch, status, liveModels: models };
+    let outcome;
+    try {
+      outcome = await loading;
+    } catch (err) {
+      if (isPostReadyStopped()) return stoppedResult();
+      throw err;
+    }
+    if (isPostReadyStopped()) return stoppedResult();
+    return {
+      generation,
+      epoch,
+      status: outcome?.status ?? 'aborted',
+      liveModels: Array.isArray(outcome?.models) ? outcome.models : [],
+      stopped: false,
+    };
   }
 
   _canDispatch(client, work) {
-    return work.status !== 'aborted' && work.epoch === this._catalogEpoch
+    return !work.stopped && work.status !== 'aborted' && work.epoch === this._catalogEpoch
       && this._ownsClient(client, work.generation);
   }
 
-  _cancelledWork() {
-    return this._shuttingDown || !this.client?.isRunning()
-      ? { ok: false, errorCode: 'APP_SERVER_NOT_RUNNING', error: 'App-server stopped before dispatch.' }
+  _cancelledWork(shutdownEpoch = this._shutdownEpoch) {
+    return this._shuttingDown || this._shutdownEpoch !== shutdownEpoch || !this.client?.isRunning()
+      ? this._appServerNotRunning()
       : { ok: false, errorCode: 'AUTH_RELOAD_DEFERRED', error: 'Client or authentication changed during preparation. Retry the operation.' };
   }
 
@@ -1610,6 +1735,7 @@ export class GptAgentManager extends EventEmitter {
       return {
         ok: true,
         authReloaded: true,
+        cleanRefresh: Boolean(cleanRefresh),
         authFingerprintChanged,
         deferred: false,
         authFingerprint: afterFp,
@@ -2177,7 +2303,23 @@ export class GptAgentManager extends EventEmitter {
       return scopeCwdCheck;
     }
 
-    const authSync = await this._syncAuthState({ reloadAuth, forceReload });
+    const shutdownEpoch = this._shutdownEpoch;
+    let client = null;
+    const isStoppedBeforeReady = () => (
+      this._shuttingDown
+      || this._shutdownEpoch !== shutdownEpoch
+      || (client !== null && (this.client !== client || client.closing))
+    );
+    const isStoppedAfterReady = () => isStoppedBeforeReady() || (client !== null && !client.isRunning());
+
+    let authSync;
+    try {
+      authSync = await this._syncAuthState({ reloadAuth, forceReload });
+    } catch (err) {
+      if (isStoppedBeforeReady()) return this._appServerNotRunning();
+      throw err;
+    }
+    if (isStoppedBeforeReady()) return this._appServerNotRunning();
     if (authSync && authSync.ok === false) {
       return {
         ok: false,
@@ -2189,24 +2331,38 @@ export class GptAgentManager extends EventEmitter {
         authReloadDeferred: Boolean(authSync.deferred),
       };
     }
-    if (this._shuttingDown) return this._appServerNotRunning();
     const invocation = resolveAppServerInvocation(this.env);
-    const client = this._ensureClient();
-    const init = authSync.authReloaded ? authSync.init : await client.ensureReady();
-    const generation = this._currentClientGeneration(client);
-    if (!this._ownsClient(client, generation)) return this._cancelledWork();
-    // A03: only the serialized refresh transaction may request a token refresh.
-    const auth = authSync.authReloaded && authSync.authStatus
-      ? authSync.authStatus
-      : await client.getAuthStatus({ refreshToken: false });
-    const rawModels = authSync.authReloaded && authSync.catalogOutcome
-      ? (authSync.catalogOutcome.status === 'success'
-        && authSync.catalogOutcome.settledFp === authSync.authFingerprint
-        && Array.isArray(authSync.catalogOutcome.models)
-        ? authSync.catalogOutcome.models
-        : [])
-      : await this._ensureModelsLoaded(client);
-    if (!this._ownsClient(client, generation)) return this._cancelledWork();
+    let init;
+    let auth;
+    let rawModels;
+    try {
+      if (isStoppedBeforeReady()) return this._appServerNotRunning();
+      client = this._ensureClient();
+      if (isStoppedBeforeReady()) return this._appServerNotRunning();
+      init = authSync.authReloaded ? authSync.init : await client.ensureReady();
+      if (isStoppedAfterReady()) return this._appServerNotRunning();
+      const generation = this._currentClientGeneration(client);
+      if (!this._ownsClient(client, generation)) return this._cancelledWork(shutdownEpoch);
+      // A03: only the serialized refresh transaction may request a token refresh.
+      auth = authSync.authReloaded && authSync.authStatus
+        ? authSync.authStatus
+        : await client.getAuthStatus({ refreshToken: false });
+      if (isStoppedAfterReady()) return this._appServerNotRunning();
+      rawModels = authSync.authReloaded && authSync.catalogOutcome
+        ? (authSync.catalogOutcome.status === 'success'
+          && authSync.catalogOutcome.settledFp === authSync.authFingerprint
+          && Array.isArray(authSync.catalogOutcome.models)
+          ? authSync.catalogOutcome.models
+          : [])
+        : await this._ensureModelsLoaded(client);
+      if (isStoppedAfterReady()) return this._appServerNotRunning();
+      if (!this._ownsClient(client, generation)) return this._cancelledWork(shutdownEpoch);
+    } catch (err) {
+      if (isStoppedBeforeReady() || (client !== null && !client.isRunning() && this._shutdownEpoch !== shutdownEpoch)) {
+        return this._appServerNotRunning();
+      }
+      throw err;
+    }
 
     const filteredModels = filterModels(rawModels, {
       includeHidden,
@@ -2304,10 +2460,10 @@ export class GptAgentManager extends EventEmitter {
    */
   async spawnAgent(params = {}) {
     const { _authSync: _ignored, ...safeParams } = (params && typeof params === 'object') ? params : {};
-    return this._spawnAgentEntry(safeParams, null);
+    return this._spawnAgentEntry(safeParams, null, this._shutdownEpoch);
   }
 
-  async _spawnAgentEntry(params = {}, internalAuthSync = null) {
+  async _spawnAgentEntry(params = {}, internalAuthSync = null, shutdownEpoch = this._shutdownEpoch) {
     const rawRequestId = params?.requestId;
     const requestId = typeof rawRequestId === 'string' && rawRequestId.trim() ? rawRequestId.trim() : null;
     if (requestId && this._inFlightRequestPromises.has(requestId)) {
@@ -2328,7 +2484,7 @@ export class GptAgentManager extends EventEmitter {
       this.requestIdIndex.delete(requestId);
     }
 
-    const workPromise = this._spawnAgentInternal(params, internalAuthSync)
+    const workPromise = this._spawnAgentInternal(params, internalAuthSync, shutdownEpoch)
       .then((res) => {
         if (requestId && res?.ok === true && res?.agentId) {
           this.requestIdIndex.set(requestId, res.agentId);
@@ -2351,7 +2507,7 @@ export class GptAgentManager extends EventEmitter {
     return workPromise;
   }
 
-  async _spawnAgentInternal(params = {}, internalAuthSync = null) {
+  async _spawnAgentInternal(params = {}, internalAuthSync = null, shutdownEpoch = this._shutdownEpoch) {
     const {
       requestId,
       role = 'gpt-worker',
@@ -2392,6 +2548,9 @@ export class GptAgentManager extends EventEmitter {
     }
 
     const authSync = internalAuthSync || await this._syncAuthState({ reloadAuth });
+    if (this._shuttingDown || this._shutdownEpoch !== shutdownEpoch) {
+      return this._appServerNotRunning();
+    }
     if (authSync && authSync.ok === false) {
       return {
         ok: false,
@@ -2401,6 +2560,15 @@ export class GptAgentManager extends EventEmitter {
         ...(authSync.threadId ? { threadId: authSync.threadId } : {}),
         authReloaded: false,
         authReloadDeferred: Boolean(authSync.deferred),
+      };
+    }
+    if (authSync?.authReloaded && authSync.cleanRefresh === false) {
+      return {
+        ok: false,
+        errorCode: 'AUTH_RELOAD_DEFERRED',
+        error: 'Authentication refresh did not settle cleanly. Retry the operation.',
+        authReloaded: true,
+        authReloadDeferred: true,
       };
     }
     if (reloadAuth === true && authSync.deferred) {
@@ -2455,6 +2623,7 @@ export class GptAgentManager extends EventEmitter {
         developerInstructions,
         outputSchema,
         authSync,
+        shutdownEpoch,
         resumeCheckpoint,
         allowAccountRollover,
       });
@@ -2487,6 +2656,7 @@ export class GptAgentManager extends EventEmitter {
           developerInstructions,
           outputSchema,
           authSync,
+          shutdownEpoch,
           resumeCheckpoint,
           allowAccountRollover,
         });
@@ -2534,9 +2704,12 @@ export class GptAgentManager extends EventEmitter {
     }
 
     try {
+      if (this._shuttingDown || this._shutdownEpoch !== shutdownEpoch) {
+        return this._appServerNotRunning();
+      }
       const client = this._ensureClient();
-      const work = await this._prepareWork(client);
-      if (!this._canDispatch(client, work)) return this._cancelledWork();
+      const work = await this._prepareWork(client, shutdownEpoch);
+      if (!this._canDispatch(client, work)) return this._cancelledWork(shutdownEpoch);
       const { liveModels } = work;
 
       const resolved = selectModelAndEffort({
@@ -2570,7 +2743,7 @@ export class GptAgentManager extends EventEmitter {
           developerInstructions: developerInstructions || null,
           ephemeral: Boolean(ephemeral),
         });
-        if (!this._ownsClient(client, work.generation)) return this._cancelledWork();
+        if (!this._ownsClient(client, work.generation)) return this._cancelledWork(shutdownEpoch);
       } catch (err) {
         return {
           ok: false,
@@ -2593,7 +2766,7 @@ export class GptAgentManager extends EventEmitter {
         cwd: cwdCheck.cwd,
         mode: resolved.mode,
         appliedTurnMode: resolved.mode,
-        appliedTurnModel: normalizeServerAppliedModel(extractServerRawModel(threadRes), this.env),
+        appliedTurnModel: extractServerRawModel(threadRes),
         sandbox: resolved.sandbox,
         model: resolved.model,
         profile: resolved.profile,
@@ -2773,7 +2946,7 @@ export class GptAgentManager extends EventEmitter {
       return { ok: false, errorCode: 'THREAD_START_FAILED', error: 'codex app-server did not return thread.id during account rollover.' };
     }
 
-    const appliedTurnModel = normalizeServerAppliedModel(extractServerRawModel(threadRes), this.env);
+    const appliedTurnModel = extractServerRawModel(threadRes);
     const effectiveTaskKey = taskKey || existingAgent?.taskKey || null;
     const createdFreshAgent = !existingAgent;
     let agent = existingAgent;
@@ -3012,6 +3185,7 @@ export class GptAgentManager extends EventEmitter {
     developerInstructions,
     outputSchema,
     authSync,
+    shutdownEpoch = this._shutdownEpoch,
     resumeCheckpoint = true,
     allowAccountRollover = true,
   }) {
@@ -3138,27 +3312,31 @@ export class GptAgentManager extends EventEmitter {
     }
 
     const earlyCwd = cwdCheck?.cwd || savedTask?.cwd || savedCheckpoint?.cwd || existingAgent?.cwd || null;
-    const knownModeCandidates = [
-      savedCheckpoint?.mode,
-      savedTask?.mode,
-      existingAgent?.mode,
-    ].filter((m) => typeof m === 'string' && m in SANDBOX_BY_MODE);
+    const authoritativeCurrentMode = [existingAgent?.mode, savedTask?.mode].find(
+      (m) => typeof m === 'string' && Object.prototype.hasOwnProperty.call(SANDBOX_BY_MODE, m),
+    ) || null;
+    const checkpointValidMode = (
+      typeof savedCheckpoint?.mode === 'string'
+      && Object.prototype.hasOwnProperty.call(SANDBOX_BY_MODE, savedCheckpoint.mode)
+    )
+      ? savedCheckpoint.mode
+      : null;
+    const isRecoverableCp = Boolean(
+      resumedFromCheckpoint || (savedCheckpoint && isRecoverableCheckpointRecord(savedCheckpoint)),
+    );
     let resumeKnownMode = null;
     if (hasExplicitMode) {
       resumeKnownMode = precheck.mode;
-    } else if (knownModeCandidates.length > 0) {
-      resumeKnownMode = knownModeCandidates[0];
-      if (
-        (resumedFromCheckpoint || (savedCheckpoint && isRecoverableCheckpointRecord(savedCheckpoint)))
-        && savedCheckpoint?.mode
-        && savedCheckpoint.mode in SANDBOX_BY_MODE
-      ) {
-        for (const candidateMode of knownModeCandidates) {
-          if (isStricterMode(candidateMode, resumeKnownMode)) {
-            resumeKnownMode = candidateMode;
-          }
-        }
-      }
+    } else {
+      const baseKnownMode = authoritativeCurrentMode || checkpointValidMode || null;
+      resumeKnownMode = (
+        isRecoverableCp
+        && checkpointValidMode
+        && baseKnownMode
+        && isStricterMode(checkpointValidMode, baseKnownMode)
+      )
+        ? checkpointValidMode
+        : baseKnownMode;
     }
     const earlyMode = resumeKnownMode;
     const op = this._reserveOperation({
@@ -3175,9 +3353,12 @@ export class GptAgentManager extends EventEmitter {
     }
 
     try {
+      if (this._shuttingDown || this._shutdownEpoch !== shutdownEpoch) {
+        return this._appServerNotRunning();
+      }
       const client = this._ensureClient();
-      const work = await this._prepareWork(client);
-      if (!this._canDispatch(client, work)) return this._cancelledWork();
+      const work = await this._prepareWork(client, shutdownEpoch);
+      if (!this._canDispatch(client, work)) return this._cancelledWork(shutdownEpoch);
       const { liveModels } = work;
 
       let explicitResolved = null;
@@ -3202,11 +3383,22 @@ export class GptAgentManager extends EventEmitter {
       // A10: durable context requires persisted binding or checkpoint matching THIS threadId, never an arbitrary unbound taskKey.
       const taskMatchesThread = Boolean(savedTask && savedTask.threadId === validThreadId);
       const checkpointMatchesThread = Boolean(savedCheckpoint && savedCheckpoint.threadId === validThreadId);
+      const matchingExistingAgent = (existingAgent && existingAgent.threadId === validThreadId) ? existingAgent : null;
+      const matchingCheckpoint = checkpointMatchesThread ? savedCheckpoint : null;
+      const matchingTask = taskMatchesThread ? savedTask : null;
       const hasDurableContext = Boolean(
         taskMatchesThread
         || checkpointMatchesThread
         || (existingAgent && !existingAgent.ephemeral && existingAgent.threadId === validThreadId),
       );
+
+      const knownResumeModel = explicitResolved
+        ? explicitResolved.model
+        : this._pickNonRetiredCandidate([
+          matchingExistingAgent?.model,
+          matchingTask?.model,
+          matchingCheckpoint?.model,
+        ]);
 
       let resumeRes;
       try {
@@ -3214,13 +3406,13 @@ export class GptAgentManager extends EventEmitter {
         resumeRes = await client.resumeThread({
           threadId: validThreadId,
           cwd: cwdCheck?.cwd || null,
-          model: explicitResolved ? explicitResolved.model : null,
+          model: knownResumeModel || null,
           sandbox: resumeKnownMode ? SANDBOX_BY_MODE[resumeKnownMode] : null,
           approvalPolicy: 'never',
           developerInstructions: developerInstructions || null,
           excludeTurns: true,
         });
-        if (!this._ownsClient(client, work.generation)) return this._cancelledWork();
+        if (!this._ownsClient(client, work.generation)) return this._cancelledWork(shutdownEpoch);
       } catch (err) {
         if (hasDurableContext && isRolloverEligibleFailure(err)) {
           if (allowAccountRollover === false) {
@@ -3241,22 +3433,15 @@ export class GptAgentManager extends EventEmitter {
           }
           const rolloverModeInput = hasExplicitMode
             ? mode
-            : (resumeKnownMode || savedCheckpoint?.mode || savedTask?.mode || existingAgent?.mode || 'rw');
-          const rolloverModelInput = hasExplicitModelOrProfile
-            ? (model ?? undefined)
-            : this._pickNonRetiredCandidate([existingAgent?.model, savedTask?.model, savedCheckpoint?.model]);
-          const rolloverEffortInput = reasoningEffort
-            ?? savedCheckpoint?.reasoningEffort
-            ?? savedTask?.reasoningEffort
-            ?? existingAgent?.reasoningEffort
-            ?? undefined;
-          const rolloverResolved = selectModelAndEffort({
-            model: rolloverModelInput,
+            : (resumeKnownMode || 'rw');
+          const rolloverResolved = this._resolveModelAndEffortFromSources({
+            sources: [matchingExistingAgent, matchingCheckpoint, matchingTask],
+            hasExplicitModelOrProfile,
+            model,
             profile,
-            reasoningEffort: rolloverEffortInput,
+            reasoningEffort,
             mode: rolloverModeInput,
             liveModels,
-            env: this.env,
           });
           if (!rolloverResolved.ok) {
             return rolloverResolved;
@@ -3317,44 +3502,29 @@ export class GptAgentManager extends EventEmitter {
       }
 
       const remoteResumeMode = sandboxPolicyToMode(resumeRes?.sandbox) || null;
-      const remoteResumeModel = normalizeServerAppliedModel(extractServerRawModel(resumeRes), this.env);
-      const baseResumeMode = remoteResumeMode || savedTask?.mode || existingAgent?.mode || 'rw';
+      const remoteResumeRawModel = extractServerRawModel(resumeRes);
+      const remoteResumeAppliedModel = normalizeServerAppliedModel(remoteResumeRawModel, this.env);
+      const candidateBaseMode = remoteResumeMode || resumeKnownMode || 'rw';
       const resolvedModeInput = hasExplicitMode
         ? mode
-        : ((resumedFromCheckpoint || (savedCheckpoint && isRecoverableCheckpointRecord(savedCheckpoint)))
-          && savedCheckpoint?.mode
-          && isStricterMode(savedCheckpoint.mode, baseResumeMode)
-          ? savedCheckpoint.mode
-          : (resumeKnownMode && isStricterMode(resumeKnownMode, baseResumeMode)
-            ? resumeKnownMode
-            : (remoteResumeMode || savedCheckpoint?.mode || savedTask?.mode || existingAgent?.mode || 'rw')));
-      const effectiveModelInput = hasExplicitModelOrProfile
-        ? (model ?? undefined)
-        : this._pickNonRetiredCandidate([
-          existingAgent?.model,
-          savedTask?.model,
-          savedCheckpoint?.model,
-          resumeRes?.thread?.model,
-          resumeRes?.model,
-        ]);
-      const localResumeEffort = (existingAgent && existingAgent.threadId === validThreadId ? existingAgent.reasoningEffort : null)
-        || (checkpointMatchesThread ? savedCheckpoint?.reasoningEffort : null)
-        || (taskMatchesThread ? savedTask?.reasoningEffort : null)
-        || null;
-      const serverResumeEffort = (remoteResumeModel !== null && remoteResumeModel === effectiveModelInput)
-        ? (resumeRes?.reasoningEffort ?? resumeRes?.thread?.reasoningEffort ?? null)
-        : null;
-      const effectiveEffortInput = reasoningEffort
-        ?? localResumeEffort
-        ?? serverResumeEffort
-        ?? undefined;
-      const resolved = selectModelAndEffort({
-        model: effectiveModelInput,
+        : (resumeKnownMode && isStricterMode(resumeKnownMode, candidateBaseMode)
+          ? resumeKnownMode
+          : candidateBaseMode);
+      const resolved = this._resolveModelAndEffortFromSources({
+        sources: [
+          matchingExistingAgent,
+          matchingCheckpoint,
+          matchingTask,
+          ...(resumeRes?.thread ? [{ ...resumeRes.thread, isRemote: true }] : []),
+          ...(resumeRes ? [{ ...resumeRes, isRemote: true }] : []),
+        ],
+        hasExplicitModelOrProfile,
+        model,
         profile,
-        reasoningEffort: effectiveEffortInput,
+        reasoningEffort,
         mode: resolvedModeInput,
         liveModels,
-        env: this.env,
+        remoteAppliedModel: remoteResumeAppliedModel,
       });
       if (!resolved.ok) {
         return resolved;
@@ -3379,7 +3549,13 @@ export class GptAgentManager extends EventEmitter {
       const prevAgentSnapshot = existingAgent
         ? {
           state: existingAgent.state,
-          appliedTurnModel: existingAgent.appliedTurnModel,
+          mode: existingAgent.mode,
+          sandbox: existingAgent.sandbox,
+          model: existingAgent.model,
+          profile: existingAgent.profile,
+          reasoningEffort: existingAgent.reasoningEffort,
+          appliedTurnMode: remoteResumeMode,
+          appliedTurnModel: remoteResumeRawModel,
           authFingerprint: existingAgent.authFingerprint,
           lastError: existingAgent.lastError,
           lastErrorCode: existingAgent.lastErrorCode,
@@ -3388,11 +3564,24 @@ export class GptAgentManager extends EventEmitter {
           retryAfterSec: existingAgent.retryAfterSec,
           currentTurnPrompt: existingAgent.currentTurnPrompt,
           interruptedPrompt: existingAgent.interruptedPrompt,
+          interruptedPromptTruncated: Boolean(existingAgent.interruptedPromptTruncated),
         }
         : (savedCheckpoint
           ? {
             state: savedCheckpoint.lastState || 'failed',
-            appliedTurnModel: null,
+            mode: (isRecoverableCp && checkpointValidMode && isStricterMode(checkpointValidMode, resolved.mode))
+              ? checkpointValidMode
+              : resolved.mode,
+            sandbox: SANDBOX_BY_MODE[
+              (isRecoverableCp && checkpointValidMode && isStricterMode(checkpointValidMode, resolved.mode))
+                ? checkpointValidMode
+                : resolved.mode
+            ] || resolved.sandbox,
+            model: resolved.model,
+            profile: resolved.profile,
+            reasoningEffort: resolved.reasoningEffort,
+            appliedTurnMode: remoteResumeMode,
+            appliedTurnModel: remoteResumeRawModel,
             authFingerprint: savedCheckpoint.authFingerprint || prevAuthFp || null,
             lastError: null,
             lastErrorCode: savedCheckpoint.lastErrorCode || null,
@@ -3401,6 +3590,7 @@ export class GptAgentManager extends EventEmitter {
             retryAfterSec: savedCheckpoint.retryAfterSec ?? null,
             currentTurnPrompt: savedCheckpoint.interruptedPrompt || null,
             interruptedPrompt: savedCheckpoint.interruptedPrompt || null,
+            interruptedPromptTruncated: Boolean(savedCheckpoint.interruptedPromptTruncated),
           }
           : null);
 
@@ -3412,7 +3602,7 @@ export class GptAgentManager extends EventEmitter {
         agent.cwd = finalCwdCheck.cwd;
         agent.mode = resolved.mode;
         agent.appliedTurnMode = remoteResumeMode;
-        agent.appliedTurnModel = remoteResumeModel;
+        agent.appliedTurnModel = remoteResumeRawModel;
         agent.sandbox = resolved.sandbox;
         agent.model = resolved.model;
         agent.profile = resolved.profile;
@@ -3448,7 +3638,7 @@ export class GptAgentManager extends EventEmitter {
           cwd: finalCwdCheck.cwd,
           mode: resolved.mode,
           appliedTurnMode: remoteResumeMode,
-          appliedTurnModel: remoteResumeModel,
+          appliedTurnModel: remoteResumeRawModel,
           sandbox: resolved.sandbox,
           model: resolved.model,
           profile: resolved.profile,
@@ -3677,7 +3867,11 @@ export class GptAgentManager extends EventEmitter {
       return { ok: false, errorCode: 'INVALID_PARAM', error: 'allowAccountRollover must be a boolean.' };
     }
 
+    const shutdownEpoch = this._shutdownEpoch;
     const authSync = await this._syncAuthState({ reloadAuth });
+    if (this._shuttingDown || this._shutdownEpoch !== shutdownEpoch) {
+      return this._appServerNotRunning();
+    }
     if (authSync && authSync.ok === false) {
       return {
         ok: false,
@@ -3687,6 +3881,15 @@ export class GptAgentManager extends EventEmitter {
         ...(authSync.threadId ? { threadId: authSync.threadId } : {}),
         authReloaded: false,
         authReloadDeferred: Boolean(authSync.deferred),
+      };
+    }
+    if (authSync?.authReloaded && authSync.cleanRefresh === false) {
+      return {
+        ok: false,
+        errorCode: 'AUTH_RELOAD_DEFERRED',
+        error: 'Authentication refresh did not settle cleanly. Retry the operation.',
+        authReloaded: true,
+        authReloadDeferred: true,
       };
     }
     if (reloadAuth === true && authSync.deferred) {
@@ -3863,9 +4066,12 @@ export class GptAgentManager extends EventEmitter {
     }
 
     try {
+      if (this._shuttingDown || this._shutdownEpoch !== shutdownEpoch) {
+        return this._appServerNotRunning();
+      }
       const client = this._ensureClient();
-      const work = await this._prepareWork(client);
-      if (!this._canDispatch(client, work)) return this._cancelledWork();
+      const work = await this._prepareWork(client, shutdownEpoch);
+      if (!this._canDispatch(client, work)) return this._cancelledWork(shutdownEpoch);
       const { liveModels } = work;
 
       let explicitResolved = null;
@@ -3889,6 +4095,9 @@ export class GptAgentManager extends EventEmitter {
       const authSwitched = resolveAuthRelation(prevAuthFp, this._authBinding(currentAuthFp)) === 'different';
       const sourceTaskMatches = Boolean(savedSourceTask && savedSourceTask.threadId === resolvedSourceThreadId);
       const sourceCheckpointMatches = Boolean(savedSourceCheckpoint && savedSourceCheckpoint.threadId === resolvedSourceThreadId);
+      const matchingSourceAgent = (sourceAgent && sourceAgent.threadId === resolvedSourceThreadId) ? sourceAgent : null;
+      const matchingSourceCheckpoint = sourceCheckpointMatches ? savedSourceCheckpoint : null;
+      const matchingSourceTask = sourceTaskMatches ? savedSourceTask : null;
       const hasDurableContext = Boolean(
         sourceTaskMatches
         || sourceCheckpointMatches
@@ -3903,13 +4112,21 @@ export class GptAgentManager extends EventEmitter {
         completedTurnCount: sourceAgent.completedTurnCount,
       } : null);
 
+      const knownForkModel = explicitResolved
+        ? explicitResolved.model
+        : this._pickNonRetiredCandidate([
+          matchingSourceAgent?.model,
+          matchingSourceTask?.model,
+          matchingSourceCheckpoint?.model,
+        ]);
+
       let forkRes;
       try {
         this._advanceWorkEpoch();
         forkRes = await client.forkThread({
           threadId: resolvedSourceThreadId,
           cwd: cwdCheck?.cwd || null,
-          model: explicitResolved ? explicitResolved.model : null,
+          model: knownForkModel || null,
           sandbox: hasExplicitMode ? precheck.sandbox : null,
           approvalPolicy: 'never',
           developerInstructions: developerInstructions || null,
@@ -3918,7 +4135,7 @@ export class GptAgentManager extends EventEmitter {
           lastTurnId: validLastTurnId,
           beforeTurnId: validBeforeTurnId,
         });
-        if (!this._ownsClient(client, work.generation)) return this._cancelledWork();
+        if (!this._ownsClient(client, work.generation)) return this._cancelledWork(shutdownEpoch);
       } catch (err) {
         if (hasDurableContext && isRolloverEligibleFailure(err)) {
           // A13: fail closed if an explicit turn boundary was requested.
@@ -3947,22 +4164,15 @@ export class GptAgentManager extends EventEmitter {
           }
           const rolloverModeInput = hasExplicitMode
             ? mode
-            : (sourceAgent?.mode || savedSourceTask?.mode || savedSourceCheckpoint?.mode || 'rw');
-          const rolloverModelInput = hasExplicitModelOrProfile
-            ? (model ?? undefined)
-            : this._pickNonRetiredCandidate([sourceAgent?.model, savedSourceTask?.model, savedSourceCheckpoint?.model]);
-          const rolloverEffortInput = reasoningEffort
-            ?? sourceAgent?.reasoningEffort
-            ?? savedSourceTask?.reasoningEffort
-            ?? savedSourceCheckpoint?.reasoningEffort
-            ?? undefined;
-          const rolloverResolved = selectModelAndEffort({
-            model: rolloverModelInput,
+            : (pickStrictestMode(matchingSourceAgent?.mode, matchingSourceCheckpoint?.mode, matchingSourceTask?.mode) || 'rw');
+          const rolloverResolved = this._resolveModelAndEffortFromSources({
+            sources: [matchingSourceAgent, matchingSourceCheckpoint, matchingSourceTask],
+            hasExplicitModelOrProfile,
+            model,
             profile: selectedProfile,
-            reasoningEffort: rolloverEffortInput,
+            reasoningEffort,
             mode: rolloverModeInput,
             liveModels,
-            env: this.env,
           });
           if (!rolloverResolved.ok) {
             return rolloverResolved;
@@ -4032,42 +4242,31 @@ export class GptAgentManager extends EventEmitter {
       }
 
       const remoteForkMode = sandboxPolicyToMode(forkRes?.sandbox) || null;
-      const remoteForkModel = normalizeServerAppliedModel(extractServerRawModel(forkRes), this.env);
+      const remoteForkRawModel = extractServerRawModel(forkRes);
+      const remoteForkAppliedModel = normalizeServerAppliedModel(remoteForkRawModel, this.env);
       const localForkMode = pickStrictestMode(
-        sourceAgent && sourceAgent.threadId === resolvedSourceThreadId ? sourceAgent.mode : null,
-        sourceCheckpointMatches ? savedSourceCheckpoint?.mode : null,
-        sourceTaskMatches ? savedSourceTask?.mode : null,
+        matchingSourceAgent?.mode,
+        matchingSourceCheckpoint?.mode,
+        matchingSourceTask?.mode,
       );
       const resolvedModeInput = hasExplicitMode
         ? mode
         : (pickStrictestMode(localForkMode, remoteForkMode) || 'rw');
-      const effectiveModelInput = hasExplicitModelOrProfile
-        ? (model ?? undefined)
-        : this._pickNonRetiredCandidate([
-          sourceAgent?.model,
-          savedSourceTask?.model,
-          savedSourceCheckpoint?.model,
-          forkRes?.thread?.model,
-          forkRes?.model,
-        ]);
-      const localForkEffort = (sourceAgent && sourceAgent.threadId === resolvedSourceThreadId ? sourceAgent.reasoningEffort : null)
-        || (sourceCheckpointMatches ? savedSourceCheckpoint?.reasoningEffort : null)
-        || (sourceTaskMatches ? savedSourceTask?.reasoningEffort : null)
-        || null;
-      const serverForkEffort = (remoteForkModel !== null && remoteForkModel === effectiveModelInput)
-        ? (forkRes?.reasoningEffort ?? forkRes?.thread?.reasoningEffort ?? null)
-        : null;
-      const effectiveEffortInput = reasoningEffort
-        ?? localForkEffort
-        ?? serverForkEffort
-        ?? undefined;
-      const resolved = selectModelAndEffort({
-        model: effectiveModelInput,
+      const resolved = this._resolveModelAndEffortFromSources({
+        sources: [
+          matchingSourceAgent,
+          matchingSourceCheckpoint,
+          matchingSourceTask,
+          ...(forkRes?.thread ? [{ ...forkRes.thread, isRemote: true }] : []),
+          ...(forkRes ? [{ ...forkRes, isRemote: true }] : []),
+        ],
+        hasExplicitModelOrProfile,
+        model,
         profile: selectedProfile,
-        reasoningEffort: effectiveEffortInput,
+        reasoningEffort,
         mode: resolvedModeInput,
         liveModels,
-        env: this.env,
+        remoteAppliedModel: remoteForkAppliedModel,
       });
       if (!resolved.ok) {
         return resolved;
@@ -4097,7 +4296,7 @@ export class GptAgentManager extends EventEmitter {
         cwd: finalCwdCheck.cwd,
         mode: resolved.mode,
         appliedTurnMode: remoteForkMode,
-        appliedTurnModel: remoteForkModel,
+        appliedTurnModel: remoteForkRawModel,
         sandbox: resolved.sandbox,
         model: resolved.model,
         profile: resolved.profile,
@@ -4256,12 +4455,20 @@ export class GptAgentManager extends EventEmitter {
     // A08 / G11: set pre-turn running state and target fingerprint BEFORE awaiting startTurn,
     // so fast same-chunk terminal notifications are never overwritten and save up-to-date metadata.
     const startSeqBefore = this.globalSeq;
+    const attemptedMode = agent.mode;
+    const attemptedSandbox = agent.sandbox;
+    const attemptedModel = agent.model;
+    const attemptedEffort = effort;
+    const attemptedInterruptedPromptTruncated = Boolean(agent.interruptedPromptTruncated);
     const preCallSnapshot = prevAgentSnapshot || {
       state: agent.state,
       mode: agent.mode,
       sandbox: agent.sandbox,
       appliedTurnMode: agent.appliedTurnMode,
-      appliedTurnModel: agent.appliedTurnModel,
+      appliedTurnModel: agent.appliedTurnModel || null,
+      model: agent.model,
+      profile: agent.profile,
+      reasoningEffort: agent.reasoningEffort,
       authFingerprint: agent.authFingerprint,
       lastError: agent.lastError,
       lastErrorCode: agent.lastErrorCode,
@@ -4270,11 +4477,12 @@ export class GptAgentManager extends EventEmitter {
       retryAfterSec: agent.retryAfterSec,
       currentTurnPrompt: agent.currentTurnPrompt,
       interruptedPrompt: agent.interruptedPrompt,
+      interruptedPromptTruncated: Boolean(agent.interruptedPromptTruncated),
     };
     // A failed turn cannot undo a successful thread/resume or thread/start on the server.
     const restoreLocalState = () => {
-      const { appliedTurnModel } = agent;
-      Object.assign(agent, preCallSnapshot, { appliedTurnModel });
+      const { appliedTurnModel, appliedTurnMode } = agent;
+      Object.assign(agent, preCallSnapshot, { appliedTurnModel, appliedTurnMode });
     };
 
     if (rawPrompt) {
@@ -4296,7 +4504,13 @@ export class GptAgentManager extends EventEmitter {
       || resumedFromCheckpoint
       || agent.mode !== agent.appliedTurnMode,
     );
-    const needsExplicitTurnModel = Boolean(agent.model && agent.model !== agent.appliedTurnModel);
+    const needsExplicitTurnModel = Boolean(
+      resumed
+      || resumedFromCheckpoint
+      || !agent.appliedTurnModel
+      || agent.model !== agent.appliedTurnModel
+      || isRetiredModel(agent.appliedTurnModel, this.env),
+    );
 
     let turnRes;
     try {
@@ -4414,9 +4628,13 @@ export class GptAgentManager extends EventEmitter {
         }
       }
 
-      if (preCallSnapshot.authFingerprint) {
-        agent.authFingerprint = preCallSnapshot.authFingerprint;
-      }
+      restoreLocalState();
+      const checkpointMode = isStricterMode(preCallSnapshot.mode, attemptedMode)
+        ? preCallSnapshot.mode
+        : attemptedMode;
+      agent.mode = checkpointMode;
+      agent.sandbox = SANDBOX_BY_MODE[checkpointMode] || attemptedSandbox;
+      agent.interruptedPromptTruncated = attemptedInterruptedPromptTruncated;
       if (rawPrompt) {
         agent.currentTurnPrompt = rawPrompt;
       }
@@ -4424,8 +4642,18 @@ export class GptAgentManager extends EventEmitter {
       agent.activeTurnId = null;
       agent.pendingUserInput = null;
       agent.lastError = err.message;
+      agent.lastErrorCode = null;
+      agent.quotaExhausted = false;
+      agent.quotaResetsAt = null;
+      agent.retryAfterSec = null;
       this._applyErrorClassification(agent, err, 'TURN_START_FAILED');
-      const cpResult = this._saveAgentCheckpoint(agent, { state: 'failed' });
+      const cpResult = this._saveAgentCheckpoint(agent, {
+        state: 'failed',
+        mode: checkpointMode,
+        model: attemptedModel,
+        reasoningEffort: attemptedEffort,
+        interruptedPromptTruncatedOverride: attemptedInterruptedPromptTruncated,
+      });
       if (cpResult.saved && cleanupPreviousCheckpointId) {
         try {
           this.taskStore.removeCheckpoint(cleanupPreviousCheckpointId);
@@ -4659,7 +4887,11 @@ export class GptAgentManager extends EventEmitter {
       return { ok: false, errorCode: 'INVALID_PARAM', error: 'allowAccountRollover must be a boolean.' };
     }
 
+    const shutdownEpoch = this._shutdownEpoch;
     const authSync = await this._syncAuthState({ reloadAuth });
+    if (this._shuttingDown || this._shutdownEpoch !== shutdownEpoch) {
+      return this._appServerNotRunning();
+    }
     if (authSync && authSync.ok === false) {
       return {
         ok: false,
@@ -4669,6 +4901,15 @@ export class GptAgentManager extends EventEmitter {
         ...(authSync.threadId ? { threadId: authSync.threadId } : {}),
         authReloaded: false,
         authReloadDeferred: Boolean(authSync.deferred),
+      };
+    }
+    if (authSync?.authReloaded && authSync.cleanRefresh === false) {
+      return {
+        ok: false,
+        errorCode: 'AUTH_RELOAD_DEFERRED',
+        error: 'Authentication refresh did not settle cleanly. Retry the operation.',
+        authReloaded: true,
+        authReloadDeferred: true,
       };
     }
     if (reloadAuth === true && authSync.deferred) {
@@ -4783,7 +5024,7 @@ export class GptAgentManager extends EventEmitter {
           reloadAuth: false,
           resumeCheckpoint,
           allowAccountRollover,
-        }, authSync);
+        }, authSync, shutdownEpoch);
       }
       if (validTaskKey) {
         const saved = this.taskStore.get(validTaskKey);
@@ -4810,7 +5051,7 @@ export class GptAgentManager extends EventEmitter {
           reloadAuth: false,
           resumeCheckpoint,
           allowAccountRollover,
-        }, authSync);
+        }, authSync, shutdownEpoch);
       }
       return { ok: false, errorCode: 'AGENT_NOT_FOUND', error: `Unknown agentId: ${agentId}` };
     }
@@ -4830,7 +5071,7 @@ export class GptAgentManager extends EventEmitter {
           reloadAuth: false,
           resumeCheckpoint,
           allowAccountRollover,
-        }, authSync);
+        }, authSync, shutdownEpoch);
       }
       return { ok: false, errorCode: 'AGENT_CLOSED', error: `Agent "${agent.agentId}" is closed.` };
     }
@@ -4911,8 +5152,8 @@ export class GptAgentManager extends EventEmitter {
       : (resumedFromCheckpoint && savedCheckpoint?.mode && isStricterMode(savedCheckpoint.mode, agent.mode)
         ? savedCheckpoint.mode
         : agent.mode);
-    const nextModel = model !== undefined && model !== null ? model : agent.model;
-    const effectiveEffort = effort ?? reasoningEffort ?? agent.reasoningEffort;
+    const hasExplicitFollowupModel = model !== undefined && model !== null;
+    const explicitFollowupEffort = effort ?? reasoningEffort;
 
     let input;
     try {
@@ -4934,18 +5175,22 @@ export class GptAgentManager extends EventEmitter {
     }
 
     try {
+      if (this._shuttingDown || this._shutdownEpoch !== shutdownEpoch) {
+        return this._appServerNotRunning();
+      }
       const client = this._ensureClient();
-      const work = await this._prepareWork(client);
-      if (!this._canDispatch(client, work)) return this._cancelledWork();
+      const work = await this._prepareWork(client, shutdownEpoch);
+      if (!this._canDispatch(client, work)) return this._cancelledWork(shutdownEpoch);
       const { liveModels } = work;
 
-      const effortCheck = selectModelAndEffort({
-        model: nextModel,
+      const effortCheck = this._resolveModelAndEffortFromSources({
+        sources: [agent],
+        hasExplicitModelOrProfile: hasExplicitFollowupModel,
+        model,
         profile: agent.profile,
-        reasoningEffort: effectiveEffort,
+        reasoningEffort: explicitFollowupEffort,
         mode: nextMode,
         liveModels,
-        env: this.env,
       });
       if (!effortCheck.ok) {
         return effortCheck;
@@ -5052,12 +5297,12 @@ export class GptAgentManager extends EventEmitter {
           resumeRes = await client.resumeThread({
             threadId: agent.threadId,
             cwd: agent.cwd,
-            model: modelChanged ? effortCheck.model : null,
+            model: effortCheck.model,
             sandbox: SANDBOX_BY_MODE[effortCheck.mode],
             approvalPolicy: 'never',
             excludeTurns: true,
           });
-          if (!this._ownsClient(client, work.generation)) return this._cancelledWork();
+          if (!this._ownsClient(client, work.generation)) return this._cancelledWork(shutdownEpoch);
         } catch (err) {
           const rolloverOutcome = await tryRollover(err);
           if (rolloverOutcome) {
@@ -5073,7 +5318,7 @@ export class GptAgentManager extends EventEmitter {
         }
         agent.clientGeneration = currentGen;
         agent.appliedTurnMode = sandboxPolicyToMode(resumeRes?.sandbox) || null;
-        agent.appliedTurnModel = normalizeServerAppliedModel(extractServerRawModel(resumeRes), this.env);
+        agent.appliedTurnModel = extractServerRawModel(resumeRes);
       }
 
       // G11 / A08: snapshot pre-call state, then apply target policy/model/fingerprint and merged prompt BEFORE awaiting startTurn
@@ -5084,7 +5329,7 @@ export class GptAgentManager extends EventEmitter {
         mode: agent.mode,
         sandbox: agent.sandbox,
         appliedTurnMode: agent.appliedTurnMode,
-        appliedTurnModel: agent.appliedTurnModel,
+        appliedTurnModel: agent.appliedTurnModel || null,
         model: agent.model,
         reasoningEffort: agent.reasoningEffort,
         authFingerprint: agent.authFingerprint,
@@ -5119,8 +5364,14 @@ export class GptAgentManager extends EventEmitter {
         || resumedFromCheckpoint
         || effortCheck.mode !== preCallSnapshot.appliedTurnMode,
       );
+      const effectiveAppliedModel = agent.appliedTurnModel;
       const needsExplicitTurnModel = Boolean(
-        modelChanged || (effortCheck.model && effortCheck.model !== preCallSnapshot.appliedTurnModel),
+        needsResume
+        || modelChanged
+        || resumedFromCheckpoint
+        || !effectiveAppliedModel
+        || effortCheck.model !== effectiveAppliedModel
+        || isRetiredModel(effectiveAppliedModel, this.env),
       );
 
       agent.state = 'running';
