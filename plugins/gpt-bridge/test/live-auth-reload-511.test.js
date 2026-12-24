@@ -1613,3 +1613,66 @@ test('T43: CR-08/SEC-21/P1-A — shutdown during force-reload/drain/wait/idle-do
     const finalDoc = ok(await manager.doctor());
     catalog(finalDoc);
   }, { forceReloadDrainTimeoutMs: 5000 }));
+
+test('T44: LIVE-P0-WRR — absorbs one per-generation workspaceRoutingReady without reload loop while failing closed on duplicates, switches, and unknown reason', () =>
+  fixture(async ({ manager, wire, clock, spawn }) => {
+    // 1) Pure cold-start doctor() + ephemeral agent: late workspaceRoutingReady does not trigger reload,
+    // refreshes catalog on next idle doctor without restart, and preserves the ephemeral thread.
+    let routingReady = false;
+    wire.list = () => routingReady ? page([...IDS, 'gpt-6.3-routed']) : page(IDS);
+    catalog(await manager.doctor(), IDS);
+    const eph = await finish(manager, wire, spawn({ ephemeral: true }));
+    assert.equal(wire.processStarts, 1);
+    routingReady = true;
+    wire.notify('account/updated', { authMode: 'chatgpt', planType: 'pro', reason: 'workspaceRoutingReady' });
+    const afterColdWrr = ok(await manager.doctor());
+    assert.equal(afterColdWrr.auth.authReloaded, false);
+    assert.equal(wire.processStarts, 1);
+    catalog(afterColdWrr, [...IDS, 'gpt-6.3-routed']);
+    const ephFollow = await finish(manager, wire, manager.followupAgent({ agentId: eph.agentId, prompt: 'still alive' }));
+    assert.equal(ephFollow.threadId, eph.threadId);
+    assert.equal(wire.processStarts, 1);
+    ok(await manager.closeAgent({ agentId: eph.agentId }));
+    wire.list = () => page(IDS);
+
+    // 2) Reload rotation A -> A1 settled, then +400ms (past 120ms window) late workspaceRoutingReady does not trigger a second reload.
+    await refresh(manager, wire, 'after-list');
+    assert.equal(wire.processStarts, 2);
+    clock.advance(400);
+    wire.notify('account/updated', { authMode: 'chatgpt', planType: 'pro', reason: 'workspaceRoutingReady' });
+    const afterReloadWrr = ok(await manager.doctor());
+    assert.equal(afterReloadWrr.auth.authReloaded, false);
+    assert.equal(wire.processStarts, 2);
+
+    // 3) In-flight during getAuthStatus({ refreshToken: true }) without rotation (beforeFp === afterFp):
+    // must not increment candidateNotifCount or taint cleanRefresh; subsequent spawnAgent succeeds.
+    const gate = wire.gate('getAuthStatus');
+    const reloading = manager.doctor({ reloadAuth: true });
+    const req = await gate.entered;
+    assert.equal(req.params.refreshToken, true);
+    wire.notify('account/updated', { authMode: 'chatgpt', planType: 'pro', reason: 'workspaceRoutingReady' }, req.child);
+    gate.release();
+    const cleanDoc = ok(await reloading);
+    assert.equal(cleanDoc.auth.authReloaded, true);
+    assert.equal(wire.processStarts, 3);
+    const postWrrSpawn = await finish(manager, wire, spawn({ prompt: 'clean after in-flight WRR' }));
+    assert.equal(postWrrSpawn.authReloaded, false);
+    assert.equal(wire.processStarts, 3);
+
+    // 4) Second workspaceRoutingReady on the SAME client generation fails closed and forces reload on next doctor.
+    wire.notify('account/updated', { authMode: 'chatgpt', planType: 'pro', reason: 'workspaceRoutingReady' });
+    await expectReload(manager, wire);
+    assert.equal(wire.processStarts, 4);
+
+    // 5a) External switch to B before workspaceRoutingReady fails closed and reloads on next doctor.
+    const fpB = wire.writeAuth('B');
+    wire.notify('account/updated', { authMode: 'chatgpt', planType: 'pro', reason: 'workspaceRoutingReady' });
+    const switchedDoc = await expectReload(manager, wire);
+    assert.equal(switchedDoc.auth.authFingerprint, fpB);
+    assert.equal(wire.processStarts, 5);
+
+    // 5b) account/updated with reason: 'unknown' fails closed and reloads on next doctor.
+    wire.notify('account/updated', { authMode: 'chatgpt', planType: 'pro', reason: 'unknown' });
+    await expectReload(manager, wire);
+    assert.equal(wire.processStarts, 6);
+  }));

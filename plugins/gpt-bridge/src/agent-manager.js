@@ -924,6 +924,7 @@ export class GptAgentManager extends EventEmitter {
     this._shutdownEpoch = 0;
     this._shutdownPromise = null;
     this._reloadTransaction = null;
+    this._workspaceRoutingReadyGeneration = null;
     this._workEpoch = 0;
     this._hardInvalidationEpoch = 0;
     this._activeRefreshLineage = new Set();
@@ -1634,6 +1635,12 @@ export class GptAgentManager extends EventEmitter {
     try {
       checkStopped();
       client = this._ensureClient();
+      tx = {
+        client, generation: null, phase: 'initializing', beforeFp: beforeCloseFp, afterFp: null,
+        workEpoch: this._workEpoch, hardEpoch: this._hardInvalidationEpoch,
+        candidateNotifCount: 0, settlementStart: null, settlementDeadline: null, aborted: false, notify: null,
+      };
+      this._reloadTransaction = tx;
       const init = await guarded(client.ensureReady());
       const generation = this._currentClientGeneration(client);
       if (!this._ownsClient(client, generation)) {
@@ -1641,12 +1648,9 @@ export class GptAgentManager extends EventEmitter {
         throw new Error('App-server unavailable before auth refresh.');
       }
       const beforeFp = computeAuthFingerprint(this.env); // F2
-      tx = {
-        client, generation, phase: 'refreshing', beforeFp, afterFp: null,
-        workEpoch: this._workEpoch, hardEpoch: this._hardInvalidationEpoch,
-        candidateNotifCount: 0, settlementStart: null, settlementDeadline: null, aborted: false, notify: null,
-      };
-      this._reloadTransaction = tx;
+      tx.generation = generation;
+      tx.beforeFp = beforeFp;
+      tx.phase = 'refreshing';
       const authStatus = await guarded(client.getAuthStatus({ refreshToken: true }));
       const afterFp = computeAuthFingerprint(this.env); // F3
       tx.afterFp = afterFp;
@@ -1772,7 +1776,9 @@ export class GptAgentManager extends EventEmitter {
       throw err;
     } finally {
       tx?.notify?.();
-      this._reloadTransaction = null;
+      if (this._reloadTransaction === tx) {
+        this._reloadTransaction = null;
+      }
     }
   }
 
@@ -1839,6 +1845,30 @@ export class GptAgentManager extends EventEmitter {
     const accountUpdated = msg?.method === 'account/updated';
     if (accountUpdated || (typeof msg?.method === 'string' && msg.method.startsWith('auth/'))) {
       const tx = this._reloadTransaction;
+      const generation = this._currentClientGeneration(client);
+      if (accountUpdated && msg?.params?.reason === 'workspaceRoutingReady'
+          && client.getGeneration() > 0 && this._ownsClient(client, generation)
+          && this._workspaceRoutingReadyGeneration !== generation && !this._authBindingDisputed) {
+        const currentFp = computeAuthFingerprint(this.env);
+        let accepted = false;
+        if (tx && tx.client === client) {
+          const fpSafe = tx.phase === 'initializing'
+            ? currentFp === tx.beforeFp
+            : ((tx.phase === 'refreshing' || tx.phase === 'settling')
+              && (tx.afterFp === null || currentFp === tx.afterFp));
+          accepted = !tx.aborted && this._hardInvalidationEpoch === tx.hardEpoch && fpSafe;
+        } else if (!tx) {
+          accepted = this.activeClientAuthFingerprint !== null && currentFp === this.activeClientAuthFingerprint;
+        }
+        if (accepted) {
+          this._workspaceRoutingReadyGeneration = generation;
+          if (!this._catalogFlight && !tx) {
+            this.cachedModels = null;
+            this._cachedModelsGeneration = null;
+          }
+          return;
+        }
+      }
       const now = this._readNowMs();
       const settlingWindowValid = tx?.phase === 'settling'
         && isCredentialAuthFingerprint(tx.afterFp)
