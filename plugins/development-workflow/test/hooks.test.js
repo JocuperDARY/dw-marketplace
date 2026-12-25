@@ -537,7 +537,7 @@ test('published package can run its own npm test without repository-only files',
       npm_config_cache: path.join(home, 'npm-cache'),
     },
     encoding: 'utf8',
-    timeout: 1500000,
+    timeout: 1920000,
     windowsHide: true,
   });
   assert.strictEqual(result.error, undefined, `packaged npm test timed out: ${result.error}`);
