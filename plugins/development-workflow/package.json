@@ -1,6 +1,6 @@
 {
   "name": "development-workflow",
-  "version": "6.2.0",
+  "version": "6.2.1",
   "description": "全流程开发准则：风险分级的诊断、规划、实现、验证与收尾。共16个 Skill（1个总纲 + 15个子 Skill），并含 hooks、rules 及环境健康检查。",
   "scripts": {
     "install:antigravity": "node skills/dw-tooling/scripts/install-antigravity-plugin.js",
@@ -12,6 +12,7 @@
     "test:platform:windows": "node test/test-runner.js --manifest test/test-manifest.json --suite platform:windows",
     "test:platform:linux": "node test/test-runner.js --manifest test/test-manifest.json --suite platform:linux",
     "test:hooks": "node test/test-runner.js --manifest test/test-manifest.json --suite hooks",
+    "test:hooks:fast": "node -e \"process.env.DW_PACKAGE_TEST='1'; require('./test/hooks.test.js')\"",
     "test:package": "node test/test-runner.js --manifest test/test-manifest.json --suite package",
     "test:all": "node test/test-runner.js --manifest test/test-manifest.json --suite all"
   },

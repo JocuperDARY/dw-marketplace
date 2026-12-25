@@ -2227,6 +2227,110 @@ test('v3.21 structural payload caps, hygiene checks, and release notes stay vend
   assertStyleGuardsClean(targets, { ...style, checkGenericPrivateLeak: true });
 });
 
+test('v3.22 capability-verified autonomous write execution and host-neutral bridge guidance stay vendor-neutral and jargon-free', () => {
+  const read = file => fs.readFileSync(path.join(pluginRoot, file), 'utf8').replace(/\r\n/g, '\n');
+  const sha256 = text => require('node:crypto').createHash('sha256').update(text).digest('hex');
+  const pkg = JSON.parse(read('package.json'));
+  const hub = read('skills/development-workflow/SKILL.md');
+  const version = selectUniqueLine(hub, /^\*\*方法论版本\*\*:/, 'methodology version');
+  const latest = [...hub.matchAll(/^\| (3\.\d+) \|/gm)].at(-1);
+  assert.strictEqual(version, '**方法论版本**: ' + latest[1]);
+  assert(Number(latest[1].slice(2)) >= 22);
+  assert(Buffer.byteLength(hub.replace(/\n/g, '\r\n')) < 18000 && hub.split('\n').length <= 200);
+  const history = hub.split('\n').filter(line => /^\| 3\.(?:0|19|20|21) \|/.test(line));
+  assert.strictEqual(sha256(history.join('\n')),
+    'f3df4b7696d059c7fd8b69bcbd02f0606d6e15181ae5d985c06699ae4f0e9469', 'preserve the four original hub rows');
+  const row = selectUniqueLine(hub, /^\| 3\.22 \|/, 'hub 3.22');
+  assert.match(row, /^\| 3\.22 \| 2026-12-25 \| .*独占.*独立只读复核.*stdio.*test:hooks:fast/);
+  const log = read('skills/development-workflow/references/changelog.md');
+  const changes = selectBlock(log,
+    /^### 3\.22$/, /^### /, 'changelog 3.22', { allowEOF: true, requireBodyAfterStart: true });
+  const release = changes.match(/^### 3\.22\n\n2026-12-25\n\n- 插件发布版 (\d+\.\d+\.\d+) /);
+  assert(release, '3.22 must identify its dated release');
+  const prior = selectBlock(log, /^### 3\.21$/, /^### /, 'changelog 3.21');
+  const [, series, patch] = prior.match(/^- 插件发布版 (\d+\.\d+)\.(\d+) /m);
+  assert.strictEqual(release[1], series + '.' + (Number(patch) + 1));
+  assert.match(pkg.version, /^\d+\.\d+\.\d+$/);
+  assert(pkg.version.localeCompare(release[1], 'en', { numeric: true }) >= 0, 'published version predates 3.22');
+  const targets = [['hub version', version], ['hub 3.22', row], ['changelog 3.22', changes],
+    ['package version', pkg.version]];
+
+  const nativeDirs = pkg.files.filter(dir => dir.endsWith('-plugin/'));
+  const manifests = ['plugin.json', ...nativeDirs.map(dir => dir + 'plugin.json')];
+  assert.strictEqual(new Set(manifests).size, 3);
+  for (const file of manifests) {
+    const manifest = JSON.parse(read(file));
+    assert.strictEqual(manifest.version, pkg.version, file);
+    targets.push([file, manifest.version]);
+  }
+  // The executable sets a private process flag. Check its exact command separately from the public guidance.
+  assert.strictEqual(pkg.scripts['test:hooks:fast'],
+    "node -e \"process.env.DW_PACKAGE_TEST='1'; require('./test/hooks.test.js')\"");
+  assert.strictEqual(pkg.scripts.test, 'npm run test:all');
+
+  const collaboration = read('skills/dw-collaboration/SKILL.md');
+  const lines = collaboration.split('\n');
+  assert.strictEqual(sha256(lines.slice(0, 51).join('\n') + '\n'),
+    '11a2d4c7e4c105ed16da836d2d5e931607be6b7320e52e9b8eb63e696c9f8522');
+  assert(Buffer.byteLength(collaboration) <= 17200);
+  assert(Buffer.byteLength(collaboration.replace(/\n/g, '\r\n')) < 17350);
+  const rule = lines[60];
+  assert(Buffer.byteLength(rule) <= 159, 'collaboration line 61 must stay concise');
+  assert.match(rule, /verif.*capabilit.*high-effort.*bounded read-write-test loops.*exclusive `write_domain`/i);
+  assert.match(rule, /close handles before independent read-only review/i);
+  targets.push(['collaboration line 61', rule]);
+
+  const ordinary = read('skills/dw-collaboration/references/ordinary-collaboration.md');
+  const guidance = selectBlock(ordinary, /^### 能力核验后的单路自主读写与跨宿主通用桥接$/,
+    /^## 消息和等待$/, 'autonomous execution and bridge', { requireBodyAfterStart: true });
+  const preceding = ordinary.indexOf('### 跨运行时双层复合席位');
+  assert(preceding >= 0 && ordinary.indexOf(guidance) > preceding);
+  assert.match(guidance, /可写委派前.*实时模型目录.*思考深度.*零模型调用/);
+  assert.match(guidance, /一名执行者.*独占 `write_domain`.*自主.*读取.*修改.*测试.*关闭.*句柄.*写入已停止.*`git status -sb`.*`git diff`/);
+  assert.match(guidance, /必须.*独立只读复核.*自测.*不能.*`CLEAR`/);
+  assert.match(guidance, /`stdio`.*显式工作区参数.*客户端.*`roots\/list`.*`file:\/\/`.*宿主.*清单.*占位符.*隔离/);
+  targets.push(['ordinary collaboration 3.22', guidance]);
+
+  const tooling = read('skills/dw-tooling/SKILL.md');
+  assert(Buffer.byteLength(tooling) < 10500);
+  const order = selectBlock(tooling, /^## 选择执行顺序$/, /^## /, 'execution order');
+  const fast = selectUniqueLine(order, /^- .*`npm run test:hooks:fast`/, 'fast hook check');
+  assert.match(fast, /核验能力.*一名执行者.*独占.*`write_domain`.*自主读写.*测试.*`npm run test:hooks:fast`.*契约.*发布前.*`npm test`/);
+  targets.push(['tooling 3.22', fast]);
+
+  function checkReleaseSummary(text) {
+    const items = text.split('\n').filter(line => line.startsWith('- '));
+    assert.match(items[0], /核验.*一名执行者.*独占.*自主读写.*测试.*关闭.*句柄.*独立只读复核/);
+    assert.match(items[1], /`stdio`.*显式工作区.*客户端根目录.*占位符/);
+    assert.match(items[2], /`npm run test:hooks:fast`.*保留打包和离线安装验证，仅跳过包内嵌套测试.*发布前.*`npm test`/);
+  }
+  checkReleaseSummary(changes);
+  if (isRepositoryCheckout) {
+    const catalogs = nativeDirs.map(dir => path.join(repoRoot, dir, 'marketplace.json')).filter(fs.existsSync);
+    assert.strictEqual(catalogs.length, 1);
+    const market = JSON.parse(fs.readFileSync(catalogs[0], 'utf8'));
+    const entries = market.plugins.filter(plugin => plugin.name === pkg.name);
+    assert.strictEqual(entries.length, 1);
+    assert.strictEqual(entries[0].version, pkg.version);
+    const readme = fs.readFileSync(path.join(repoRoot, 'README.md'), 'utf8');
+    const tableRow = selectUniqueLine(readme, /^\| \[development-workflow\]\(\.\/plugins\/development-workflow\/\) \|/, 'README version');
+    assert.strictEqual(tableRow.split('|')[2].trim(), pkg.version);
+    const header = new RegExp('^\\*\\*development-workflow ' + release[1].replaceAll('.', '\\.') + '\\*\\*');
+    const note = selectBlock(readme, header, /^\*\*[^\s*]+ \d+\.\d+\.\d+\b/, 'README 3.22', { requireBodyAfterStart: true });
+    assert(note.split('\n')[0].endsWith('（方法论总纲 [development-workflow](./plugins/development-workflow/skills/development-workflow/SKILL.md) v3.22）：'));
+    assert.strictEqual(note.match(/^- /gm)?.length, 3);
+    assert(note.trimEnd().endsWith('本次保留现有技能 ID、路由协议与脚本接口。真实宿主激活验证继续暂缓。'));
+    checkReleaseSummary(note);
+    targets.push(['marketplace version', entries[0].version], ['README plugin row', tableRow], ['README 3.22', note]);
+  } else {
+    skipTest('README and marketplace 3.22 checks are outside the published plugin');
+  }
+  assertStyleGuardsClean(targets, {
+    checkVendor: true, checkProprietary: true, checkLatex: true, checkPrivateTelemetry: true,
+    checkBannedJargon: true, checkJargonAdjacent: true, checkGenericPrivateLeak: true,
+  });
+});
+
 test('hub organizes skills into four layers with bilingual policy and concise entrypoints', () => {
   const hub = fs.readFileSync(path.join(pluginRoot, 'skills', 'development-workflow', 'SKILL.md'), 'utf8');
   const reference = fs.readFileSync(path.join(pluginRoot, 'skills', 'dw-reference', 'SKILL.md'), 'utf8');
@@ -2439,6 +2543,7 @@ const retainedContractTests = new Set([
   'v3.19 collaboration scheduling, composite seats, and cache-TTL diagnosis stay vendor-neutral and jargon-free',
   'v3.20 anti-drift, blast-radius sweep, fidelity, and wrap-up gates stay vendor-neutral, de-correlated, and jargon-free',
   'v3.21 structural payload caps, hygiene checks, and release notes stay vendor-neutral and jargon-free',
+  'v3.22 capability-verified autonomous write execution and host-neutral bridge guidance stay vendor-neutral and jargon-free',
   'hub organizes skills into four layers with bilingual policy and concise entrypoints',
   'check-updates defaults to remote checking and has explicit local-only opt-out',
   'task-utils does not export an automatic git commit helper',

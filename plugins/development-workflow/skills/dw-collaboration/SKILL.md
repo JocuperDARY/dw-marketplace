@@ -58,7 +58,7 @@ For high-risk, security-sensitive, concurrency-critical or irreversible multi-mo
 
 **Before dispatch**
 
-- Root alone accepts and normally writes; isolate parallel writes and bind inputs, owner, limits, checks and return channel.
+- Verify capability. High-effort seats may run bounded read-write-test loops in an exclusive `write_domain`. Close handles before independent read-only review.
 - Register resources under the plan before launch, bind observed identities after, and `HOLD` on unknown identity/cleanup (never act on PID, name, TTL or path alone).
 
 Use one fail-closed token per machine decision.

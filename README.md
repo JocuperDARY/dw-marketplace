@@ -6,9 +6,14 @@ Development Workflow 工具集 —— AI 编程助手的开发方法、GPT 桥�
 
 | 插件 | 版本 | 说明 |
 |------|------|------|
-| [development-workflow](./plugins/development-workflow/) | 6.2.0 | 按任务风险调整计划、实现、验证与协作，适配各受支持宿主客户端，含四层技能架构、文件治理与槽位级租约脱水、分层 TODO 计划管理、泛化团队选模、红蓝紫对抗编组、人机配合、方案质询、自动化覆盖清单、Windows 命令资源适配与测试进程回收、16个 Skill（1个总纲 + 15个子 Skill）、2 个 hooks 和 8 组规则 |
+| [development-workflow](./plugins/development-workflow/) | 6.2.1 | 按任务风险调整计划、实现、验证与协作，适配各受支持宿主客户端，含四层技能架构、文件治理与槽位级租约脱水、分层 TODO 计划管理、泛化团队选模、红蓝紫对抗编组、人机配合、方案质询、自动化覆盖清单、Windows 命令资源适配与测试进程回收、16个 Skill（1个总纲 + 15个子 Skill）、2 个 hooks 和 8 组规则 |
 | [gpt-bridge](./plugins/gpt-bridge/) | 5.2.0 | 面向多种 MCP 客户端的持续 GPT 子智能体，支持工作区发现、独立工作树、后台切号、断点续接、持久 `taskKey` 与 `thread/fork` 分叉 |
 | [deepseek-harness-bridge](./plugins/deepseek-harness-bridge/) | 5.0.0 | Codex MCP：持续子智能体、持久约束与运行中通信 |
+
+**development-workflow 6.2.1**（方法论总纲 [development-workflow](./plugins/development-workflow/skills/development-workflow/SKILL.md) v3.22）：
+- [协作指南](./plugins/development-workflow/skills/dw-collaboration/SKILL.md) 明确可写委派前先核验模型和思考深度。由一名执行者在独占写域内自主读写和测试。宿主关闭句柄后核对实际差异，安排独立只读复核。
+- 跨宿主 `stdio` 桥接优先使用显式工作区参数，未配置时再查客户端根目录。各宿主分别维护清单占位符。
+- 在插件目录运行 `npm run test:hooks:fast` 可快速检查契约，保留打包和离线安装验证，仅跳过包内嵌套测试。发布前仍须运行完整的 `npm test`。本次保留现有技能 ID、路由协议与脚本接口。真实宿主激活验证继续暂缓。
 
 **gpt-bridge 5.2.0**：新增八种客户端配置输出与 MCP 工作区发现。新任务可自动选择目录，续接与分叉保留已有工作区。加强文件和凭据目录检查，对检查点、命令与错误摘要脱敏，限制模型分页和每个智能体保留的历史记录。
 
