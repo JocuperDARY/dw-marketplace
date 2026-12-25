@@ -13,6 +13,8 @@ import {
   isRetiredModel,
   sandboxPolicyToMode,
   selectModelAndEffort,
+  validateEffortSyntax,
+  validateModelSyntax,
   validateThreadId,
   validateTurnId,
 } from './model-policy.js';
@@ -844,14 +846,14 @@ function isTransientCatalogError(err) {
 }
 
 function isValidCatalogEntry(entry) {
-  const name = value => typeof value === 'string' && value.trim().length > 0;
   if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
-  if (!name(entry.model ?? entry.id)) return false;
-  if (entry.id !== undefined && !name(entry.id)) return false;
-  if (entry.model !== undefined && !name(entry.model)) return false;
+  if (entry.model === undefined && entry.id === undefined) return false;
+  if (entry.id !== undefined && !validateModelSyntax(entry.id).ok) return false;
+  if (entry.model !== undefined && !validateModelSyntax(entry.model).ok) return false;
+  if (entry.defaultReasoningEffort !== undefined && !validateEffortSyntax(entry.defaultReasoningEffort).ok) return false;
   const efforts = entry.supportedReasoningEfforts;
   return efforts === undefined || (Array.isArray(efforts)
-    && efforts.every(item => name(typeof item === 'string' ? item : item?.reasoningEffort)));
+    && efforts.every(item => validateEffortSyntax(typeof item === 'string' ? item : item?.reasoningEffort).ok));
 }
 
 function maskQuestionText(value) {
@@ -962,6 +964,7 @@ export class GptAgentManager extends EventEmitter {
 
     this.lastAuthFingerprint = null;
     this.activeClientAuthFingerprint = null;
+    this._boundClientGeneration = null;
     this.pendingAuthReload = false;
     this.needsAuthReloadOnNextCall = false;
     this._authNotificationEpoch = 0;
@@ -1253,6 +1256,61 @@ export class GptAgentManager extends EventEmitter {
     return best;
   }
 
+  // A child can be running before initialization succeeds, or after it fails.
+  // Only a generation checked against the disk binding may serve deferred work.
+  _boundGeneration() {
+    return this._ownsClient(this.client, this._boundClientGeneration) && this.client.initializeResult
+      ? this._boundClientGeneration : null;
+  }
+
+  // Capture the admission decision under the auth lock, before its caller can yield.
+  _authFence() {
+    return {
+      hardEpoch: this._hardInvalidationEpoch,
+      reloadEpoch: this._authReloadEpoch,
+      clientGeneration: this._boundGeneration(),
+    };
+  }
+
+  _authBindingError(authSync, shutdownEpoch, checkDisk = false) {
+    if (this._shuttingDown || this._shutdownEpoch !== shutdownEpoch) return this._appServerNotRunning();
+    const observed = authSync.pendingAuthFingerprint ?? authSync.authFingerprint;
+    const canReuse = authSync.clientGeneration !== null && this._boundGeneration() === authSync.clientGeneration;
+    if (authSync.hardEpoch === this._hardInvalidationEpoch
+        && authSync.reloadEpoch === this._authReloadEpoch
+        && authSync.authFingerprint === this.activeClientAuthFingerprint
+        && (!authSync.deferred || canReuse)
+        && (!checkDisk || computeAuthFingerprint(this.env) === observed)) {
+      return null;
+    }
+    this.pendingAuthReload = true;
+    return {
+      ok: false, errorCode: 'AUTH_RELOAD_DEFERRED',
+      error: 'The synchronized authentication binding is unavailable. Retry after active operations finish.',
+      authReloaded: Boolean(authSync.authReloaded), authReloadDeferred: true, activeAgents: authSync.activeAgents,
+    };
+  }
+
+  _ensureBoundClient(authSync, shutdownEpoch) {
+    // Deferred calls can only reuse the exact running client. A new process would
+    // read the pending account from disk while the operation still carries the old one.
+    const cold = this._boundGeneration() === null;
+    const failure = this._authBindingError(authSync, shutdownEpoch, cold);
+    if (failure) return failure;
+    return { ok: true, client: authSync.deferred ? this.client : this._ensureClient(), cold };
+  }
+
+  _confirmReady(binding, authSync, shutdownEpoch) {
+    const failure = this._authBindingError(authSync, shutdownEpoch, binding.cold);
+    if (failure) return failure;
+    const generation = this._currentClientGeneration(binding.client);
+    if (!this._ownsClient(binding.client, generation) || !binding.client.initializeResult) {
+      return this._appServerNotRunning();
+    }
+    if (binding.cold) this._boundClientGeneration = generation;
+    return null;
+  }
+
   _ensureClient() {
     if (this._shuttingDown) throw new Error('Agent manager is shutting down.');
     if (this.client) return this.client;
@@ -1368,7 +1426,10 @@ export class GptAgentManager extends EventEmitter {
   }
 
   // A cancelled load must never turn into a preset-only dispatch on a detached client.
-  async _prepareWork(client, shutdownEpoch = this._shutdownEpoch) {
+  async _prepareWork(authSync, shutdownEpoch) {
+    const binding = this._ensureBoundClient(authSync, shutdownEpoch);
+    if (!binding.ok) return binding;
+    const { client } = binding;
     const isPreReadyStopped = () => (
       this._shuttingDown
       || this._shutdownEpoch !== shutdownEpoch
@@ -1376,13 +1437,7 @@ export class GptAgentManager extends EventEmitter {
       || client.closing
     );
     const isPostReadyStopped = () => isPreReadyStopped() || !client.isRunning();
-    const stoppedResult = () => ({
-      generation: '0:0',
-      epoch: this._catalogEpoch,
-      status: 'aborted',
-      liveModels: [],
-      stopped: true,
-    });
+    const stoppedResult = () => this._authBindingError(authSync, shutdownEpoch) || this._cancelledWork(shutdownEpoch);
 
     if (isPreReadyStopped()) return stoppedResult();
     try {
@@ -1392,6 +1447,8 @@ export class GptAgentManager extends EventEmitter {
       throw err;
     }
     if (isPostReadyStopped()) return stoppedResult();
+    const failure = this._confirmReady(binding, authSync, shutdownEpoch);
+    if (failure) return failure;
 
     const generation = this._currentClientGeneration(client);
     const loading = this._ensureModelsLoadedWithOutcome(client);
@@ -1406,17 +1463,22 @@ export class GptAgentManager extends EventEmitter {
     }
     if (isPostReadyStopped()) return stoppedResult();
     return {
+      ok: true,
+      client,
       generation,
       epoch,
       status: outcome?.status ?? 'aborted',
       liveModels: Array.isArray(outcome?.models) ? outcome.models : [],
-      stopped: false,
     };
   }
 
-  _canDispatch(client, work) {
-    return !work.stopped && work.status !== 'aborted' && work.epoch === this._catalogEpoch
-      && this._ownsClient(client, work.generation);
+  _dispatchError(work, authSync, shutdownEpoch) {
+    if (!work.ok) return work;
+    const failure = this._authBindingError(authSync, shutdownEpoch);
+    if (failure) return failure;
+    if (work.status === 'aborted' || work.epoch !== this._catalogEpoch
+        || !this._ownsClient(work.client, work.generation)) return this._cancelledWork(shutdownEpoch);
+    return null;
   }
 
   _cancelledWork(shutdownEpoch = this._shutdownEpoch) {
@@ -1528,6 +1590,7 @@ export class GptAgentManager extends EventEmitter {
 
     if (!shouldReload) {
       return {
+        ...this._authFence(),
         ok: true,
         authReloaded: false,
         authFingerprintChanged: false,
@@ -1543,6 +1606,7 @@ export class GptAgentManager extends EventEmitter {
     if (busyCount > 0 && !forceReload) {
       this.pendingAuthReload = true;
       return {
+        ...this._authFence(),
         ok: true,
         authReloaded: false,
         authFingerprintChanged,
@@ -1758,6 +1822,7 @@ export class GptAgentManager extends EventEmitter {
 
       this.lastAuthFingerprint = afterFp;
       this.activeClientAuthFingerprint = afterFp;
+      this._boundClientGeneration = generation;
       this.pendingAuthReload = false;
 
       const safeCatalogOutcome = catalogOutcome && typeof catalogOutcome === 'object'
@@ -1768,6 +1833,7 @@ export class GptAgentManager extends EventEmitter {
         : { ...safeCatalogOutcome, status: 'aborted', models: [], settledFp };
 
       return {
+        ...this._authFence(),
         ok: true,
         authReloaded: true,
         cleanRefresh: Boolean(cleanRefresh),
@@ -2032,6 +2098,8 @@ export class GptAgentManager extends EventEmitter {
             turn.error = errMessage;
             turn.errorCode = agent.lastErrorCode || null;
             turn.quotaExhausted = Boolean(agent.quotaExhausted);
+            turn.quotaResetsAt = agent.quotaResetsAt;
+            turn.retryAfterSec = agent.retryAfterSec;
           }
           this._saveAgentCheckpoint(agent, { state: 'failed' });
         }
@@ -2070,6 +2138,8 @@ export class GptAgentManager extends EventEmitter {
             turn.error = agent.lastError;
             turn.errorCode = agent.lastErrorCode || 'TURN_FAILED';
             turn.quotaExhausted = Boolean(agent.quotaExhausted);
+            turn.quotaResetsAt = agent.quotaResetsAt;
+            turn.retryAfterSec = agent.retryAfterSec;
           }
           this._saveAgentCheckpoint(agent, { state: 'failed' });
         } else {
@@ -2083,6 +2153,8 @@ export class GptAgentManager extends EventEmitter {
             turn.error = null;
             turn.errorCode = null;
             turn.quotaExhausted = false;
+            turn.quotaResetsAt = null;
+            turn.retryAfterSec = null;
           }
           agent.currentTurnPrompt = null;
           agent.interruptedPrompt = null;
@@ -2400,18 +2472,23 @@ export class GptAgentManager extends EventEmitter {
     let init;
     let auth;
     let rawModels;
+    const deferredError = () => authSync.deferred && this._authBindingError(authSync, shutdownEpoch);
     try {
       if (isStoppedBeforeReady()) return this._appServerNotRunning();
-      client = this._ensureClient();
+      const binding = this._ensureBoundClient(authSync, shutdownEpoch);
+      if (!binding.ok) return binding;
+      client = binding.client;
       if (isStoppedBeforeReady()) return this._appServerNotRunning();
       init = authSync.authReloaded ? authSync.init : await client.ensureReady();
-      if (isStoppedAfterReady()) return this._appServerNotRunning();
+      let failure = this._confirmReady(binding, authSync, shutdownEpoch);
+      if (failure) return failure;
       const generation = this._currentClientGeneration(client);
-      if (!this._ownsClient(client, generation)) return this._cancelledWork(shutdownEpoch);
       // A03: only the serialized refresh transaction may request a token refresh.
       auth = authSync.authReloaded && authSync.authStatus
         ? authSync.authStatus
         : await client.getAuthStatus({ refreshToken: false });
+      failure = deferredError();
+      if (failure) return failure;
       if (isStoppedAfterReady()) return this._appServerNotRunning();
       rawModels = authSync.authReloaded && authSync.catalogOutcome
         ? (authSync.catalogOutcome.status === 'success'
@@ -2420,12 +2497,14 @@ export class GptAgentManager extends EventEmitter {
           ? authSync.catalogOutcome.models
           : [])
         : await this._ensureModelsLoaded(client);
+      failure = deferredError();
+      if (failure) return failure;
       if (isStoppedAfterReady()) return this._appServerNotRunning();
       if (!this._ownsClient(client, generation)) return this._cancelledWork(shutdownEpoch);
     } catch (err) {
-      if (isStoppedBeforeReady() || (client !== null && !client.isRunning() && this._shutdownEpoch !== shutdownEpoch)) {
-        return this._appServerNotRunning();
-      }
+      const failure = deferredError();
+      if (failure) return failure;
+      if (isStoppedBeforeReady()) return this._appServerNotRunning();
       throw err;
     }
 
@@ -2757,28 +2836,11 @@ export class GptAgentManager extends EventEmitter {
     try {
       let effectiveCwd = cwd;
       if (cwd === undefined) {
-        // Waiting for client roots can span an account switch. A deferred sync
-        // may use an existing client, but never start a new one with its old binding.
-        const invalidation = this._hardInvalidationEpoch;
-        const reload = this._authReloadEpoch;
-        const observed = computeAuthFingerprint(this.env);
-        const binding = authSync.authFingerprint;
-        const deferredGeneration = authSync.deferred ? this._currentClientGeneration() : null;
+        const beforeRoots = this._authBindingError(authSync, shutdownEpoch, true);
+        if (beforeRoots) return beforeRoots;
         effectiveCwd = await this.resolveDefaultCwd();
-        if (this._shuttingDown || this._shutdownEpoch !== shutdownEpoch) return this._appServerNotRunning();
-        if (invalidation !== this._hardInvalidationEpoch || reload !== this._authReloadEpoch
-            || binding !== this.activeClientAuthFingerprint
-            || observed !== (authSync.pendingAuthFingerprint ?? binding)
-            || observed !== computeAuthFingerprint(this.env)
-            || (deferredGeneration && !this._ownsClient(this.client, deferredGeneration))) {
-          // The reservation must be released before another auth sync can drain work.
-          this.pendingAuthReload = true;
-          return {
-            ok: false, errorCode: 'AUTH_RELOAD_DEFERRED',
-            error: 'Authentication changed during workspace resolution. Retry the operation.',
-            authReloaded: Boolean(authSync.authReloaded), authReloadDeferred: true,
-          };
-        }
+        const afterRoots = this._authBindingError(authSync, shutdownEpoch, true);
+        if (afterRoots) return afterRoots;
       }
       const cwdCheck = validateWorkspaceCwd(effectiveCwd, this.env);
       if (!cwdCheck.ok) return cwdCheck;
@@ -2792,10 +2854,10 @@ export class GptAgentManager extends EventEmitter {
         return { ok: false, errorCode: 'INVALID_ATTACHMENT', error: safeError(err) };
       }
 
-      const client = this._ensureClient();
-      const work = await this._prepareWork(client, shutdownEpoch);
-      if (!this._canDispatch(client, work)) return this._cancelledWork(shutdownEpoch);
-      const { liveModels } = work;
+      const work = await this._prepareWork(authSync, shutdownEpoch);
+      const failure = this._dispatchError(work, authSync, shutdownEpoch);
+      if (failure) return failure;
+      const { client, liveModels } = work;
 
       const resolved = selectModelAndEffort({
         model,
@@ -3450,13 +3512,10 @@ export class GptAgentManager extends EventEmitter {
     }
 
     try {
-      if (this._shuttingDown || this._shutdownEpoch !== shutdownEpoch) {
-        return this._appServerNotRunning();
-      }
-      const client = this._ensureClient();
-      const work = await this._prepareWork(client, shutdownEpoch);
-      if (!this._canDispatch(client, work)) return this._cancelledWork(shutdownEpoch);
-      const { liveModels } = work;
+      const work = await this._prepareWork(authSync, shutdownEpoch);
+      const failure = this._dispatchError(work, authSync, shutdownEpoch);
+      if (failure) return failure;
+      const { client, liveModels } = work;
 
       let explicitResolved = null;
       if (hasExplicitModelOrProfile) {
@@ -4167,13 +4226,10 @@ export class GptAgentManager extends EventEmitter {
     }
 
     try {
-      if (this._shuttingDown || this._shutdownEpoch !== shutdownEpoch) {
-        return this._appServerNotRunning();
-      }
-      const client = this._ensureClient();
-      const work = await this._prepareWork(client, shutdownEpoch);
-      if (!this._canDispatch(client, work)) return this._cancelledWork(shutdownEpoch);
-      const { liveModels } = work;
+      const work = await this._prepareWork(authSync, shutdownEpoch);
+      const failure = this._dispatchError(work, authSync, shutdownEpoch);
+      if (failure) return failure;
+      const { client, liveModels } = work;
 
       let explicitResolved = null;
       if (hasExplicitModelOrProfile) {
@@ -4900,9 +4956,9 @@ export class GptAgentManager extends EventEmitter {
 
     const client = this._ensureClient();
     this._advanceWorkEpoch();
-    const expectedTurnId = agent.activeTurnId;
+    const { threadId, activeTurnId: expectedTurnId } = agent;
     await client.steerTurn({
-      threadId: agent.threadId,
+      threadId,
       expectedTurnId,
       input: [{ type: 'text', text: message.trim(), text_elements: [] }],
     });
@@ -4910,7 +4966,7 @@ export class GptAgentManager extends EventEmitter {
     return {
       ok: true,
       agentId,
-      threadId: agent.threadId,
+      threadId,
       turnId: expectedTurnId,
       state: agent.state,
       cursor: this.globalSeq,
@@ -5280,13 +5336,10 @@ export class GptAgentManager extends EventEmitter {
     }
 
     try {
-      if (this._shuttingDown || this._shutdownEpoch !== shutdownEpoch) {
-        return this._appServerNotRunning();
-      }
-      const client = this._ensureClient();
-      const work = await this._prepareWork(client, shutdownEpoch);
-      if (!this._canDispatch(client, work)) return this._cancelledWork(shutdownEpoch);
-      const { liveModels } = work;
+      const work = await this._prepareWork(authSync, shutdownEpoch);
+      const failure = this._dispatchError(work, authSync, shutdownEpoch);
+      if (failure) return failure;
+      const { client, liveModels } = work;
 
       const effortCheck = this._resolveModelAndEffortFromSources({
         sources: [agent],
@@ -5756,7 +5809,9 @@ export class GptAgentManager extends EventEmitter {
     }
     const latestTurnId = agent.lastTurnId || agent.activeTurnId;
     const targetTurnId = turnId || latestTurnId;
-    const isHistoricalTurn = Boolean(turnId && latestTurnId && turnId !== latestTurnId);
+    // A failed rollover may leave the previous turn as the last recorded turn.
+    const isHistoricalTurn = turnId !== undefined
+      && (turnId !== latestTurnId || agent.lastErrorCode === 'ROLLOVER_FAILED');
     const turn = targetTurnId ? agent.turns.get(targetTurnId) : null;
     const fullText = turn ? (turn.text || turn.deltaBuffer || '') : '';
     const page = sliceUtf16Safe(fullText, offset, limit);
@@ -5780,8 +5835,8 @@ export class GptAgentManager extends EventEmitter {
     const effectiveError = isHistoricalTurn ? (turn?.error || null) : (agent.lastError || turn?.error || null);
     const effectiveErrorCode = isHistoricalTurn ? (turn?.errorCode || null) : (agent.lastErrorCode || null);
     const effectiveQuotaExhausted = isHistoricalTurn ? Boolean(turn?.quotaExhausted) : Boolean(agent.quotaExhausted);
-    const effectiveResetsAt = isHistoricalTurn ? null : (agent.quotaResetsAt || null);
-    const effectiveRetryAfterSec = isHistoricalTurn ? null : (agent.retryAfterSec ?? null);
+    const effectiveResetsAt = (isHistoricalTurn ? turn?.quotaResetsAt : agent.quotaResetsAt) ?? null;
+    const effectiveRetryAfterSec = (isHistoricalTurn ? turn?.retryAfterSec : agent.retryAfterSec) ?? null;
 
     return {
       ok: true,
@@ -6011,24 +6066,13 @@ export class GptAgentManager extends EventEmitter {
     }
     const client = this.client;
     this.client = null;
-    let promise;
-    promise = (async () => {
-      // Publish the shared promise before cleanup, including when there is no client.
-      await Promise.resolve();
-      try {
-        if (client) {
-          return await client.close();
-        }
-        return { exited: true, method: 'none' };
-      } finally {
-        if (this._shutdownEpoch === shutdownEpoch) {
-          this._shuttingDown = false;
-        }
-        if (this._shutdownPromise === promise) {
-          this._shutdownPromise = null;
-        }
-      }
-    })();
+    // Begin closing synchronously so an already queued RPC cannot write after closure.
+    // Promise cleanup runs after publication even for a missing client or a sync throw.
+    const promise = (async () => client ? client.close() : { exited: true, method: 'none' })()
+      .finally(() => {
+        if (this._shutdownEpoch === shutdownEpoch) this._shuttingDown = false;
+        if (this._shutdownPromise === promise) this._shutdownPromise = null;
+      });
     this._shutdownPromise = promise;
     return promise;
   }

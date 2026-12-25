@@ -139,11 +139,11 @@ const TOOL_DEF = {
             description: 'Glob patterns to auto-collect files (e.g. ["src/**/*.ts"])',
           },
           maxFiles: {
-            type: 'number',
+            type: 'integer', minimum: 0,
             description: 'Max files to collect. Default: 10',
           },
           maxSizeKB: {
-            type: 'number',
+            type: 'number', minimum: 0,
             description: 'Max size per file in KB. Default: 50',
           },
         },
@@ -203,8 +203,8 @@ async function readFiles(filePaths, cwd) {
 }
 
 async function autoCollectFiles({ patterns, cwd, maxFiles, maxSizeKB, explicitFiles }) {
-  const maxF = maxFiles ?? 10;
-  const maxSize = (maxSizeKB ?? 50) * 1024;
+  const maxF = Number.isSafeInteger(maxFiles) && maxFiles >= 0 ? maxFiles : 10;
+  const maxSize = (Number.isFinite(maxSizeKB) && maxSizeKB >= 0 ? maxSizeKB : 50) * 1024;
   const explicitSet = new Set((explicitFiles || []).map(normalizeProjectPath));
   const collected = [];
 

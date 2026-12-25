@@ -516,6 +516,12 @@ test('notifying roots revalidate the cached workspace and share a replacement lo
   assert.deepEqual(await Promise.all([resolve(), resolve()]), [other, other]);
   assert.equal(await resolve(), other);
   assert.equal(calls, 2);
+  fs.mkdirSync(cwd);
+  assert.equal(await resolve(), cwd);
+  assert.equal(calls, 2, 'recheck the earlier candidate without another list request');
+  fs.rmdirSync(cwd);
+  assert.equal(await resolve(), other);
+  assert.equal(calls, 3, 'losing the selected root still refetches the list');
 });
 
 test('file names retain significant whitespace, empty files and zero auto-context limits', async t => {
@@ -536,6 +542,19 @@ test('file names retain significant whitespace, empty files and zero auto-contex
   const auto = { cwd, patterns: ['*.txt'] };
   assert.deepEqual(await autoCollectFiles({ ...auto, maxFiles: 0 }), []);
   assert.deepEqual(await autoCollectFiles({ ...auto, maxSizeKB: 0 }), [{ path: file, content: '' }]);
+});
+
+test('invalid auto-context limits cannot silently disable the defaults', async t => {
+  const { cwd } = workspace(t);
+  for (let i = 0; i < 12; i++) fs.writeFileSync(path.join(cwd, i + '.txt'), 'a');
+  fs.writeFileSync(path.join(cwd, 'large.bin'), Buffer.alloc(51 * 1024));
+  for (const invalid of [NaN, Infinity, -1, '12', false]) {
+    assert.equal((await autoCollectFiles({ cwd, patterns: ['*.txt'], maxFiles: invalid })).length, 10);
+    assert.deepEqual(await autoCollectFiles({ cwd, patterns: ['*.bin'], maxSizeKB: invalid }), []);
+  }
+  assert.equal((await autoCollectFiles({ cwd, patterns: ['*.txt'], maxFiles: 1.5 })).length, 10);
+  assert.equal((await autoCollectFiles({ cwd, patterns: ['*.txt'], maxSizeKB: 0.5, maxFiles: 1 })).length, 1);
+  assert.deepEqual(await autoCollectFiles({ cwd, patterns: ['*.bin'], maxSizeKB: 0.5 }), []);
 });
 
 test('question events mask the projection and keep live questions usable for answers', async t => {
@@ -561,14 +580,18 @@ test('steering acknowledges the original turn after a newer turn starts', async 
   const { manager, agent, start, notify } = notificationFixture(t);
   const gate = Promise.withResolvers();
   manager.client.steerTurn = request => {
+    assert.equal(request.threadId, 'thread');
     assert.equal(request.expectedTurnId, 'initial');
     return gate.promise;
   };
   const steered = manager.steerAgent({ agentId: agent.agentId, message: sensitive });
   notify('turn/completed', { turn: { id: 'initial', status: 'completed' } });
   start('newer');
+  agent.threadId = 'replacement';
   gate.resolve({});
-  assert.equal((await steered).turnId, 'initial');
+  const result = await steered;
+  assert.equal(result.turnId, 'initial');
+  assert.equal(result.threadId, 'thread');
   assert.equal(agent.events.at(-1).turnId, 'initial');
   assert.equal(agent.activeTurnId, 'newer');
 });

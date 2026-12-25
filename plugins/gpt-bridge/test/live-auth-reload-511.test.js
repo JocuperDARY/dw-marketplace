@@ -1083,6 +1083,189 @@ test('pending roots defer a stale account before dispatch and retry with a fresh
   }
 });
 
+async function pauseRoot(manager, spawn, cwd, params = {}) {
+  const entered = Promise.withResolvers();
+  const released = Promise.withResolvers();
+  manager.resolveDefaultCwd = () => {
+    manager.resolveDefaultCwd = () => cwd;
+    entered.resolve();
+    return released.promise;
+  };
+  const owner = spawn({ ...params, cwd: undefined });
+  await entered.promise;
+  return () => {
+    released.resolve(cwd);
+    return owner;
+  };
+}
+
+for (const route of ['explicit cwd', 'doctor then implicit cwd']) {
+  test('cold deferred auth blocks ' + route + ' during a pending root lookup', () =>
+    fixture(async ({ manager, wire, spawn, store, cwd }) => {
+      const taskKey = 'root-owner';
+      const release = await pauseRoot(manager, spawn, cwd, { taskKey });
+      const fpB = wire.writeAuth('B');
+      const attempts = [];
+      let rootResult;
+      try {
+        if (route === 'explicit cwd') {
+          attempts.push(await spawn({ cwd, mode: 'ro', taskKey: 'intervening' }));
+        } else {
+          attempts.push(await manager.doctor());
+          attempts.push(await spawn({ cwd: undefined, taskKey: 'intervening' }));
+        }
+      } finally {
+        rootResult = await release();
+      }
+      assert.equal(wire.processStarts, 0);
+      assert.equal(wire.calls('thread/start').length, 0);
+      assert.equal(wire.calls('turn/start').length, 0);
+      for (const result of attempts) {
+        fails(result, 'AUTH_RELOAD_DEFERRED');
+        assert.equal(result.activeAgents, 1);
+        assert.equal(result.authReloaded, false);
+        assert.equal(result.authReloadDeferred, true);
+      }
+      fails(rootResult, 'AUTH_RELOAD_DEFERRED');
+      assert.equal(manager._pendingOperations.size, 0);
+      assert.equal(store.get(taskKey), null);
+      assert.equal(store.get('intervening'), null);
+
+      const retry = await finish(manager, wire, spawn({ taskKey, cwd: undefined }));
+      assert.equal(wire.processStarts, 1);
+      assert.equal(wire.threads.get(retry.threadId).owner, 'B');
+      assert.equal(retry.authFingerprint, fpB);
+      assert.equal(store.get(taskKey).authFingerprint, fpB);
+    }, FAST));
+}
+
+test('a stopped client cannot restart with a deferred binding for resume, fork or follow-up', () =>
+  fixture(async ({ manager, wire, spawn, cwd }) => {
+    const { threadId, agentId } = await finish(manager, wire, spawn());
+    wire.current.finish();
+    const release = await pauseRoot(manager, spawn, cwd);
+    wire.writeAuth('B');
+    const count = wire.requests.length;
+    try {
+      fails(await spawn({ threadId }), 'AUTH_RELOAD_DEFERRED');
+      fails(await manager.forkAgent({ sourceAgentId: agentId, prompt: 'fork' }), 'AUTH_RELOAD_DEFERRED');
+      fails(await manager.followupAgent({ agentId, prompt: 'continue' }), 'AUTH_RELOAD_DEFERRED');
+      assert.equal(wire.requests.length, count);
+    } finally {
+      fails(await release(), 'AUTH_RELOAD_DEFERRED');
+    }
+    assert.equal(manager._pendingOperations.size, 0);
+  }, FAST));
+
+test('a running process that failed initialization cannot serve a deferred account', () =>
+  fixture(async ({ manager, wire, spawn, cwd }) => {
+    wire.next('initialize', req => { req.error = fault('initialization failed'); });
+    await assert.rejects(manager.doctor(), /initialization failed/);
+    assert.equal(manager.client.isRunning(), true);
+    const release = await pauseRoot(manager, spawn, cwd);
+    const fpB = wire.writeAuth('B');
+    try {
+      const diagnosis = await manager.doctor();
+      assert.equal(wire.processStarts, 1, 'deferred doctor must not retry initialization');
+      fails(diagnosis, 'AUTH_RELOAD_DEFERRED');
+      fails(await spawn(), 'AUTH_RELOAD_DEFERRED');
+      assert.equal(wire.calls('thread/start').length, 0);
+    } finally {
+      fails(await release(), 'AUTH_RELOAD_DEFERRED');
+    }
+    const retry = await finish(manager, wire, spawn());
+    assert.equal(wire.threads.get(retry.threadId).owner, 'B');
+    assert.equal(retry.authFingerprint, fpB);
+    assert.equal(wire.processStarts, 2);
+  }, FAST));
+
+test('a switch during cold initialization cannot publish a reusable stale generation', async () => {
+  for (const route of ['doctor', 'spawn']) {
+    await fixture(async ({ manager, wire, spawn, cwd }) => {
+      const release = await pauseRoot(manager, spawn, cwd);
+      const gate = wire.gate('initialize');
+      const starting = route === 'doctor' ? manager.doctor() : spawn();
+      await gate.entered;
+      const fpB = wire.writeAuth('B');
+      gate.release();
+      try {
+        fails(await starting, 'AUTH_RELOAD_DEFERRED');
+        fails(await manager.doctor(), 'AUTH_RELOAD_DEFERRED');
+        fails(await spawn(), 'AUTH_RELOAD_DEFERRED');
+        assert.equal(wire.processStarts, 1);
+        assert.equal(wire.calls('thread/start').length, 0);
+      } finally {
+        fails(await release(), 'AUTH_RELOAD_DEFERRED');
+      }
+      const retry = await finish(manager, wire, spawn());
+      assert.equal(retry.authFingerprint, fpB);
+      assert.equal(wire.threads.get(retry.threadId).owner, 'B');
+      assert.equal(wire.processStarts, 2);
+    }, FAST);
+  }
+});
+
+test('a completed reload remains visible when a later root lookup detects drift', () =>
+  fixture(async ({ manager, wire, spawn, cwd }) => {
+    const release = await pauseRoot(manager, spawn, cwd, { reloadAuth: true });
+    wire.writeAuth('B');
+    const result = await release();
+    fails(result, 'AUTH_RELOAD_DEFERRED');
+    assert.equal(result.authReloaded, true);
+    assert.equal(wire.calls('thread/start').length, 0);
+  }, FAST));
+
+test('deferred diagnosis loses its binding if the live client exits during the auth RPC', () =>
+  fixture(async ({ manager, wire, spawn }) => {
+    ok(await spawn());
+    wire.writeAuth('B');
+    const gate = wire.gate('getAuthStatus');
+    const diagnosis = manager.doctor();
+    const { child } = await gate.entered;
+    child.finish();
+    gate.release();
+    const result = await diagnosis;
+    fails(result, 'AUTH_RELOAD_DEFERRED');
+    assert.equal(result.authReloadDeferred, true);
+    assert.equal(wire.processStarts, 1);
+  }, FAST));
+
+test('cold admission rechecks metadata and invalidation after sync before starting a client', async () => {
+  for (const change of ['disk', 'invalidate']) {
+    await fixture(async ({ manager, wire, spawn, env }) => {
+      const sync = manager._syncAuthState.bind(manager);
+      manager._syncAuthState = async options => {
+        const result = await sync(options);
+        manager._syncAuthState = sync;
+        assert.equal(result.deferred, false);
+        if (change === 'disk') wire.writeAuth('B');
+        else manager._invalidateAuth();
+        return result;
+      };
+      fails(await spawn(), 'AUTH_RELOAD_DEFERRED');
+      assert.equal(wire.processStarts, 0);
+      assert.equal(manager._pendingOperations.size, 0);
+      const retry = await finish(manager, wire, spawn());
+      assert.equal(retry.authFingerprint, computeAuthFingerprint(env));
+      assert.equal(wire.processStarts, 1);
+    }, FAST);
+  }
+});
+
+test('shutdown prevents a queued steering RPC from writing after agent closure', () =>
+  fixture(async ({ manager, wire, spawn }) => {
+    const { agentId } = ok(await spawn());
+    const client = manager.client;
+    const steer = manager.steerAgent({ agentId, message: 'queued' });
+    const closed = manager.shutdown();
+    const [result, shutdown] = await Promise.allSettled([steer, closed]);
+    assert.equal(shutdown.status, 'fulfilled');
+    assert.equal(result.status, 'rejected');
+    assert.equal(client.isRunning(), false);
+    assert.equal(wire.calls('turn/steer').length, 0);
+    assert.equal(manager.agents.get(agentId).events.at(-1).type, 'agent_closed');
+  }));
+
 test('idle shutdown releases its promise before the next start and shutdown', () =>
   fixture(async ({ manager, wire }) => {
     assert.equal((await manager.shutdown()).method, 'none');
@@ -1097,7 +1280,11 @@ test('idle shutdown releases its promise before the next start and shutdown', ()
 
 test('malformed model records cannot poison discovery or subsequent selection', async () => {
   for (const bad of [null, {}, { id: 7 }, { model: ASTRA, supportedReasoningEfforts: 'low' },
-    { id: ASTRA, supportedReasoningEfforts: [null] }, { id: ASTRA, supportedReasoningEfforts: [{}] }]) {
+    { id: ASTRA, supportedReasoningEfforts: [null] }, { id: ASTRA, supportedReasoningEfforts: [{}] },
+    { id: ' ' + ASTRA, model: ASTRA }, { id: ASTRA, model: '--invalid' }, { model: 'bad id' },
+    { model: ASTRA, supportedReasoningEfforts: ['max '] },
+    { model: ASTRA, supportedReasoningEfforts: [{ reasoningEffort: 'not/valid' }] },
+    { model: ASTRA, defaultReasoningEffort: ' low' }]) {
     await fixture(async ({ manager, wire, spawn }) => {
       wire.list = () => ({ data: [model(ASTRA), bad], nextCursor: null });
       catalog(await manager.doctor(), []);
@@ -1280,7 +1467,9 @@ test('5.2 followup rollover rejection preserves the agent identity and reports a
   fixture(async ({ manager, spawn, wire }) => {
     const taskKey = 'rejected-followup';
     const { agentId, threadId, turnId } = ok(await spawn({ taskKey }));
-    wire.notify('error', { threadId, willRetry: false, error: { message: 'UsageLimitExceeded', retry_after_sec: 0 } });
+    const resetsAt = '2026-12-24T09:00:00Z';
+    wire.notify('error', { threadId, willRetry: false,
+      error: { message: 'UsageLimitExceeded', retry_after_sec: 0, resets_at: resetsAt } });
     wire.complete(threadId, 'failed');
     assert.equal(manager.getResult({ agentId }).quotaExhausted, true);
     wire.writeAuth('B');
@@ -1295,6 +1484,16 @@ test('5.2 followup rollover rejection preserves the agent identity and reports a
     assert.match(current.structured.error, /REDACTED/);
     assert.ok(!JSON.stringify(result).includes(TOKEN_MARKER));
     await assertRolloverFailure(manager, agentId);
+    const original = ok(manager.getResult({ agentId, turnId }));
+    assert.equal(original.errorCode, 'QUOTA_EXHAUSTED');
+    assert.equal(original.quotaExhausted, true);
+    assert.equal(original.structured.errorCode, 'QUOTA_EXHAUSTED');
+    assert.equal(original.structured.quotaExhausted, true);
+    assert.match(original.structured.error, /UsageLimitExceeded/);
+    for (const report of [original, original.structured]) {
+      assert.equal(report.retryAfterSec, 0);
+      assert.equal(Date.parse(report.quotaResetsAt), Date.parse(resetsAt));
+    }
     const retried = await finish(manager, wire, manager.followupAgent({ agentId, prompt: 'Retry' }));
     assert.notEqual(retried.threadId, threadId);
     const previous = manager.getResult({ agentId, turnId });

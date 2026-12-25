@@ -46,11 +46,14 @@ export function renderConfig({ client, defaultCwd }) {
 
 async function firstRoot(server, env) {
   const result = await server.listRoots(undefined, { timeout: 3000 });
+  const candidates = [];
   for (const root of result.roots) {
     if (typeof root?.uri !== 'string' || !root.uri.startsWith('file://')) continue;
     try {
-      const check = validateWorkspaceCwd(fileURLToPath(root.uri), env);
-      if (check.ok) return check.cwd;
+      const candidate = fileURLToPath(root.uri);
+      candidates.push(candidate);
+      const check = validateWorkspaceCwd(candidate, env);
+      if (check.ok) return { cwd: check.cwd, candidates };
     } catch {
       // A malformed file URL does not invalidate later usable directories.
     }
@@ -62,11 +65,11 @@ async function firstRoot(server, env) {
 // reuse a completed selection, and even then the directory may disappear.
 export function createDefaultCwdResolver(server, { defaultCwd, env = process.env } = {}) {
   let generation = 0;
-  let cachedCwd;
+  let cachedCandidates;
   let pending;
   server.setNotificationHandler(RootsListChangedNotificationSchema, () => {
     generation++;
-    cachedCwd = undefined;
+    cachedCandidates = undefined;
     pending = undefined;
   });
   return async () => {
@@ -75,22 +78,30 @@ export function createDefaultCwdResolver(server, { defaultCwd, env = process.env
     while (true) {
       const roots = server.getClientCapabilities()?.roots;
       if (!roots) return process.cwd();
-      if (cachedCwd) {
-        const checked = validateWorkspaceCwd(cachedCwd, env);
-        if (roots.listChanged === true && checked.ok) return checked.cwd;
-        cachedCwd = undefined;
+      if (cachedCandidates) {
+        // A higher-priority directory can reappear without the client's root list changing.
+        if (roots.listChanged === true) {
+          for (const [index, candidate] of cachedCandidates.entries()) {
+            const checked = validateWorkspaceCwd(candidate, env);
+            if (checked.ok) {
+              cachedCandidates.length = index + 1;
+              return checked.cwd;
+            }
+          }
+        }
+        cachedCandidates = undefined;
       }
 
       const current = generation;
       pending ??= firstRoot(server, env).catch(() => null);
       const flight = pending;
-      const cwd = await flight;
+      const selected = await flight;
       if (current !== generation) continue;
       if (pending === flight) {
         pending = undefined;
-        if (roots.listChanged === true) cachedCwd = cwd;
+        if (roots.listChanged === true) cachedCandidates = selected?.candidates;
       }
-      return cwd ?? process.cwd();
+      return selected?.cwd ?? process.cwd();
     }
   };
 }
