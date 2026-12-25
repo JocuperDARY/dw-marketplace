@@ -1,11 +1,17 @@
 ---
 name: gpt-subagent
-description: Delegate persistent multi-turn coding, code review, diagnosis, or independent sub-tasks to GPT via gpt-bridge app-server MCP subagents in Antigravity, Claude Code, or Codex.
+description: Delegate persistent coding, review and diagnosis tasks to GPT through a compatible MCP client or the local Node.js manager.
 ---
 
-# GPT Subagent (`gpt-bridge` 5.1+)
+# GPT Subagent (`gpt-bridge` 5.2+)
 
-Use the `gpt-bridge` MCP server to run persistent, multi-turn GPT subagents backed by official `codex app-server --listen stdio://` threads instead of blocking on one-shot CLI calls.
+Use the `gpt-bridge` MCP tools to drive persistent Codex app-server threads. Without MCP, follow the [GptAgentManager ESM example](../gpt-swarm-worker/SKILL.md#direct-nodejs-use-without-mcp).
+
+## Capability-verified autonomous work
+
+Check `gpt_doctor` for the requested model, effort and thread capabilities before delegation. For one authorized module, give a single `mode: "rw"` agent the exact directory, permitted files, tests and acceptance criteria. Let it diagnose, edit and verify in one assignment. Keep the host and other writers off that directory until the worker closes. Inspect the resulting diff and rerun relevant checks.
+
+Use separate worktrees for parallel writers. Concurrent auditors may share the same directory with explicit `mode: "ro"`. On Windows, tests that create fixtures in `%TEMP%` can fail with `EPERM` in a read-only sandbox. Schedule those tests on an authorized writable worker. An MCP root identifies a directory and does not grant write access.
 
 ## When to Use
 
@@ -16,7 +22,7 @@ Use the `gpt-bridge` MCP server to run persistent, multi-turn GPT subagents back
 ## Workflow (Persistent Async Subagent)
 
 1. **Pre-flight check & auth refresh (zero model calls)**:
-   - Call `gpt_doctor` once per session if availability, available models, or recoverable checkpoints are uncertain.
+   - Call `gpt_doctor` before selecting a model or workspace strategy.
    - It verifies local Codex binary resolution, ChatGPT/API auth status (always `includeToken: false`, never exposing tokens), live non-retired `model/list` + resolved `fast`/`balanced`/`max` presets, and any persisted `recoverableCheckpoints`.
    - After a background account switch, `gpt-bridge` detects auth metadata changes via `fs.statSync` only (never reading credential contents) and hot-reloads `codex app-server` automatically when idle. You can also call `gpt_doctor({ reloadAuth: true })` explicitly, or `gpt_doctor({ reloadAuth: true, forceReload: true })` to gently interrupt active turns, save checkpoints, and restart immediately.
 
@@ -59,5 +65,5 @@ Use the `gpt-bridge` MCP server to run persistent, multi-turn GPT subagents back
 - `gpt` remains available for small, synchronous one-shot queries (and tags usage-limit exits with `[QUOTA_EXHAUSTED]`).
 - All `app-server` threads run with `approvalPolicy: "never"`; unexpected command/file/permission approval requests are automatically declined, never silently granted.
 - Never run two `mode: "rw"` (or `"full"`) GPT agents on the same or nested directories; `gpt_spawn_agent` enforces `WORKSPACE_BUSY`.
-- On Windows `/swarm` or temporary `%TEMP%` git worktrees/clones, use `--no-hardlinks` to avoid NTFS `EPERM` link failures across volumes or ACL boundaries.
+- For temporary Windows clones, use `git clone --no-hardlinks` when NTFS permissions or volume boundaries prevent hard links.
 - Verify any code changes or test claims reported by GPT against actual files/commands in your workspace before reporting completion.

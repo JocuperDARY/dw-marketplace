@@ -1,7 +1,7 @@
 {
   "name": "gpt-bridge",
-  "version": "5.1.1",
-  "description": "MCP Server supporting persistent Codex app-server GPT subagents, Swarm-isolated workers, and legacy synchronous gpt calls",
+  "version": "5.2.0",
+  "description": "Persistent GPT subagents over Codex app-server for MCP clients, with isolated worktrees, task resumption and synchronous gpt calls",
   "type": "module",
   "main": "index.js",
   "bin": {
@@ -13,6 +13,7 @@
     "skills/",
     "plugin.json",
     "mcp.json",
+    "mcp_config.json",
     ".mcp.json",
     ".claude-plugin/",
     ".codex-plugin/",
@@ -22,9 +23,10 @@
   ],
   "scripts": {
     "doctor": "node index.js --doctor",
-    "test": "node --test test/gpt-bridge.test.js test/app-server-agent.test.js test/live-auth-reload-511.test.js",
+    "mcp:config": "node index.js --mcp-config",
+    "test": "node --test test/gpt-bridge.test.js test/app-server-agent.test.js test/live-auth-reload-511.test.js test/release-520.test.js",
     "test:legacy": "node --test test/gpt-bridge.test.js",
-    "test:app-server": "node --test test/app-server-agent.test.js test/live-auth-reload-511.test.js"
+    "test:app-server": "node --test test/app-server-agent.test.js test/live-auth-reload-511.test.js test/release-520.test.js"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.0.0",

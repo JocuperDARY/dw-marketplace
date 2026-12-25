@@ -4,6 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
+import { ListRootsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { GptAgentManager, classifyQuotaOrAuthError, computeAuthFingerprint } from '../src/agent-manager.js';
@@ -385,6 +387,7 @@ function handleMessage(msg) {
         model: entry.model,
         sandbox: entry.sandbox,
         passedCwd,
+        hasCwd: Object.hasOwn(msg.params, 'cwd'),
         passedModel,
         passedSandbox,
       });
@@ -1036,6 +1039,64 @@ test('steer, interrupt, followup, UTF-16 result paging, approval decline, and us
     assert.match(manager.getResult({ agentId: askAgent.agentId }).text, /Resumed after user input: yes/);
   } finally {
     await manager.shutdown();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('duplex MCP roots cache changes only fresh work and never replaces a saved cwd', async () => {
+  const tmp = fs.realpathSync(makeTempDir('bridge-roots-'));
+  const first = path.join(tmp, 'workspace #1');
+  const second = path.join(tmp, 'workspace #2');
+  for (const dir of [first, second]) fs.mkdirSync(dir);
+  const stateFile = path.join(tmp, 'state.json');
+  const env = makeTestEnv(tmp, writeFakeAppServerFixture(tmp, stateFile));
+  delete env.GPT_BRIDGE_DEFAULT_CWD;
+  const client = new Client({ name: 'roots-client', version: '1' }, { capabilities: { roots: { listChanged: true } } });
+  const listed = [];
+  let active = first;
+  client.setRequestHandler(ListRootsRequestSchema, async () => {
+    listed.push(active);
+    return { roots: [env.CODEX_HOME, active].map(dir => ({ uri: pathToFileURL(dir).href })) };
+  });
+  async function call(name, args = {}) {
+    const response = await client.callTool({ name, arguments: args });
+    const result = JSON.parse(response.content[0].text);
+    assert.equal(result.ok, true, result.error);
+    return result;
+  }
+  async function run(taskKey, expected, extra = {}) {
+    const spawned = await call('gpt_spawn_agent', { taskKey, prompt: 'Check workspace', mode: 'ro', ...extra });
+    const { agentId } = spawned;
+    const waited = await call('gpt_wait_agents', { agentIds: [agentId], timeoutMs: 5000 });
+    assert.equal(waited.agentsSummary[0].state, 'completed');
+    assert.equal((await call('gpt_result', { agentId })).cwd, expected);
+    await call('gpt_close_agent', { agentId, forgetTask: false });
+    return spawned.threadId;
+  }
+  try {
+    await client.connect(new StdioClientTransport({
+      command: process.execPath, args: [path.join(PACKAGE_ROOT, 'index.js')], env, cwd: tmp,
+    }));
+    await call('gpt_doctor');
+    await call('gpt_list_agents');
+    await run('explicit', second, { cwd: second });
+    assert.deepEqual(listed, []);
+    const original = await run('saved', first);
+    await run('cached', first);
+    active = second;
+    await client.sendRootsListChanged();
+    assert.equal(await run('saved', first), original);
+    const fork = await call('gpt_fork_agent', { sourceTaskKey: 'saved', taskKey: 'inherited', mode: 'ro' });
+    assert.equal((await call('gpt_result', { agentId: fork.agentId })).cwd, first);
+    await call('gpt_close_agent', { agentId: fork.agentId });
+    assert.deepEqual(listed, [first]);
+    await run('changed', second);
+    assert.deepEqual(listed, [first, second]);
+    const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    assert.equal(state.resumed[0].hasCwd, false);
+    assert.equal(state.forked[0].passedCwd, null);
+  } finally {
+    await client.close();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

@@ -40,14 +40,14 @@ function cleanupTestDirs() {
   else process.env.CODEX_PATH = originalCodexPath;
 }
 
-function callMcpTool(args, cwd) {
-  const child = spawnSync(process.execPath, [join(pluginRoot, 'index.js')], {
+function callMcpTool(args, cwd, flags = [], env = {}) {
+  const child = spawnSync(process.execPath, [join(pluginRoot, 'index.js'), ...flags], {
     input: [
       { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '0' } } },
       { jsonrpc: '2.0', method: 'notifications/initialized' },
       { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'gpt', arguments: { prompt: 'Test only.', cwd, timeout: 5, ...args } } },
     ].map(value => JSON.stringify(value)).join('\n') + '\n',
-    env: { ...process.env, CODEX_PATH: makeFakeCodex(cwd) },
+    env: { ...process.env, ...env, CODEX_PATH: makeFakeCodex(cwd) },
     cwd,
     encoding: 'utf8',
     windowsHide: true,
@@ -86,6 +86,15 @@ process.stdin.on('end', () => {
   if (behavior === 'fail') {
     console.error('fake failure');
     process.exit(3);
+  }
+  if (behavior === 'masked-error') {
+    console.error('password=UsageLimitExceeded');
+    process.exit(1);
+  }
+  if (behavior === 'masked-log') {
+    console.log(JSON.stringify({ type: 'item.started', item: { command: 'echo password=sensitive-log-value' } }));
+    console.log(JSON.stringify({ type: 'item.completed', item: { aggregated_output: 'password=sensitive-log-value' } }));
+    console.log(JSON.stringify({ type: 'assistant.message', message: 'password=sensitive-log-value' }));
   }
   if (behavior === 'unsupported') {
     fs.appendFileSync(${JSON.stringify(join(dir, 'attempts.txt'))}, 'attempt\\n');
@@ -312,6 +321,39 @@ test('unsupported provider selection returns its error without a model fallback'
   const argv = JSON.parse(readFileSync(join(cwd, 'argv.json'), 'utf8'));
   assert.strictEqual(argv[argv.indexOf('-m') + 1], 'gpt-6.2-sol');
   assert.strictEqual(argv[argv.indexOf('-c') + 1], 'model_reasoning_effort=medium');
+});
+
+test('legacy MCP requests honor explicit, flag, environment and process directories', () => {
+  const server = makeDir();
+  const explicit = makeDir();
+  const flag = makeDir();
+  const configured = makeDir();
+  for (const [cwd, flags, env, expected] of [
+    [explicit, ['--cwd', flag], configured, explicit],
+    [undefined, ['--default-cwd=' + flag], configured, flag],
+    [undefined, [], configured, configured],
+    [undefined, [], undefined, server],
+  ]) {
+    const reply = callMcpTool({ cwd }, server, flags, { GPT_BRIDGE_DEFAULT_CWD: env });
+    assert.equal(reply.isError, undefined, reply.content[0].text);
+    const args = JSON.parse(readFileSync(join(server, 'argv.json'), 'utf8'));
+    assert.equal(args[args.indexOf('-C') + 1], realpathSync(expected));
+  }
+});
+
+test('legacy CLI work logs and quota errors are masked after classification', async () => {
+  const cwd = makeDir();
+  process.env.CODEX_PATH = makeFakeCodex(cwd, 'masked-log');
+  const done = await runCodex({ prompt: 'collect log', cwd, timeout: 5 });
+  assert.equal(done.success, true);
+  assert.doesNotMatch(done.result, /sensitive-log-value/);
+  assert.match(done.result, /RUN +echo password=\[REDACTED\]/);
+  assert.match(done.result, /OK +password=\[REDACTED\]/);
+  process.env.CODEX_PATH = makeFakeCodex(cwd, 'masked-error');
+  const failed = await runCodex({ prompt: 'check quota', cwd, timeout: 5 });
+  assert.equal(failed.errorCode, 'QUOTA_EXHAUSTED');
+  assert.match(failed.error, /password=\[REDACTED\]/);
+  assert.doesNotMatch(failed.error, /UsageLimitExceeded/);
 });
 
 test('model metadata is available without a session and preserves structured JSON', () => {

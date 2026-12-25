@@ -1,10 +1,12 @@
 {
   "name": "gpt-bridge",
-  "version": "5.1.1",
-  "description": "Persistent Codex app-server GPT subagents and Swarm-compatible MCP bridge for Antigravity, Claude Code, and Codex",
+  "version": "5.2.0",
+  "description": "Persistent GPT subagents over Codex app-server for MCP clients, with isolated worktrees, task resumption and synchronous gpt calls",
   "author": {
     "name": "JocuperDARY"
   },
   "license": "SEE LICENSE IN LICENSE",
-  "repository": "https://github.com/JocuperDARY/dw-marketplace"
+  "repository": "https://github.com/JocuperDARY/dw-marketplace",
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json"
 }

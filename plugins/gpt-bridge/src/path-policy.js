@@ -15,7 +15,7 @@ const FORBIDDEN_HOME_SUBDIRS = [
 ];
 
 const FORBIDDEN_FILE_SEGMENTS = new Set(['.codex', '.ssh', '.gnupg', '.aws', '.cc-switch']);
-const FORBIDDEN_BASENAMES = new Set(['auth.json', 'credentials.json', 'cc-switch.db']);
+const FORBIDDEN_BASENAMES = new Set(['auth.json', 'credentials.json', '.credentials.json', 'cc-switch.db']);
 
 export function normalizeProjectPath(p) {
   return String(p || '').replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+/g, '/');
@@ -38,7 +38,7 @@ export function isPathInside(candidate, baseDir) {
   const normCandidate = process.platform === 'win32' ? path.resolve(candidate).toLowerCase() : path.resolve(candidate);
   const normBase = process.platform === 'win32' ? path.resolve(baseDir).toLowerCase() : path.resolve(baseDir);
   const rel = path.relative(normBase, normCandidate);
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  return rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
 }
 
 /**
@@ -51,21 +51,28 @@ export function pathsOverlap(dirA, dirB) {
   return isPathInside(dirA, dirB) || isPathInside(dirB, dirA);
 }
 
-function realpathSafe(targetPath) {
-  try {
-    return fs.realpathSync(targetPath);
-  } catch {
-    return path.resolve(targetPath);
+function getForbiddenRoots(env) {
+  const roots = new Set();
+  const homes = new Set([os.homedir(), env.HOME || env.USERPROFILE || os.homedir()]);
+  for (const home of homes) {
+    for (const sub of FORBIDDEN_HOME_SUBDIRS) roots.add(path.resolve(home, sub));
   }
+  if (typeof env.CODEX_HOME === 'string' && env.CODEX_HOME.trim()) {
+    roots.add(path.resolve(resolveUserPath(env.CODEX_HOME.trim())));
+  }
+  // Keep the configured names too. A protected root may itself be a junction.
+  for (const root of [...roots]) {
+    try {
+      roots.add(fs.realpathSync(root));
+    } catch {
+      // Unprovisioned home directories still have a protected lexical name.
+    }
+  }
+  return roots;
 }
 
-function getForbiddenRoots() {
-  const home = realpathSafe(os.homedir());
-  return FORBIDDEN_HOME_SUBDIRS.map((sub) => realpathSafe(path.join(home, sub)));
-}
-
-function isSensitiveCredentialPath(canonicalPath) {
-  for (const root of getForbiddenRoots()) {
+function isSensitiveCredentialPath(canonicalPath, roots) {
+  for (const root of roots) {
     if (isPathInside(canonicalPath, root)) {
       return `Access to protected credential or configuration directory is forbidden: ${root}`;
     }
@@ -86,9 +93,10 @@ function isSensitiveCredentialPath(canonicalPath) {
 /**
  * Validate a workspace directory before passing it as `cwd` to `codex app-server` or `codex exec`.
  * @param {string} rawCwd
+ * @param {NodeJS.ProcessEnv} [env]
  * @returns {{ ok: true, cwd: string } | { ok: false, errorCode: string, error: string }}
  */
-export function validateWorkspaceCwd(rawCwd) {
+export function validateWorkspaceCwd(rawCwd, env = process.env) {
   if (typeof rawCwd !== 'string' || !rawCwd.trim()) {
     return { ok: false, errorCode: 'INVALID_CWD', error: 'cwd must be a non-empty directory path.' };
   }
@@ -97,9 +105,10 @@ export function validateWorkspaceCwd(rawCwd) {
   }
 
   const expanded = path.resolve(resolveUserPath(rawCwd.trim()));
-  let stat;
+  let stat, canonical;
   try {
-    stat = fs.statSync(expanded);
+    canonical = fs.realpathSync(expanded);
+    stat = fs.statSync(canonical);
   } catch {
     return { ok: false, errorCode: 'INVALID_CWD', error: `cwd does not exist: ${expanded}` };
   }
@@ -107,13 +116,13 @@ export function validateWorkspaceCwd(rawCwd) {
     return { ok: false, errorCode: 'INVALID_CWD', error: `cwd is not a directory: ${expanded}` };
   }
 
-  const canonical = realpathSafe(expanded);
   const parsed = path.parse(canonical);
   if (canonical === parsed.root) {
     return { ok: false, errorCode: 'INVALID_CWD', error: `Refusing filesystem root as cwd: ${canonical}` };
   }
 
-  const sensitiveReason = isSensitiveCredentialPath(canonical);
+  const roots = getForbiddenRoots(env);
+  const sensitiveReason = isSensitiveCredentialPath(expanded, roots) || isSensitiveCredentialPath(canonical, roots);
   if (sensitiveReason) {
     return { ok: false, errorCode: 'FORBIDDEN_CWD', error: sensitiveReason };
   }
@@ -121,129 +130,75 @@ export function validateWorkspaceCwd(rawCwd) {
   return { ok: true, cwd: canonical };
 }
 
-/**
- * Resolve a relative file path inside `projectDir` (existing file contract preserved for legacy `files`).
- * @param {string} projectDir
- * @param {string} rawPath
- */
-export function resolveProjectFilePath(projectDir, rawPath) {
-  if (typeof rawPath !== 'string') {
-    throw new Error('File path must be a non-empty string');
-  }
-  const trimmed = rawPath.trim();
-  if (!trimmed || trimmed.includes('\0')) {
-    throw new Error(`Invalid file path: ${JSON.stringify(rawPath)}`);
-  }
+function escapeError(label, rawPath, viaLink = false) {
+  const message = `${label}${viaLink ? ' symlink' : ''} escapes cwd: ${rawPath}`;
+  return Object.assign(new Error(message), { code: 'PATH_ESCAPE' });
+}
 
+// Use the same walk for reads and creation. Once an entry has been observed,
+// a failed realpath (even ENOENT) cannot authorize creation through that entry.
+function resolveInside(projectDir, rawPath, expanded, label, allowCreate, env, directory = false) {
+  const base = fs.realpathSync(projectDir);
+  const candidate = path.resolve(base, expanded);
+  if (!isPathInside(candidate, base)) throw escapeError(label, rawPath);
+  const roots = getForbiddenRoots(env);
+  const check = file => {
+    if (!isPathInside(file, base)) throw escapeError(label, rawPath, true);
+    const reason = isSensitiveCredentialPath(file, roots);
+    if (reason) throw new Error(reason);
+  };
+  check(candidate);
+  const parts = path.relative(base, candidate).split(path.sep);
+  let current = base;
+  let missing = false;
+  for (const [index, part] of parts.entries()) {
+    current = path.join(current, part);
+    check(current);
+    if (missing) continue;
+    try {
+      fs.lstatSync(current);
+    } catch (err) {
+      if (allowCreate && err.code === 'ENOENT') {
+        missing = true;
+        continue;
+      }
+      throw Object.assign(new Error(`Cannot access ${label} "${rawPath}" inside cwd (${err.code})`, { cause: err }),
+        { code: err.code });
+    }
+    try {
+      current = fs.realpathSync(current);
+    } catch (err) {
+      throw new Error(`Cannot resolve existing ${label} "${rawPath}" (${err.code})`, { cause: err });
+    }
+    check(current);
+    const stat = fs.statSync(current);
+    const needsDirectory = directory || index < parts.length - 1;
+    if (needsDirectory ? !stat.isDirectory() : !stat.isFile()) {
+      throw new Error(`Invalid ${label} path component: ${rawPath}`);
+    }
+  }
+  return { normalized: normalizeProjectPath(path.relative(base, current)), fullPath: current };
+}
+
+export function resolveProjectDirectory(projectDir, directory, env = process.env) {
+  return resolveInside(projectDir, directory, directory, 'directory', false, env, true).fullPath;
+}
+
+export function resolveProjectFilePath(projectDir, rawPath, env = process.env) {
+  if (typeof rawPath !== 'string') throw new Error('File path must be a non-empty string');
+  const trimmed = rawPath.trim();
+  if (!trimmed || trimmed.includes('\0')) throw new Error(`Invalid file path: ${JSON.stringify(rawPath)}`);
   const expanded = resolveUserPath(trimmed);
   if (path.isAbsolute(expanded)) {
     throw new Error(`Absolute file paths are not allowed in files; use a path relative to cwd: ${rawPath}`);
   }
-
-  const baseReal = realpathSafe(projectDir);
-  const candidate = path.resolve(baseReal, expanded);
-  const relCandidate = path.relative(baseReal, candidate);
-  if (relCandidate.startsWith('..') || path.isAbsolute(relCandidate)) {
-    throw new Error(`File path escapes cwd: ${rawPath}`);
-  }
-
-  let resolvedReal;
-  try {
-    resolvedReal = fs.realpathSync(candidate);
-  } catch (err) {
-    const code = err?.code ? ` (${err.code})` : '';
-    throw new Error(`Cannot access file "${rawPath}" inside cwd${code}`);
-  }
-
-  const relReal = path.relative(baseReal, resolvedReal);
-  if (relReal.startsWith('..') || path.isAbsolute(relReal)) {
-    throw new Error(`File path symlink escapes cwd: ${rawPath}`);
-  }
-
-  const sensitiveReason = isSensitiveCredentialPath(resolvedReal);
-  if (sensitiveReason) {
-    throw new Error(sensitiveReason);
-  }
-
-  return {
-    normalized: normalizeProjectPath(relReal || path.basename(resolvedReal)),
-    fullPath: resolvedReal,
-  };
+  return resolveInside(projectDir, rawPath, expanded, 'File path', false, env);
 }
 
-/**
- * Resolve `outputFile` or `images` strictly inside `projectDir` (supports relative or in-workspace paths).
- * @param {string} projectDir
- * @param {string} rawPath
- * @param {{ allowCreate?: boolean, label?: string }} [options]
- */
-export function resolveScopedPath(projectDir, rawPath, { allowCreate = false, label = 'path' } = {}) {
-  if (typeof rawPath !== 'string') {
-    throw new Error(`${label} must be a non-empty string`);
-  }
+export function resolveScopedPath(projectDir, rawPath, options = {}, env = process.env) {
+  const { allowCreate = false, label = 'path' } = options;
+  if (typeof rawPath !== 'string') throw new Error(`${label} must be a non-empty string`);
   const trimmed = rawPath.trim();
-  if (!trimmed || trimmed.includes('\0')) {
-    throw new Error(`Invalid ${label}: ${JSON.stringify(rawPath)}`);
-  }
-
-  const baseReal = realpathSafe(projectDir);
-  const expanded = resolveUserPath(trimmed);
-  const candidate = path.isAbsolute(expanded)
-    ? path.resolve(expanded)
-    : path.resolve(baseReal, expanded);
-
-  if (!isPathInside(candidate, baseReal)) {
-    throw new Error(`${label} escapes cwd: ${rawPath}`);
-  }
-
-  if (!allowCreate) {
-    let resolvedReal;
-    try {
-      resolvedReal = fs.realpathSync(candidate);
-    } catch (err) {
-      const code = err?.code ? ` (${err.code})` : '';
-      throw new Error(`Cannot access ${label} "${rawPath}" inside cwd${code}`);
-    }
-    if (!isPathInside(resolvedReal, baseReal)) {
-      throw new Error(`${label} symlink escapes cwd: ${rawPath}`);
-    }
-    const sensitiveReason = isSensitiveCredentialPath(resolvedReal);
-    if (sensitiveReason) {
-      throw new Error(sensitiveReason);
-    }
-    return {
-      normalized: normalizeProjectPath(path.relative(baseReal, resolvedReal)),
-      fullPath: resolvedReal,
-    };
-  }
-
-  // Walk upward to verify nearest existing ancestor resolves within baseReal (prevents symlink escape on creation).
-  let probe = path.dirname(candidate);
-  const trailingSegments = [path.basename(candidate)];
-  while (!fs.existsSync(probe)) {
-    const parent = path.dirname(probe);
-    if (parent === probe) break;
-    trailingSegments.unshift(path.basename(probe));
-    probe = parent;
-  }
-
-  const probeReal = realpathSafe(probe);
-  if (!isPathInside(probeReal, baseReal)) {
-    throw new Error(`${label} parent directory escapes cwd: ${rawPath}`);
-  }
-
-  const finalPath = path.join(probeReal, ...trailingSegments);
-  if (!isPathInside(finalPath, baseReal)) {
-    throw new Error(`${label} escapes cwd: ${rawPath}`);
-  }
-
-  const sensitiveReason = isSensitiveCredentialPath(finalPath);
-  if (sensitiveReason) {
-    throw new Error(sensitiveReason);
-  }
-
-  return {
-    normalized: normalizeProjectPath(path.relative(baseReal, finalPath)),
-    fullPath: finalPath,
-  };
+  if (!trimmed || trimmed.includes('\0')) throw new Error(`Invalid ${label}: ${JSON.stringify(rawPath)}`);
+  return resolveInside(projectDir, rawPath, resolveUserPath(trimmed), label, allowCreate, env);
 }

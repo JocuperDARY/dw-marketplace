@@ -9,17 +9,18 @@ import spawn from 'cross-spawn';
 import { randomUUID } from 'crypto';
 import { mkdir, writeFile, unlink, readFile, stat } from 'fs/promises';
 import { tmpdir } from 'os';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'path';
+import { dirname, isAbsolute, join, resolve } from 'path';
 import { pathToFileURL } from 'url';
-import { existsSync, createWriteStream, readFileSync } from 'fs';
+import { existsSync, createWriteStream, readFileSync, readdir } from 'fs';
 import { glob } from 'glob';
 import { terminateChildTree } from './src/codex-binary.js';
 import { isRetiredModel, validateModelSyntax } from './src/model-policy.js';
-import { resolveScopedPath, validateWorkspaceCwd } from './src/path-policy.js';
+import { resolveProjectFilePath as resolvePolicyFile, resolveProjectDirectory, resolveScopedPath, validateWorkspaceCwd } from './src/path-policy.js';
 import { GptAgentManager } from './src/agent-manager.js';
 import { APP_SERVER_TOOL_DEFS, handleAppServerToolCall } from './src/app-server-tools.js';
 import { classifyQuotaOrAuthError } from './src/agent-manager.js';
-import { classifyTaskStoreError } from './src/task-store.js';
+import { createDefaultCwdResolver, parseOptions, renderConfig } from './src/mcp-config.js';
+import { classifyTaskStoreError, redactSensitiveText } from './src/task-store.js';
 
 // Resolve codex binary: prefer CODEX_PATH env, then PATH, then common locations
 function resolveCodexPath() {
@@ -70,7 +71,7 @@ const SANDBOX_BY_MODE = {
 
 const TOOL_DEF = {
   name: 'gpt',
-  description: 'Delegate a task to GPT via Codex CLI with session resume, profiles, effort control, and auto-context file collection. Returns the GPT response and exposes Codex session data as MCP metadata when available. The tool result is the synchronization boundary for Claude Code.',
+  description: 'Delegate a task to GPT via Codex CLI with session resume, profiles, effort control, and auto-context file collection. Returns the GPT response and exposes Codex session data as MCP metadata when available. The tool result is the sync boundary for the calling MCP client.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -115,7 +116,7 @@ const TOOL_DEF = {
       },
       cwd: {
         type: 'string',
-        description: 'Working directory. Defaults to the current project root.',
+        description: 'Working directory. Defaults to the configured directory, first usable MCP file root, or server cwd.',
       },
       timeout: {
         type: 'number',
@@ -189,18 +190,12 @@ async function readFiles(filePaths, cwd) {
   const missing = [];
   const invalid = [];
   for (const relPath of filePaths) {
-    let absPath;
     try {
-      absPath = resolveProjectFilePath(relPath, cwd);
-    } catch (error) {
-      invalid.push(error.message);
-      contents.push(null);
-      continue;
-    }
-    try {
+      const absPath = resolveProjectFilePath(relPath, cwd);
       contents.push(await readFile(absPath, 'utf-8'));
-    } catch {
-      missing.push(relPath);
+    } catch (error) {
+      if (error.code === 'ENOENT') missing.push(relPath);
+      else invalid.push(error.message);
       contents.push(null);
     }
   }
@@ -218,6 +213,18 @@ async function autoCollectFiles({ patterns, cwd, maxFiles, maxSizeKB, explicitFi
     try {
       const matches = await glob(pattern, {
         cwd, nodir: true, absolute: false,
+        // glob can descend into a literal directory prefix before returning any matches.
+        fs: {
+          readdir(directory, options, callback) {
+            let checked;
+            try {
+              checked = resolveProjectDirectory(cwd, directory, process.env);
+            } catch (err) {
+              return callback(err);
+            }
+            return readdir(checked, options, callback);
+          },
+        },
         windowsPathsNoEscape: process.platform === 'win32',
       });
       for (const relPath of matches) {
@@ -225,7 +232,7 @@ async function autoCollectFiles({ patterns, cwd, maxFiles, maxSizeKB, explicitFi
         const normalizedRelPath = normalizeProjectPath(relPath);
         if (explicitSet.has(normalizedRelPath)) continue;
         try {
-          const absPath = resolveUserPath(relPath, cwd);
+          const absPath = resolveProjectFilePath(relPath, cwd);
           const fileStat = await stat(absPath).catch(() => null);
           if (!fileStat || fileStat.size > maxSize) continue;
           const content = await readFile(absPath, 'utf-8');
@@ -247,13 +254,12 @@ function resolveProjectFilePath(filePath, cwd) {
   if (isAbsolute(filePath)) {
     throw new Error(`Absolute file paths are not allowed: ${filePath}`);
   }
-  const root = resolve(cwd);
-  const absPath = resolve(root, filePath);
-  const relPath = relative(root, absPath);
-  if (relPath === '..' || relPath.startsWith(`..${sep}`) || isAbsolute(relPath)) {
-    throw new Error(`File path escapes project root: ${filePath}`);
+  try {
+    return resolvePolicyFile(cwd, filePath, process.env).fullPath;
+  } catch (error) {
+    if (error.code === 'PATH_ESCAPE') throw new Error(`File path escapes project root: ${filePath}`);
+    throw error;
   }
-  return absPath;
 }
 
 function codexSandboxArgs(mode) {
@@ -337,7 +343,7 @@ function formatToolResult(result) {
     '<gpt-bridge-session>',
     `sessionId: ${result.sessionId}`,
     `continueWith: ${JSON.stringify({ sessionId: result.sessionId })}`,
-    'note: This preserves Codex-side continuity. Claude Code does not import Codex sessions as native Claude conversation turns; this tool result is the sync boundary.',
+    'note: Use sessionId to continue in Codex. This result is the sync boundary with the calling client.',
     '</gpt-bridge-session>',
     '',
     result.result || '',
@@ -400,7 +406,16 @@ function buildToolResponse(result, { preserveRawText = false } = {}) {
   return response;
 }
 
-async function runCodex({ prompt, model, mode, files, images, outputSchema, outputFile, systemPrompt, cwd, timeout, effort, sessionId, autoContext, ephemeral, profile }) {
+async function runCodex(args, resolveCwd = () => process.env.GPT_BRIDGE_DEFAULT_CWD ?? process.cwd()) {
+  try {
+    const result = await executeCodex(args, resolveCwd);
+    return result.success ? result : { ...result, error: redactSensitiveText(result.error) };
+  } catch (err) {
+    return { success: false, error: redactSensitiveText(err.message) };
+  }
+}
+
+async function executeCodex({ prompt, model, mode, files, images, outputSchema, outputFile, systemPrompt, cwd, timeout, effort, sessionId, autoContext, ephemeral, profile }, resolveCwd) {
   let selection;
   try {
     selection = selectInvocation({ model, mode, effort, profile });
@@ -423,12 +438,25 @@ async function runCodex({ prompt, model, mode, files, images, outputSchema, outp
     actualModel: 'unknown',
     actualEffort: 'unknown',
   };
-  const effectiveCwd = cwd || process.cwd();
+  // Legacy resume has no workspace metadata in the bridge. Preserve its process cwd.
+  const effectiveCwd = cwd === undefined ? (sessionId ? process.cwd() : await resolveCwd()) : cwd;
+  const cwdCheck = validateWorkspaceCwd(effectiveCwd, process.env);
+  if (!cwdCheck.ok) {
+    return {
+      success: false,
+      error: cwdCheck.error,
+      model: model || DEFAULT_MODEL,
+      mode: mode || 'workspace',
+      effort,
+      elapsedSec: '0.0',
+    };
+  }
+  const scopedCwd = cwdCheck.cwd;
   const sandboxArgs = codexSandboxArgs(mode);
 
   let fileContents = [];
   if (files && files.length > 0) {
-    const result = await readFiles(files, effectiveCwd);
+    const result = await readFiles(files, scopedCwd);
     fileContents = result.contents;
     if (result.invalid.length > 0) {
       return { success: false, error: result.invalid.join('; ') };
@@ -443,42 +471,21 @@ async function runCodex({ prompt, model, mode, files, images, outputSchema, outp
   if (autoContext && autoContext.patterns && autoContext.patterns.length > 0) {
     autoCollected = await autoCollectFiles({
       patterns: autoContext.patterns,
-      cwd: effectiveCwd,
+      cwd: scopedCwd,
       maxFiles: autoContext.maxFiles,
       maxSizeKB: autoContext.maxSizeKB,
       explicitFiles: files || [],
     });
   }
 
-  let schemaFile = null;
-  if (outputSchema) {
-    schemaFile = join(tmpdir(), `gpt-bridge-schema-${randomUUID()}.json`);
-    // OpenAI API requires additionalProperties: false at the root level.
-    const safeSchema = { ...outputSchema, additionalProperties: false };
-    await writeFile(schemaFile, JSON.stringify(safeSchema), 'utf-8');
-  }
-
-  const cwdCheck = validateWorkspaceCwd(effectiveCwd);
-  if (!cwdCheck.ok) {
-    return {
-      success: false,
-      error: cwdCheck.error,
-      model: model || DEFAULT_MODEL,
-      mode: mode || 'workspace',
-      effort,
-      elapsedSec: '0.0',
-    };
-  }
-  const scopedCwd = cwdCheck.cwd;
-
   // Always route final output through a file (-o) to avoid stdout buffer truncation
   let finalOutputFile;
   let resolvedImages;
   try {
     finalOutputFile = outputFile
-      ? resolveScopedPath(scopedCwd, outputFile, { allowCreate: true, label: 'outputFile' }).fullPath
+      ? resolveScopedPath(scopedCwd, outputFile, { allowCreate: true, label: 'outputFile' }, process.env).fullPath
       : join(tmpdir(), `gpt-bridge-out-${randomUUID()}.txt`);
-    resolvedImages = (images || []).map((img) => resolveScopedPath(scopedCwd, img, { allowCreate: false, label: 'image' }).fullPath);
+    resolvedImages = (images || []).map((img) => resolveScopedPath(scopedCwd, img, { allowCreate: false, label: 'image' }, process.env).fullPath);
   } catch (err) {
     return {
       success: false,
@@ -490,6 +497,13 @@ async function runCodex({ prompt, model, mode, files, images, outputSchema, outp
     };
   }
   await mkdir(dirname(finalOutputFile), { recursive: true });
+  let schemaFile = null;
+  if (outputSchema) {
+    schemaFile = join(tmpdir(), `gpt-bridge-schema-${randomUUID()}.json`);
+    // OpenAI API requires additionalProperties: false at the root level.
+    const safeSchema = { ...outputSchema, additionalProperties: false };
+    await writeFile(schemaFile, JSON.stringify(safeSchema), 'utf-8');
+  }
 
   // Progress file for real-time tailing (JSONL events written as they arrive)
   const progressFile = join(tmpdir(), `gpt-bridge-progress-${randomUUID()}.log`);
@@ -514,7 +528,7 @@ async function runCodex({ prompt, model, mode, files, images, outputSchema, outp
     args.push('--json', '-o', finalOutputFile);
     if (effort) args.push('-c', `model_reasoning_effort=${effort}`);
     if (ephemeral) args.push('--ephemeral');
-    args.push('-C', effectiveCwd, '-');
+    args.push('-C', scopedCwd, '-');
   }
 
   const stdin = buildStdin({ prompt, systemPrompt, files, fileContents, autoCollected });
@@ -524,7 +538,7 @@ async function runCodex({ prompt, model, mode, files, images, outputSchema, outp
     let timedOut = false;
     const proc = spawn(resolveCodexPath(), args, {
       stdio: ['pipe', 'pipe', 'pipe'],  // stdin + stdout (JSONL) + stderr
-      cwd: effectiveCwd,
+      cwd: scopedCwd,
       shell: false,
     });
     const timer = setTimeout(() => {
@@ -558,8 +572,7 @@ async function runCodex({ prompt, model, mode, files, images, outputSchema, outp
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      progressStream.end();
-      if (schemaFile) { try { await unlink(schemaFile); } catch {} }
+      await new Promise(done => progressStream.end(done));
 
       // Read final answer from -o file (bypasses stdout buffer truncation)
       let output = '';
@@ -594,7 +607,7 @@ async function runCodex({ prompt, model, mode, files, images, outputSchema, outp
         for (const e of items) {
           if (e.type === 'item.started') {
             const it = e.item || {};
-            const cmd = (it.command || '').trim();
+            const cmd = redactSensitiveText(it.command || '').trim();
             if (cmd) {
               const shortCmd = cmd.length > 120 ? cmd.slice(0, 117) + '...' : cmd;
               parts.push(`  RUN  ${shortCmd}`);
@@ -602,7 +615,7 @@ async function runCodex({ prompt, model, mode, files, images, outputSchema, outp
           } else if (e.type === 'item.completed') {
             const it = e.item || {};
             const status = it.status || '?';
-            const output = (it.aggregated_output || '').trim();
+            const output = redactSensitiveText(it.aggregated_output || '').trim();
             if (output) {
               const shortOut = output.length > 200 ? output.slice(0, 197) + '...' : output;
               parts.push(`  OK   ${shortOut.split('\n')[0]}`);
@@ -614,7 +627,7 @@ async function runCodex({ prompt, model, mode, files, images, outputSchema, outp
 
         // Show thinking messages (concise)
         for (const m of msgs) {
-          const text = (m.message || m.text || '').trim();
+          const text = redactSensitiveText(m.message || m.text || '').trim();
           if (text && text.length < 200) {
             parts.push(`  💭 ${text}`);
           } else if (text) {
@@ -625,7 +638,7 @@ async function runCodex({ prompt, model, mode, files, images, outputSchema, outp
         if (errors.length) {
           parts.push('');
           parts.push(`Errors: ${errors.length}`);
-          for (const e of errors) parts.push(`  ❌ ${(e.message || JSON.stringify(e)).slice(0, 120)}`);
+          for (const e of errors) parts.push(`  ❌ ${redactSensitiveText(e.message || JSON.stringify(e)).slice(0, 120)}`);
         }
 
         workLog = parts.join('\n');
@@ -687,6 +700,8 @@ async function runCodex({ prompt, model, mode, files, images, outputSchema, outp
 
     proc.stdin.write(stdin);
     proc.stdin.end();
+  }).finally(async () => {
+    if (schemaFile) await unlink(schemaFile).catch(() => {});
   });
 }
 
@@ -715,11 +730,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const tsErr = classifyTaskStoreError(err);
     const payload = tsErr
       ? { ok: false, ...tsErr }
-      : { ok: false, errorCode: 'INTERNAL_TOOL_ERROR', error: err?.message || String(err) };
+      : { ok: false, errorCode: 'INTERNAL_TOOL_ERROR', error: redactSensitiveText(err?.message || String(err)) };
     return { content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }], isError: true };
   }
   if (name !== 'gpt') {
-    return { content: [{ type: 'text', text: `Unknown tool: ${name}` }], isError: true };
+    return { content: [{ type: 'text', text: `Unknown tool: ${redactSensitiveText(name)}` }], isError: true };
   }
 
   if (!args.prompt || typeof args.prompt !== 'string') {
@@ -741,7 +756,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     sessionId: args.sessionId,
     autoContext: args.autoContext,
     ephemeral: args.ephemeral,
-  });
+  }, defaultAgentManager.resolveDefaultCwd);
 
   if (result.success) {
     return buildToolResponse(result, { preserveRawText: Boolean(args.outputSchema) });
@@ -751,14 +766,19 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 });
 
 async function main() {
-  if (process.argv.includes('--doctor')) {
+  const options = parseOptions(process.argv.slice(2));
+  if (options.printConfig) {
+    console.log(renderConfig(options));
+    return;
+  }
+  if (options.doctor) {
     const manager = new GptAgentManager();
     try {
       const report = await manager.doctor();
       console.log(JSON.stringify(report, null, 2));
       process.exitCode = report.ok ? 0 : 1;
     } catch (err) {
-      console.log(JSON.stringify({ ok: false, error: err.message }, null, 2));
+      console.log(JSON.stringify({ ok: false, error: redactSensitiveText(err.message) }, null, 2));
       process.exitCode = 1;
     } finally {
       await manager.shutdown();
@@ -766,6 +786,7 @@ async function main() {
     return;
   }
 
+  defaultAgentManager.resolveDefaultCwd = createDefaultCwdResolver(server, options);
   const shutdown = () => defaultAgentManager.shutdown().catch(() => {});
   process.once('SIGINT', () => {
     shutdown().finally(() => process.exit(0));
@@ -803,9 +824,9 @@ export {
   main,
 };
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (import.meta.main ?? (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)) {
   main().catch((err) => {
-    console.error('gpt-bridge fatal:', err.message);
+    console.error('gpt-bridge fatal:', redactSensitiveText(err.message));
     process.exit(1);
   });
 }

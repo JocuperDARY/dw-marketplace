@@ -1,5 +1,5 @@
 import { PROFILES } from './model-policy.js';
-import { classifyTaskStoreError } from './task-store.js';
+import { classifyTaskStoreError, redactSensitiveText } from './task-store.js';
 
 export const APP_SERVER_TOOL_DEFS = [
   {
@@ -35,7 +35,7 @@ export const APP_SERVER_TOOL_DEFS = [
   {
     name: 'gpt_spawn_agent',
     description:
-      'Spawn a persistent GPT subagent backed by codex app-server (runs asynchronously in its own thread) or resume a persisted threadId across restarts. Defaults to ephemeral=false and mode=rw, uses dynamic model discovery, enforces WORKSPACE_BUSY on overlapping writable directories, and supports Swarm share/branch isolation.',
+      'Spawn a persistent GPT subagent backed by codex app-server (runs asynchronously in its own thread) or resume a persisted threadId across restarts. Defaults to ephemeral=false and mode=rw, uses dynamic model discovery, enforces WORKSPACE_BUSY on overlapping writable directories, and supports parallel work in isolated worktrees across MCP clients.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -50,7 +50,7 @@ export const APP_SERVER_TOOL_DEFS = [
         },
         cwd: {
           type: 'string',
-          description: 'Working directory for the subagent thread (defaults to server cwd, or persisted thread cwd on resume). Protected credential dirs (.codex, .ssh, .gemini/config, .cc-switch) and "/" are rejected.',
+          description: 'Working directory for the subagent thread (new work uses a configured default, first valid MCP file root, then server cwd; resume inherits persisted cwd). Protected credential dirs (.codex, .ssh, .gemini/config, .cc-switch) and "/" are rejected.',
         },
         profile: {
           type: 'string',
@@ -177,7 +177,7 @@ export const APP_SERVER_TOOL_DEFS = [
         },
         cwd: {
           type: 'string',
-          description: 'Optional working directory override (e.g., an isolated Swarm share/branch worktree). Omit to inherit source cwd.',
+          description: 'Optional working directory override (e.g., an isolated worktree). Omit to inherit source cwd.',
         },
         profile: {
           type: 'string',
@@ -416,6 +416,9 @@ export const APP_SERVER_TOOL_DEFS = [
 ];
 
 function formatMcpJson(payload) {
+  if (typeof payload?.error === 'string') {
+    payload = { ...payload, error: redactSensitiveText(payload.error) };
+  }
   return {
     content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
     isError: payload?.ok === false,

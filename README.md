@@ -7,8 +7,10 @@ Development Workflow 工具集 —— AI 编程助手的开发方法、GPT 桥�
 | 插件 | 版本 | 说明 |
 |------|------|------|
 | [development-workflow](./plugins/development-workflow/) | 6.2.0 | 按任务风险调整计划、实现、验证与协作，适配各受支持宿主客户端，含四层技能架构、文件治理与槽位级租约脱水、分层 TODO 计划管理、泛化团队选模、红蓝紫对抗编组、人机配合、方案质询、自动化覆盖清单、Windows 命令资源适配与测试进程回收、16个 Skill（1个总纲 + 15个子 Skill）、2 个 hooks 和 8 组规则 |
-| [gpt-bridge](./plugins/gpt-bridge/) | 5.1.1 | MCP Server：基于 `codex app-server` 的持续 GPT 子智能体、Swarm 写域隔离、后台切号热更新、配额耗尽断点续接、持久 `taskKey` 与 `thread/fork` 分叉桥接 |
+| [gpt-bridge](./plugins/gpt-bridge/) | 5.2.0 | 面向多种 MCP 客户端的持续 GPT 子智能体，支持工作区发现、独立工作树、后台切号、断点续接、持久 `taskKey` 与 `thread/fork` 分叉 |
 | [deepseek-harness-bridge](./plugins/deepseek-harness-bridge/) | 5.0.0 | Codex MCP：持续子智能体、持久约束与运行中通信 |
+
+**gpt-bridge 5.2.0**：新增八种客户端配置输出与 MCP 工作区发现。新任务可自动选择目录，续接与分叉保留已有工作区。加强文件和凭据目录检查，对检查点、命令与错误摘要脱敏，限制模型分页和每个智能体保留的历史记录。
 
 **gpt-bridge 5.1.1**：修复 OAuth 后台自刷新热更新循环、冷启动模型目录空列表及 `thread/fork`/`thread/resume` 继承边界问题。在 [agent-manager.js](./plugins/gpt-bridge/src/agent-manager.js) 中引入串行刷新事务（六点元信息采样、有界通知沉淀窗、单调工作代次与有界凭据血缘上限 32），吸收单次受控刷新尾随 `account/updated` 及每客户端代次单次 `codex 0.180.0` 启动路由通知（`reason: "workspaceRoutingReady"`）以避免冷启动与热重载循环，重复通知、非干净刷新（业务入口直接拒收并返回 `AUTH_RELOAD_DEFERRED`）、`reason: "unknown"` 及真实切号保持保守重载，对仅有 `config.toml` 的目录输出 `afp_cfg_` 前缀且拒绝畸形指纹误判；为冷重载空目录与瞬态错误新增按客户端代次共享的单飞短退避重试（默认 `[80, 160]` ms）并与 `gpt_doctor` 复用结果、避免建线返回后误弃远端线程；全四条 `fork`/`resume`/`followup` 路径对已知非退役父模型显式钉选以阻断 `~/.codex/config.toml` 退役默认模型静默回退（冷启动裸 `threadId` 保持省略并通过 `turn/start` 纠偏），补齐空白安全模型提取、省略参数时的本地推理档位优先与非法持久档位恢复、防原型键污染的 `forkAgent` 双向最严权限合并，并加固 `doctor()` 与全业务准备路径的 `shutdown()` 代次围栏、并发合流、单次关闭事件唤醒与退出后恢复；同步更新双技能文档与 [app-server-tools.js](./plugins/gpt-bridge/src/app-server-tools.js) 说明，并将默认测试扩展至 110 项离线确定性回归（含 `test/live-auth-reload-511.test.js` 44 项、app-server 30 项与 legacy 36 项，共 74 条 runner 测试）。离线验证采用本地替身 `app-server` 夹具，真实模型推理与宿主验收继续暂缓。
 
@@ -159,14 +161,17 @@ Development Workflow 工具集 —— AI 编程助手的开发方法、GPT 桥�
 
 ### gpt-bridge MCP 注册
 
-在实际安装或升级的执行窗口中，先从安装结果定位 gpt-bridge 目录，读取该目录的 `package.json`，确认版本与上方版本表一致。注册时使用同目录 `index.js` 的绝对路径；下方路径是占位示例，须替换为已核对的安装路径。不要用通配符匹配缓存版本，也不要假定不同宿主具有相同的缓存层级。
+在安装目录核对 `package.json` 版本后，运行以下命令生成配置。将输出合并到客户端的现有配置中，保留其他服务。已通过插件清单加载的服务无需重复注册。
 
 ```bash
-claude mcp add gpt-bridge -- node \
-  "/absolute/path/to/installed-gpt-bridge/index.js"
+node /path/to/gpt-bridge/index.js --mcp-config --client generic
+node /path/to/gpt-bridge/index.js --mcp-config --client vscode --default-cwd /path/to/project
+node /path/to/gpt-bridge/index.js --print-mcp-config --client codex
 ```
 
-升级已有服务时，通过宿主的 MCP 配置管理更新原有 `gpt-bridge` 注册项，确认其执行参数指向新目录。下一次启动后核对 MCP 初始化返回的 `serverInfo.version` 与安装包版本；旧进程不会因下载新包自动切换。此处说明恢复执行窗口后的步骤，当前真实安装、重注册与启动验证仍暂缓。
+`generic`、`claude`、`cursor`、`windsurf`、`gemini` 和 `antigravity` 输出 `mcpServers` JSON，`vscode` 输出 `servers` JSON，`codex` 输出 TOML。升级后重启服务，核对 MCP 初始化返回的 `serverInfo.version`。
+
+新任务未指定 `cwd` 时，依次使用命令行 `--cwd` 或 `--default-cwd`、环境变量 `GPT_BRIDGE_DEFAULT_CWD`、客户端提供的首个有效本地文件根目录、服务进程当前目录。先用 `gpt_doctor` 核对能力。单模块授权修改交给一个 `rw` 工作者，并行写入各用独立工作树，共享目录的并发审查用 `ro`。详见 [注册和非 MCP 调用说明](./plugins/gpt-bridge/README.md)。
 
 ### gpt-bridge 模型与权限
 

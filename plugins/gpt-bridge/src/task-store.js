@@ -441,14 +441,14 @@ function makeTaskStoreError(errorCode, message) {
 export function classifyTaskStoreError(err) {
   if (!err || typeof err !== 'object') return null;
   if (err.isTaskStoreError && (err.errorCode === 'TASK_STORE_CORRUPT' || err.errorCode === 'TASK_STORE_IO_ERROR')) {
-    return { errorCode: err.errorCode, error: err.message || String(err) };
+    return { errorCode: err.errorCode, error: redactSensitiveText(err.message || String(err)) };
   }
   const msg = typeof err.message === 'string' ? err.message : '';
   if (/Corrupt TaskStore/i.test(msg)) {
-    return { errorCode: 'TASK_STORE_CORRUPT', error: msg };
+    return { errorCode: 'TASK_STORE_CORRUPT', error: redactSensitiveText(msg) };
   }
   if (/TaskStore failed to (?:read|write|acquire lock|inspect lock|create state directory)|TaskStore lock timeout/i.test(msg)) {
-    return { errorCode: 'TASK_STORE_IO_ERROR', error: msg };
+    return { errorCode: 'TASK_STORE_IO_ERROR', error: redactSensitiveText(msg) };
   }
   return null;
 }
@@ -537,10 +537,16 @@ function sanitizeCheckpointEntry(entry, existing = null) {
   const rawSummary = pick('lastSummary', null);
   const rawPlan = pick('lastPlan', null);
   const savedAtRaw = has('checkpointSavedAt') ? sanitizeOptionalString(entry.checkpointSavedAt, 64) : null;
-  const promptTruncatedByStore = typeof rawPrompt === 'string' && rawPrompt.length > MAX_INTERRUPTED_PROMPT_CHARS;
+  const prompt = redactSensitiveText(rawPrompt);
+  const summary = redactSensitiveText(rawSummary);
+  const plan = redactSensitiveText(rawPlan);
+  const promptTruncatedByStore = typeof rawPrompt === 'string'
+    && Math.max(rawPrompt.length, prompt.length) > MAX_INTERRUPTED_PROMPT_CHARS;
+  const priorTruncation = has('interruptedPromptTruncated')
+    ? entry.interruptedPromptTruncated
+    : !has('interruptedPrompt') && existing?.interruptedPromptTruncated;
   const interruptedPromptTruncated = typeof rawPrompt === 'string'
-    ? Boolean(promptTruncatedByStore || (has('interruptedPromptTruncated') ? entry.interruptedPromptTruncated : pick('interruptedPromptTruncated', false)))
-    : false;
+    && Boolean(promptTruncatedByStore || priorTruncation);
 
   return {
     taskKey: sanitizeOptionalString(pick('taskKey', null), MAX_TASK_KEY_CHARS),
@@ -557,10 +563,10 @@ function sanitizeCheckpointEntry(entry, existing = null) {
     quotaExhausted: Boolean(pick('quotaExhausted', false)),
     quotaResetsAt: sanitizeOptionalString(pick('quotaResetsAt', null), 128),
     retryAfterSec: sanitizeFiniteNonNegativeNumber(pick('retryAfterSec', null)),
-    interruptedPrompt: typeof rawPrompt === 'string' ? truncateUtf16Safe(rawPrompt, MAX_INTERRUPTED_PROMPT_CHARS) : null,
+    interruptedPrompt: typeof prompt === 'string' ? truncateUtf16Safe(prompt, MAX_INTERRUPTED_PROMPT_CHARS) : null,
     interruptedPromptTruncated,
-    lastSummary: typeof rawSummary === 'string' ? truncateUtf16Safe(rawSummary, MAX_LAST_SUMMARY_CHARS) : null,
-    lastPlan: typeof rawPlan === 'string' ? truncateUtf16Safe(rawPlan, MAX_LAST_PLAN_CHARS) : null,
+    lastSummary: typeof summary === 'string' ? truncateUtf16Safe(summary, MAX_LAST_SUMMARY_CHARS) : null,
+    lastPlan: typeof plan === 'string' ? truncateUtf16Safe(plan, MAX_LAST_PLAN_CHARS) : null,
     lastFileChanges: sanitizeFileChanges(pick('lastFileChanges', [])),
     completedTurnCount: sanitizeNonNegativeInt(pick('completedTurnCount', 0)),
     checkpointSavedAt: savedAtRaw || new Date().toISOString(),

@@ -1,6 +1,34 @@
-# gpt-bridge (`5.1.1`)
+# gpt-bridge (`5.2.0`)
 
-Persistent **Codex `app-server`** subagent bridge for **Antigravity**, **Claude Code**, and **Codex**, with **Swarm** write-domain isolation, background account-switch hot reload, quota-exhaustion checkpoint continuation, durable disk threads, `taskKey` continuity, and `thread/fork` cache-sharing branches.
+Use persistent GPT subagents from any compatible stdio MCP client. Codex `app-server` maintains the threads. The bridge manages task keys, branch isolation, account changes and checkpoint recovery.
+
+## What `5.2.0` adds
+
+- Generate client configurations, discover MCP workspace roots and keep saved directories on resume and fork.
+- Check canonical paths for attachments and outputs, including links and custom `CODEX_HOME` directories. Mask sensitive text in checkpoints, command previews and errors. Full answer text and user-requested output files can still contain private data.
+- Bound discovery to 20 pages and 1,000 models. Incomplete catalogs are discarded. Each agent retains up to 50 turns, each with the latest 200 commands and 500 file changes. Use `gpt_result.nextOffset` to page through longer answers.
+
+## Connect a client
+
+Run these commands in the installed plugin directory. Merge the generated entry into the client's configuration and restart the server. Check the reported `serverInfo.version` against `package.json`.
+
+```sh
+node index.js --mcp-config --client generic
+npm run --silent mcp:config '--' --client vscode --default-cwd /path/to/project
+node index.js --print-mcp-config --client codex
+```
+
+The default `generic` profile and `claude`, `cursor`, `windsurf`, `gemini` and `antigravity` emit `mcpServers` JSON. VS Code uses `servers` with `type: "stdio"`. Codex uses TOML. The generator uses absolute executable and script paths and prints no environment values.
+
+For plugin discovery, [mcp.json](./mcp.json) uses `${PLUGIN_ROOT}`, [mcp_config.json](./mcp_config.json) uses `${PLUGIN_DIR}` and [.mcp.json](./.mcp.json) retains `${CLAUDE_PLUGIN_ROOT}`. Use one registration per client. The compatibility manifest lists environment names and timeout hints. Support for these settings depends on the client.
+
+For new work, pass an explicit `cwd` or configure `--cwd` / `--default-cwd` (space or `=` syntax). Otherwise the bridge checks `GPT_BRIDGE_DEFAULT_CWD`, the first valid `file://` directory in `roots/list`, then its process directory. Root changes invalidate the cached selection. Omit `cwd` on app-server resume or fork to inherit the thread workspace. Legacy `gpt` resume has no saved directory metadata and uses the process directory unless you pass `cwd`. Explicit invalid directories fail validation.
+
+## Choose a workspace
+
+Run `gpt_doctor` to confirm the available model, effort and capabilities. Give one authorized single-module change to one `mode: "rw"` agent for diagnosis, edits and tests. Give parallel writers disjoint worktrees. Concurrent read-only reviews can share a directory with `mode: "ro"`. Windows read-only sandboxes may deny fixture creation in `%TEMP%` with `EPERM`. Use a writable workspace for authorized tests.
+
+Without MCP, see the [GptAgentManager ESM example](./skills/gpt-swarm-worker/SKILL.md#direct-nodejs-use-without-mcp).
 
 ## What `5.1.1` Fixes
 

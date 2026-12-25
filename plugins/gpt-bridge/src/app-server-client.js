@@ -1,8 +1,43 @@
 import fs from 'node:fs';
+import { createInterface } from 'node:readline';
+import { redactSensitiveText } from './task-store.js';
 import { resolveAppServerInvocation, spawnCodexProcess, terminateChildTree } from './codex-binary.js';
 
 const DEFAULT_RPC_TIMEOUT_MS = 30_000;
+const MAX_MODEL_LIST_PAGES = 20;
+const MAX_MODELS_TOTAL = 1000;
 const PKG_VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
+
+// Keep transport metadata available to the manager's classifiers without
+// exposing the original message or RPC data on thrown/logged Error objects.
+const rpcFailures = new WeakMap();
+export function rpcFailureForClassification(err) {
+  return rpcFailures.get(err) ?? err;
+}
+
+// Keep independent multiline state for stderr and malformed stdout.
+function diagnosticWriter(tail, prefix = '') {
+  let privateKey = false;
+  let previous = '';
+  return line => {
+    if (!line.trim()) return;
+    if (/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(line)) {
+      privateKey = true;
+      tail.push(prefix + '[REDACTED_PRIVATE_KEY]');
+    }
+    if (privateKey) {
+      if (/-----END [A-Z0-9 ]*PRIVATE KEY-----/.test(line)) privateKey = false;
+      previous = '';
+    } else {
+      // A quoted JSON value may follow a field name on a separate line.
+      const safe = redactSensitiveText(previous + '\n' + line);
+      const masked = safe.slice(safe.lastIndexOf('\n') + 1);
+      previous = /[:=]\s*$/.test(masked) ? masked.slice(-2048) : '';
+      tail.push(prefix + (prefix ? masked.slice(0, 200) : masked.slice(-2048)));
+    }
+    if (tail.length > 50) tail.shift();
+  };
+}
 
 /**
  * Bidirectional JSON-RPC 2.0 client over stdio for `codex app-server --listen stdio://`.
@@ -35,6 +70,7 @@ export class AppServerClient {
     this.pending = new Map();
     this.stdoutBuffer = '';
     this.stderrLines = [];
+    this.recordInvalidStdout = diagnosticWriter(this.stderrLines, '[non-json stdout] ');
     this.notificationHandlers = new Set();
     this.serverRequestHandler = null;
     this.exitHandlers = new Set();
@@ -91,6 +127,7 @@ export class AppServerClient {
     this.initializeResult = null;
     this.stdoutBuffer = '';
     this.stderrLines = [];
+    this.recordInvalidStdout = diagnosticWriter(this.stderrLines, '[non-json stdout] ');
     this.invocation = resolveAppServerInvocation(this.env);
 
     const child = this.spawnFn(this.invocation, {
@@ -101,23 +138,18 @@ export class AppServerClient {
 
     const spawnFailure = new Promise((_, reject) => {
       child.once('error', (err) => {
-        reject(new Error(`Failed to spawn codex app-server (${this.invocation.command}): ${err.message}`));
+        reject(new Error(redactSensitiveText(`Failed to spawn codex app-server (${this.invocation.command}): ${err.message}`)));
       });
     });
 
     child.stdout?.setEncoding('utf8');
     child.stdout?.on('data', (chunk) => this._handleStdoutChunk(chunk));
 
-    child.stderr?.setEncoding('utf8');
-    child.stderr?.on('data', (chunk) => {
-      for (const line of String(chunk).split(/\r?\n/)) {
-        if (!line.trim()) continue;
-        this.stderrLines.push(line);
-        if (this.stderrLines.length > 50) {
-          this.stderrLines.shift();
-        }
-      }
-    });
+    if (child.stderr) {
+      // A credential can span multiple stream chunks.
+      const lines = createInterface({ input: child.stderr, crlfDelay: Infinity });
+      lines.on('line', diagnosticWriter(this.stderrLines));
+    }
 
     child.once('exit', (code, signal) => {
       const reason = `codex app-server exited (code=${code}, signal=${signal})`;
@@ -170,10 +202,7 @@ export class AppServerClient {
       try {
         msg = JSON.parse(rawLine);
       } catch {
-        this.stderrLines.push(`[non-json stdout] ${rawLine.slice(0, 200)}`);
-        if (this.stderrLines.length > 50) {
-          this.stderrLines.shift();
-        }
+        this.recordInvalidStdout(rawLine);
         continue;
       }
 
@@ -188,9 +217,10 @@ export class AppServerClient {
       clearTimeout(entry.timer);
       this.pending.delete(msg.id);
       if (msg.error) {
-        const err = new Error(msg.error.message || `JSON-RPC error ${msg.error.code}`);
+        const message = String(msg.error.message || `JSON-RPC error ${msg.error.code}`);
+        const err = new Error(redactSensitiveText(message));
         err.rpcCode = msg.error.code;
-        err.rpcData = msg.error.data;
+        rpcFailures.set(err, { message, rpcCode: err.rpcCode, rpcData: msg.error.data });
         entry.reject(err);
       } else {
         entry.resolve(msg.result);
@@ -299,7 +329,7 @@ export class AppServerClient {
 
   respondError(id, code, message, data) {
     if (!this.isRunning()) return false;
-    const error = data === undefined ? { code, message } : { code, message, data };
+    const error = { code, message: redactSensitiveText(message), ...(data === undefined ? {} : { data }) };
     this._writeJson({ jsonrpc: '2.0', id, error });
     return true;
   }
@@ -321,19 +351,21 @@ export class AppServerClient {
    */
   async listModels({ includeHidden = false, limit = 100 } = {}) {
     const models = [];
+    const seen = new Set();
     let cursor = null;
-    do {
-      const res = await this.request('model/list', {
-        includeHidden,
-        limit,
-        cursor,
-      });
-      if (Array.isArray(res?.data)) {
-        models.push(...res.data);
-      }
-      cursor = res?.nextCursor || null;
-    } while (cursor);
-    return models;
+    for (let page = 0; page < MAX_MODEL_LIST_PAGES; page++) {
+      const res = await this.request('model/list', { includeHidden, limit, cursor });
+      // Only return a complete catalog. A partial result would poison discovery's cache.
+      if (!Array.isArray(res?.data)) throw new Error('Invalid model/list page');
+      if (models.length + res.data.length > MAX_MODELS_TOTAL) throw new Error('Model list exceeded total limit');
+      models.push(...res.data);
+      cursor = res.nextCursor;
+      if (cursor == null) return models;
+      if (typeof cursor !== 'string' || !cursor || seen.has(cursor)) throw new Error('Invalid or repeated model/list cursor');
+      if (models.length === MAX_MODELS_TOTAL) throw new Error('Model list exceeded total limit');
+      seen.add(cursor);
+    }
+    throw new Error('Model list exceeded page limit');
   }
 
   async startThread({

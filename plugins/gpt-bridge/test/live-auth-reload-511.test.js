@@ -292,7 +292,8 @@ class Wire {
         const turn = { id: 'turn_' + this.calls('turn/start').length, status: 'inProgress' };
         this.turns.set(thread.id, { child, turn });
         respond({ turn });
-        return this.notify('turn/started', { threadId: thread.id, turn }, child);
+        if (!req.omitTurnStarted) return this.notify('turn/started', { threadId: thread.id, turn }, child);
+        return;
       }
       case 'turn/steer':
         return respond({ turnId: params.expectedTurnId });
@@ -1020,6 +1021,146 @@ test('T31: the second discovery follows nextCursor and combines both pages witho
     assert.deepEqual(wire.lists.map(req => req.params.cursor), [null, null, 'p2']);
     catalog(doc);
   }, FAST));
+
+test('5.2 resume and followup replies bound turns even without turn/started notifications', () =>
+  fixture(async ({ manager, wire, spawn }) => {
+    const taskKey = 'bounded-turns';
+    const omit = req => { req.omitTurnStarted = true; };
+    wire.next('turn/start', omit);
+    const { agentId } = await finish(manager, wire, spawn({ taskKey }));
+    for (let n = 2; n <= 52; n++) {
+      wire.next('turn/start', omit);
+      const operation = n === 52
+        ? spawn({ taskKey, prompt: 'resume' })
+        : manager.followupAgent({ agentId, prompt: 'next' });
+      const active = ok(await operation);
+      const turns = manager.agents.get(agentId).turns;
+      assert.equal(active.agentId, agentId);
+      assert.equal(turns.size, Math.min(n, 50));
+      assert.ok(turns.has(active.turnId));
+      await finish(manager, wire, active);
+    }
+    const turns = manager.agents.get(agentId).turns;
+    assert.equal(turns.keys().next().value, 'turn_3');
+  }));
+
+test('5.2 incomplete model catalogs cannot be reused on the next discovery', async () => {
+  for (const invalid of [() => page([ASTRA], 'repeated'), (_, n) => page([ASTRA], String(n)),
+    () => page(Array(1001).fill(ASTRA))]) {
+    await fixture(async ({ manager, wire }) => {
+      wire.list = invalid;
+      catalog(await manager.doctor(), []);
+      wire.list = () => page();
+      catalog(await manager.doctor());
+    }, FAST);
+  }
+});
+
+test('5.2 a pending MCP root lookup reserves the task key and never displaces persisted cwd', () =>
+  fixture(async ({ manager, wire, spawn, cwd, env }) => {
+    const entered = Promise.withResolvers();
+    const released = Promise.withResolvers();
+    manager.resolveDefaultCwd = () => {
+      entered.resolve();
+      return released.promise;
+    };
+    const taskKey = 'pending-root';
+    const initial = spawn({ taskKey, cwd: undefined });
+    await entered.promise;
+    try {
+      fails(await spawn({ taskKey }), 'TASK_BUSY');
+      assert.equal(wire.calls('thread/start').length, 0);
+    } finally {
+      released.resolve(cwd);
+    }
+    const agent = await finish(manager, wire, initial);
+    manager.resolveDefaultCwd = () => assert.fail('existing thread must not query roots');
+    const resumed = await finish(manager, wire, manager.followupAgent({ taskKey, prompt: 'continue' }));
+    assert.equal(resumed.threadId, agent.threadId);
+    fails(await manager.followupAgent({ taskKey, cwd: null, prompt: 'invalid' }), 'INVALID_CWD');
+    fails(await manager.forkAgent({ sourceTaskKey: taskKey, cwd: null }), 'INVALID_CWD');
+    fails(await spawn({ taskKey, cwd: null }), 'INVALID_CWD');
+    const other = new GptAgentManager({ env: { ...env, GPT_BRIDGE_DEFAULT_CWD: env.CODEX_HOME } });
+    try {
+      fails(await other.spawnAgent({ prompt: 'new' }), 'FORBIDDEN_CWD');
+    } finally {
+      await other.shutdown();
+    }
+  }));
+
+test('5.2 raw RPC errors classify before masking without exposing message or data', () =>
+  fixture(async ({ manager, wire, spawn }) => {
+    const failure = req => {
+      req.error = { ...fault('password=UsageLimitExceeded'), data: { retry_after_sec: 0, message: 'password=' + TOKEN_MARKER } };
+    };
+    await manager.doctor();
+    wire.next('thread/start', failure);
+    await assert.rejects(manager.client.startThread({}), err => {
+      assert.match(err.message, /REDACTED/);
+      assert.ok(!JSON.stringify(err).includes(TOKEN_MARKER));
+      return true;
+    });
+    wire.next('turn/start', failure);
+    const result = await spawn();
+    fails(result, 'QUOTA_EXHAUSTED');
+    assert.match(result.error, /REDACTED/);
+    assert.equal(result.retryAfterSec, 0);
+  }));
+
+test('5.2 start failures, rollover and split diagnostic lines are masked at manager boundaries', () =>
+  fixture(async ({ manager, wire, spawn, store }) => {
+    const secret = 'private-test-value';
+    const failure = req => { req.error = fault('backend password=' + secret); };
+    wire.next('thread/start', failure);
+    const start = await spawn();
+    fails(start, 'THREAD_START_FAILED');
+    assert.match(start.error, /REDACTED/);
+    wire.current.stderr.write('password=priv');
+    wire.current.stderr.write('ate-test-value\n"password":\n  "' + secret + '"\n');
+    wire.current.stderr.write('-----BEGIN PRIVATE KEY-----\n' + secret + '\n-----END PRIVATE KEY-----\n');
+    wire.current.stdout.write('-----BEGIN PRIVATE KEY-----\n' + secret + '\n');
+    wire.current.stderr.write('independent stream\n');
+    wire.current.stdout.write('-----END PRIVATE KEY-----\n');
+    const tail = manager.client.getDiagnostics().stderrTail.join('\n');
+    assert.match(tail, /independent stream/);
+    assert.match(tail, /non-json stdout.*REDACTED_PRIVATE_KEY/);
+    assert.match(tail, /REDACTED_PRIVATE_KEY/);
+    assert.ok(!tail.includes(secret));
+    const taskKey = 'masked-start';
+    const parent = await finish(manager, wire, spawn({ taskKey }));
+    wire.next('turn/start', failure);
+    const prompt = 'a'.repeat(15928) + '\n-----BEGIN PRIVATE KEY-----\n' + secret.repeat(10) + '\n-----END PRIVATE KEY-----';
+    const turn = await manager.followupAgent({ agentId: parent.agentId, prompt });
+    fails(turn, 'TURN_START_FAILED');
+    assert.match(turn.error, /REDACTED/);
+    assert.ok(promptOf(wire.calls('turn/start').at(-1)).includes(secret));
+    const saved = store.getCheckpointByThreadId(parent.threadId);
+    assert.equal(saved.interruptedPromptTruncated, true);
+    assert.ok(!saved.interruptedPrompt.includes(secret));
+    wire.writeAuth('B');
+    wire.next('thread/start', failure);
+    const rolled = await spawn({ taskKey });
+    fails(rolled, 'ROLLOVER_FAILED');
+    assert.match(rolled.error, /REDACTED/);
+    assert.ok(!JSON.stringify(rolled).includes(secret));
+  }));
+
+test('5.2 followup rollover rejection preserves the agent identity and reports a failed state', () =>
+  fixture(async ({ manager, spawn, wire }) => {
+    const taskKey = 'rejected-followup';
+    const { agentId, threadId } = await finish(manager, wire, spawn({ taskKey }));
+    wire.writeAuth('B');
+    wire.next('thread/start', req => { req.error = fault('password=' + TOKEN_MARKER); });
+    const result = await manager.followupAgent({ agentId, prompt: 'Continue' });
+    fails(result, 'ROLLOVER_FAILED');
+    assert.equal(result.agentId, agentId);
+    assert.equal(result.threadId, threadId);
+    assert.equal(result.taskKey, taskKey);
+    const current = manager.getResult({ agentId });
+    assert.equal(current.state, 'failed');
+    assert.match(current.structured.error, /REDACTED/);
+    assert.ok(!JSON.stringify(result).includes(TOKEN_MARKER));
+  }));
 
 // Force-drain ordering, continuation and thread-level model synchronization.
 test('T32: active work defers diagnosis and rejects explicit reloads on spawn, fork and follow-up', () =>

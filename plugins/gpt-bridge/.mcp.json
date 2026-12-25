@@ -2,7 +2,33 @@
   "mcpServers": {
     "gpt-bridge": {
       "command": "node",
-      "args": ["${CLAUDE_PLUGIN_ROOT}/index.js"]
+      "args": ["${CLAUDE_PLUGIN_ROOT}/index.js"],
+      "env_vars": [
+        "CODEX_PATH",
+        "CODEX_HOME",
+        "GPT_BRIDGE_STATE_DIR",
+        "GPT_BRIDGE_DEFAULT_CWD",
+        "GPT_BRIDGE_MAX_MODEL",
+        "GPT_BRIDGE_BALANCED_MODEL",
+        "GPT_BRIDGE_FAST_MODEL",
+        "GPT_BRIDGE_ALLOW_RETIRED",
+        "OPENAI_API_KEY",
+        "PATH",
+        "HOME",
+        "USERPROFILE",
+        "SYSTEMROOT",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "TEMP",
+        "TMP",
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "NO_PROXY",
+        "NODE_EXTRA_CA_CERTS",
+        "SSL_CERT_FILE"
+      ],
+      "startup_timeout_sec": 30,
+      "tool_timeout_sec": 300
     }
   }
 }

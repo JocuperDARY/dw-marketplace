@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
-import { AppServerClient } from './app-server-client.js';
+import { AppServerClient, rpcFailureForClassification } from './app-server-client.js';
 import { resolveAppServerInvocation } from './codex-binary.js';
 import {
   SANDBOX_BY_MODE,
@@ -36,6 +36,9 @@ const ACTIVE_AGENT_STATES = new Set(['running', 'waiting_input']);
 const TERMINAL_TURN_STATES = new Set(['completed', 'interrupted', 'failed', 'waiting_input', 'closed']);
 const DEFAULT_MAX_FILE_BYTES = 128 * 1024;
 const DEFAULT_MAX_EVENTS = 500;
+const MAX_TURNS_PER_AGENT = 50;
+const MAX_COMMANDS_PER_TURN = 200;
+const MAX_FILE_CHANGES_PER_TURN = 500;
 const DEFAULT_MAX_RETAINED_CLOSED = 20;
 const DEFAULT_FORCE_RELOAD_DRAIN_TIMEOUT_MS = 5000;
 const MAX_ROLLOVER_PACKET_CHARS = 24000;
@@ -256,33 +259,32 @@ function combinePreservedPromptWithMeta(
   resumedFromCheckpoint = false,
   maxChars = MAX_INTERRUPTED_PROMPT_CHARS,
 ) {
-  const prev = typeof existingInterruptedPrompt === 'string' && existingInterruptedPrompt.trim()
-    ? existingInterruptedPrompt.trim()
-    : null;
-  const next = typeof newPrompt === 'string' && newPrompt.trim()
-    ? newPrompt.trim()
-    : null;
+  // This copy is for recovery only. Redact complete values while delimiters are still intact.
+  const prev = redactSensitiveText(existingInterruptedPrompt)?.trim() || null;
+  const next = redactSensitiveText(newPrompt)?.trim() || null;
+  const original = next ? newPrompt : existingInterruptedPrompt;
+  const originalLength = typeof original === 'string' ? original.trim().length : 0;
   if (prev && next && !resumedFromCheckpoint) {
     const suffix = `\n\n[Additional instruction]\n${next}`;
     if (prev === next || prev.endsWith(suffix)) {
-      const tailTruncated = prev.length > maxChars;
+      const tailTruncated = Math.max(originalLength, prev.length) > maxChars;
       return { text: tailTruncated ? truncateUtf16Safe(prev, maxChars) : prev, tailTruncated };
     }
     if (prev.length + suffix.length <= maxChars) {
-      return { text: `${prev}${suffix}`, tailTruncated: false };
+      return { text: `${prev}${suffix}`, tailTruncated: originalLength > maxChars };
     }
     // W3-G11: reserve suffix budget for the latest additional instruction first; trim historical prefix `prev`.
     if (suffix.length >= maxChars) {
-      const tailTruncated = next.length > maxChars;
+      const tailTruncated = Math.max(originalLength, next.length) > maxChars;
       return { text: tailTruncated ? truncateUtf16Safe(next, maxChars) : next, tailTruncated };
     }
     const availableForPrev = maxChars - suffix.length;
     const trimmedPrev = truncateUtf16Safe(prev, availableForPrev);
-    return { text: trimmedPrev ? `${trimmedPrev}${suffix}` : next, tailTruncated: false };
+    return { text: trimmedPrev ? `${trimmedPrev}${suffix}` : next, tailTruncated: originalLength > maxChars };
   }
   const chosen = next || prev || null;
   if (!chosen) return { text: null, tailTruncated: false };
-  const tailTruncated = chosen.length > maxChars;
+  const tailTruncated = Math.max(originalLength, chosen.length) > maxChars;
   return { text: tailTruncated ? truncateUtf16Safe(chosen, maxChars) : chosen, tailTruncated };
 }
 
@@ -412,7 +414,7 @@ export function classifyQuotaOrAuthError(errOrMessage, extra = null) {
     }
   };
 
-  collect(errOrMessage);
+  collect(rpcFailureForClassification(errOrMessage));
   collect(extra);
 
   const combinedText = textParts.join(' | ');
@@ -486,11 +488,13 @@ export function classifyQuotaOrAuthError(errOrMessage, extra = null) {
     authRequired: errorCode === 'AUTH_REQUIRED',
     quotaResetsAt,
     retryAfterSec,
-    message: textParts[0] || '',
+    message: redactSensitiveText(textParts[0] || ''),
   };
 }
 
-function isCrossAccountOrThreadUnavailableError(err) {
+// Exclude transient transport failures and quota exhaustion before considering rollover.
+function isRolloverEligibleFailure(err) {
+  err = rpcFailureForClassification(err);
   if (!err) return false;
   const classified = classifyQuotaOrAuthError(err);
   if (classified.quotaExhausted) return false;
@@ -499,21 +503,6 @@ function isCrossAccountOrThreadUnavailableError(err) {
     : `${err.message || ''} ${err.rpcData?.message || ''}`;
   if (TRANSIENT_OR_TIMEOUT_REGEX.test(text)) return false;
   return CROSS_ACCOUNT_OR_THREAD_UNAVAILABLE_REGEX.test(text);
-}
-
-/**
- * Determine strictly whether an RPC failure is eligible for cross-account rollover.
- * Never triggers rollover on RPC timeouts, transient transport drops, or fresh quota exhaustion.
- */
-function isRolloverEligibleFailure(err) {
-  if (!err) return false;
-  const classified = classifyQuotaOrAuthError(err);
-  if (classified.quotaExhausted) return false;
-  const text = typeof err === 'string'
-    ? err
-    : `${err.message || ''} ${err.rpcData?.message || ''}`;
-  if (TRANSIENT_OR_TIMEOUT_REGEX.test(text)) return false;
-  return isCrossAccountOrThreadUnavailableError(err);
 }
 
 function isQuotaOrAuthBlockedRecord(record) {
@@ -753,12 +742,12 @@ function projectCheckpointMetadata(cp, options = {}) {
   };
 }
 
-function buildContextUserInput({ prompt, cwd, files = [], images = [], maxFileBytes = DEFAULT_MAX_FILE_BYTES }) {
+function buildContextUserInput({ prompt, cwd, env, files = [], images = [], maxFileBytes = DEFAULT_MAX_FILE_BYTES }) {
   const sections = [];
   if (Array.isArray(files) && files.length > 0) {
     const blocks = [];
     for (const rawFile of files) {
-      const { normalized, fullPath } = resolveProjectFilePath(cwd, rawFile);
+      const { normalized, fullPath } = resolveProjectFilePath(cwd, rawFile, env);
       const stat = fs.statSync(fullPath);
       if (stat.size > maxFileBytes) {
         throw new Error(`File "${normalized}" is ${stat.size} bytes (exceeds ${maxFileBytes} byte limit). Let GPT inspect large files selectively via workspace tools instead.`);
@@ -778,7 +767,7 @@ function buildContextUserInput({ prompt, cwd, files = [], images = [], maxFileBy
 
   if (Array.isArray(images)) {
     for (const rawImg of images) {
-      const { fullPath } = resolveScopedPath(cwd, rawImg, { allowCreate: false, label: 'image' });
+      const { fullPath } = resolveScopedPath(cwd, rawImg, { allowCreate: false, label: 'image' }, env);
       inputs.push({ type: 'localImage', path: fullPath });
     }
   }
@@ -786,24 +775,32 @@ function buildContextUserInput({ prompt, cwd, files = [], images = [], maxFileBy
   return inputs;
 }
 
-function sliceUtf16Safe(text, offset = 0, limit = 16000) {
-  const safeOffset = Math.max(0, Math.min(text.length, Math.trunc(offset)));
-  const safeLimit = Math.max(1, Math.min(64000, Math.trunc(limit)));
-  let end = Math.min(text.length, safeOffset + safeLimit);
-
-  // Avoid splitting a UTF-16 surrogate pair at start or end of slice.
-  let start = safeOffset;
-  if (start > 0 && start < text.length) {
-    const code = text.charCodeAt(start);
-    if (code >= 0xdc00 && code <= 0xdfff) {
-      start += 1;
-    }
+function retainTurn(agent, turnId, turn) {
+  agent.turns.set(turnId, turn);
+  for (const id of agent.turns.keys()) {
+    if (agent.turns.size <= MAX_TURNS_PER_AGENT) break;
+    if (id !== turnId && id !== agent.activeTurnId && id !== agent.lastTurnId) agent.turns.delete(id);
   }
-  if (end < text.length && end > start) {
-    const prevCode = text.charCodeAt(end - 1);
-    if (prevCode >= 0xd800 && prevCode <= 0xdbff) {
-      end -= 1;
-    }
+}
+
+function appendBounded(records, incoming, limit) {
+  records.push(...incoming);
+  if (records.length > limit) records.splice(0, records.length - limit);
+}
+
+function safeError(err) {
+  return redactSensitiveText(err?.message || String(err));
+}
+
+function sliceUtf16Safe(text, offset, limit) {
+  let start = Number.isFinite(offset) ? Math.max(0, Math.min(text.length, Math.trunc(offset))) : 0;
+  const size = Number.isFinite(limit) ? Math.max(1, Math.min(64000, Math.trunc(limit))) : 16000;
+  if (start > 0 && /[\uDC00-\uDFFF]/.test(text.charAt(start))) start++;
+  let end = Math.min(text.length, start + size);
+  if (end < text.length && /[\uD800-\uDBFF]/.test(text.charAt(end - 1))
+      && /[\uDC00-\uDFFF]/.test(text.charAt(end))) {
+    // A one-unit page must still return the first complete code point.
+    end += end === start + 1 ? 1 : -1;
   }
 
   return {
@@ -838,6 +835,7 @@ function formatUserInputAnswers(questions, explicitAnswers, fallbackPrompt) {
 }
 
 function isTransientCatalogError(err) {
+  err = rpcFailureForClassification(err);
   const code = err?.rpcCode ?? err?.code;
   const text = [code, err?.message ?? err].join(' ');
   if (Number(code) === -32601 || Number(code) === -32602
@@ -867,6 +865,7 @@ export class GptAgentManager extends EventEmitter {
   /**
    * @param {{
    *   env?: NodeJS.ProcessEnv,
+   *   resolveDefaultCwd?: () => string | Promise<string>,
    *   clientFactory?: () => AppServerClient,
    *   taskStore?: TaskStore,
    *   maxEventsPerAgent?: number,
@@ -898,6 +897,7 @@ export class GptAgentManager extends EventEmitter {
     this.refreshSettlementWindowMs = refreshSettlementWindowMs;
     this.nowMs = nowMs;
     this.env = options.env || process.env;
+    this.resolveDefaultCwd = options.resolveDefaultCwd ?? (() => this.env.GPT_BRIDGE_DEFAULT_CWD ?? process.cwd());
     this.clientFactory = options.clientFactory || (() => new AppServerClient({ env: this.env }));
     this.maxEventsPerAgent = options.maxEventsPerAgent || DEFAULT_MAX_EVENTS;
     this.maxRetainedClosed = options.maxRetainedClosed || DEFAULT_MAX_RETAINED_CLOSED;
@@ -1095,14 +1095,14 @@ export class GptAgentManager extends EventEmitter {
       return { ok: true, saved: true, skipped: false, errorCode: null, error: null };
     } catch (err) {
       if (err?.isTaskBindingConflict || err?.errorCode === 'TASK_THREAD_MISMATCH') {
-        const error = err?.message || String(err);
+        const error = safeError(err);
         agent.lastTaskBindingError = error;
         this._recordEvent(agent, 'task_binding_persist_failed', error, { errorCode: 'TASK_THREAD_MISMATCH' });
         return { ok: false, saved: false, skipped: false, errorCode: 'TASK_THREAD_MISMATCH', error };
       }
       const tsErr = classifyTaskStoreError(err);
       const errorCode = tsErr?.errorCode || 'TASK_STORE_IO_ERROR';
-      const error = tsErr?.error || err?.message || String(err);
+      const error = tsErr?.error || safeError(err);
       agent.lastTaskBindingError = error;
       this._recordEvent(agent, 'task_binding_persist_failed', error, { errorCode });
       return { ok: false, saved: false, skipped: false, errorCode, error };
@@ -1182,7 +1182,7 @@ export class GptAgentManager extends EventEmitter {
     } catch (err) {
       const tsErr = classifyTaskStoreError(err);
       const errCode = tsErr?.errorCode || 'TASK_STORE_IO_ERROR';
-      const errMsg = tsErr?.error || err?.message || String(err);
+      const errMsg = tsErr?.error || safeError(err);
       agent.checkpointSavedAt = null;
       agent.checkpointThreadId = null;
       agent.lastCheckpointError = errMsg;
@@ -1622,7 +1622,7 @@ export class GptAgentManager extends EventEmitter {
       try {
         await oldClient.close();
       } catch (err) {
-        previousClientCloseError = err?.message || String(err);
+        previousClientCloseError = safeError(err);
       }
     }
     if (isStopped()) {
@@ -1809,8 +1809,8 @@ export class GptAgentManager extends EventEmitter {
       turnId: agent.activeTurnId || agent.lastTurnId || null,
       type,
       ts: nowIso(),
-      summary,
-      ...(data ? { data } : {}),
+      summary: typeof summary === 'string' ? redactSensitiveText(summary) : summary,
+      ...(data != null ? { data } : {}),
     };
     agent.events.push(entry);
     if (agent.events.length > this.maxEventsPerAgent) {
@@ -1830,7 +1830,7 @@ export class GptAgentManager extends EventEmitter {
     for (const agent of this.agents.values()) {
       if (ACTIVE_AGENT_STATES.has(agent.state)) {
         agent.state = 'failed';
-        agent.lastError = reason;
+        agent.lastError = redactSensitiveText(reason);
         agent.lastErrorCode = agent.lastErrorCode || 'APP_SERVER_EXITED';
         agent.pendingUserInput = null;
         this._saveAgentCheckpoint(agent, { state: 'failed' });
@@ -1918,7 +1918,7 @@ export class GptAgentManager extends EventEmitter {
         agent.quotaResetsAt = null;
         agent.retryAfterSec = null;
         if (turnId && !agent.turns.has(turnId)) {
-          agent.turns.set(turnId, {
+          retainTurn(agent, turnId, {
             turnId,
             status: 'inProgress',
             text: '',
@@ -1954,30 +1954,32 @@ export class GptAgentManager extends EventEmitter {
           if (turn) {
             turn.text = turn.text ? `${turn.text}\n\n${item.text}` : item.text;
           }
-          agent.lastMessagePreview = item.text.slice(-500);
-          agent.lastSummary = (turn?.text || item.text).slice(-4000);
-          this._recordEvent(agent, 'agent_message', item.text.slice(0, 240));
+          const preview = redactSensitiveText(item.text);
+          agent.lastMessagePreview = preview.slice(-500);
+          agent.lastSummary = redactSensitiveText(turn?.text || item.text).slice(-4000);
+          this._recordEvent(agent, 'agent_message', preview.slice(0, 240));
         } else if (item.type === 'plan' && typeof item.text === 'string') {
-          if (turn) turn.plan = item.text;
-          agent.lastPlan = item.text.slice(0, 2000);
-          this._recordEvent(agent, 'plan_updated', item.text.slice(0, 240));
+          const plan = redactSensitiveText(item.text);
+          if (turn) turn.plan = plan;
+          agent.lastPlan = plan.slice(0, 2000);
+          this._recordEvent(agent, 'plan_updated', plan.slice(0, 240));
         } else if (item.type === 'commandExecution') {
           const cmdRecord = {
-            command: item.command,
+            command: redactSensitiveText(item.command),
             cwd: item.cwd,
             status: item.status,
             exitCode: item.exitCode ?? null,
             durationMs: item.durationMs ?? null,
-            outputTail: typeof item.aggregatedOutput === 'string' ? item.aggregatedOutput.slice(-600) : '',
+            outputTail: typeof item.aggregatedOutput === 'string' ? redactSensitiveText(item.aggregatedOutput).slice(-600) : '',
           };
-          if (turn) turn.commands.push(cmdRecord);
-          this._recordEvent(agent, 'command_executed', `${item.command} (exit=${item.exitCode ?? '?'})`, cmdRecord);
+          if (turn) appendBounded(turn.commands, [cmdRecord], MAX_COMMANDS_PER_TURN);
+          this._recordEvent(agent, 'command_executed', `${cmdRecord.command} (exit=${item.exitCode ?? '?'})`, cmdRecord);
         } else if (item.type === 'fileChange') {
-          const changes = Array.isArray(item.changes) ? item.changes.map((c) => ({
+          const changes = Array.isArray(item.changes) ? item.changes.slice(-MAX_FILE_CHANGES_PER_TURN).map((c) => ({
             path: c.path,
             kind: c.kind,
           })) : [];
-          if (turn) turn.fileChanges.push(...changes);
+          if (turn) appendBounded(turn.fileChanges, changes, MAX_FILE_CHANGES_PER_TURN);
           agent.cumulativeFileChanges = mergeFileChanges(agent.cumulativeFileChanges, changes);
           this._recordEvent(agent, 'file_changed', `${changes.length} file change(s) (${item.status})`, { changes, status: item.status });
         }
@@ -1988,10 +1990,11 @@ export class GptAgentManager extends EventEmitter {
         break;
       }
       case 'error': {
-        const errMessage = params.error?.message || 'Codex turn error';
+        const rawError = params.error || 'Codex turn error';
+        const errMessage = safeError(rawError);
         if (!params.willRetry) {
+          this._applyErrorClassification(agent, rawError, null, params);
           agent.lastError = errMessage;
-          this._applyErrorClassification(agent, params.error || errMessage, null, params);
           const turnId = params.turnId || agent.activeTurnId || agent.lastTurnId;
           const turn = turnId ? agent.turns.get(turnId) : null;
           if (turn) {
@@ -2019,7 +2022,7 @@ export class GptAgentManager extends EventEmitter {
             turn.text = turn.deltaBuffer;
           }
           if (turnData.error?.message) {
-            turn.error = turnData.error.message;
+            turn.error = redactSensitiveText(turnData.error.message);
           }
         }
         agent.activeTurnId = null;
@@ -2029,8 +2032,9 @@ export class GptAgentManager extends EventEmitter {
           this._saveAgentCheckpoint(agent, { state: 'interrupted' });
         } else if (turnData.status === 'failed') {
           agent.state = 'failed';
-          agent.lastError = turnData.error?.message || agent.lastError || 'Turn failed';
-          this._applyErrorClassification(agent, turnData.error || agent.lastError, 'TURN_FAILED', turnData);
+          const failure = turnData.error || agent.lastError || 'Turn failed';
+          this._applyErrorClassification(agent, failure, 'TURN_FAILED', turnData);
+          agent.lastError = safeError(failure);
           if (turn) {
             turn.error = agent.lastError;
             turn.errorCode = agent.lastErrorCode || 'TURN_FAILED';
@@ -2042,7 +2046,7 @@ export class GptAgentManager extends EventEmitter {
           agent.completedTurnCount = (agent.completedTurnCount || 0) + 1;
           const finalTurnText = turn?.text || turn?.deltaBuffer || '';
           if (finalTurnText) {
-            agent.lastSummary = finalTurnText.slice(-4000);
+            agent.lastSummary = redactSensitiveText(finalTurnText).slice(-4000);
           }
           if (turn) {
             turn.error = null;
@@ -2697,11 +2701,6 @@ export class GptAgentManager extends EventEmitter {
       return { ok: false, errorCode: 'INVALID_PROMPT', error: 'prompt must be a non-empty string.' };
     }
 
-    const cwdCheck = validateWorkspaceCwd(cwd ?? process.cwd());
-    if (!cwdCheck.ok) {
-      return cwdCheck;
-    }
-
     // Syntax + retired-model check BEFORE touching app-server I/O or resetting existing task state.
     const precheck = selectModelAndEffort({
       model,
@@ -2716,27 +2715,29 @@ export class GptAgentManager extends EventEmitter {
       return precheck;
     }
 
-    let input;
-    try {
-      input = buildContextUserInput({ prompt, cwd: cwdCheck.cwd, files, images });
-    } catch (err) {
-      return { ok: false, errorCode: 'INVALID_ATTACHMENT', error: err.message };
-    }
-
+    // Claim the task before waiting for client roots. The workspace is reserved once known.
     const op = this._reserveOperation({
-      cwd: cwdCheck.cwd,
       mode: precheck.mode,
       taskKey: validTaskKey || null,
       requestId: requestId || null,
     });
-    if (!op.ok) {
-      return op.error;
-    }
+    if (!op.ok) return op.error;
 
     try {
-      if (this._shuttingDown || this._shutdownEpoch !== shutdownEpoch) {
-        return this._appServerNotRunning();
+      const effectiveCwd = cwd === undefined ? await this.resolveDefaultCwd() : cwd;
+      if (this._shuttingDown || this._shutdownEpoch !== shutdownEpoch) return this._appServerNotRunning();
+      const cwdCheck = validateWorkspaceCwd(effectiveCwd, this.env);
+      if (!cwdCheck.ok) return cwdCheck;
+      const busy = op.update({ cwd: cwdCheck.cwd });
+      if (busy) return busy;
+
+      let input;
+      try {
+        input = buildContextUserInput({ env: this.env, prompt, cwd: cwdCheck.cwd, files, images });
+      } catch (err) {
+        return { ok: false, errorCode: 'INVALID_ATTACHMENT', error: safeError(err) };
       }
+
       const client = this._ensureClient();
       const work = await this._prepareWork(client, shutdownEpoch);
       if (!this._canDispatch(client, work)) return this._cancelledWork(shutdownEpoch);
@@ -2778,7 +2779,7 @@ export class GptAgentManager extends EventEmitter {
         return {
           ok: false,
           errorCode: 'THREAD_START_FAILED',
-          error: err?.message || String(err),
+          error: safeError(err),
           ...(validTaskKey ? { taskKey: validTaskKey } : {}),
         };
       }
@@ -2860,7 +2861,7 @@ export class GptAgentManager extends EventEmitter {
           }
           this.taskStore.removeCheckpointsByTaskKey(validTaskKey, { exceptThreadId: newThreadId });
         } catch (cleanErr) {
-          this._recordEvent(agent, 'checkpoint_cleanup_failed', cleanErr?.message || String(cleanErr));
+          this._recordEvent(agent, 'checkpoint_cleanup_failed', safeError(cleanErr));
         }
         // W3-G07: detach superseded taskKey from ALL other in-memory agents regardless of state.
         this._detachTaskKeyFromOtherAgents(validTaskKey, agentId);
@@ -2913,8 +2914,8 @@ export class GptAgentManager extends EventEmitter {
     authSync,
     client,
   }) {
-    const lastSummary = existingAgent?.lastSummary || existingAgent?.lastMessagePreview || savedCheckpoint?.lastSummary || null;
-    const lastPlan = existingAgent?.lastPlan || savedCheckpoint?.lastPlan || null;
+    const lastSummary = redactSensitiveText(existingAgent?.lastSummary || existingAgent?.lastMessagePreview || savedCheckpoint?.lastSummary || null);
+    const lastPlan = redactSensitiveText(existingAgent?.lastPlan || savedCheckpoint?.lastPlan || null);
     const lastFileChanges = mergeFileChanges(savedCheckpoint?.lastFileChanges || [], existingAgent?.cumulativeFileChanges || []);
     const priorInterruptedPrompt = existingAgent?.interruptedPrompt
       || (existingAgent && existingAgent.state !== 'completed' ? existingAgent.currentTurnPrompt : null)
@@ -2953,23 +2954,35 @@ export class GptAgentManager extends EventEmitter {
         };
       }
       try {
-        input = buildContextUserInput({ prompt: packetRes.text, cwd, files, images });
+        input = buildContextUserInput({ env: this.env, prompt: packetRes.text, cwd, files, images });
       } catch (err) {
-        return { ok: false, errorCode: 'INVALID_ATTACHMENT', error: err.message };
+        return { ok: false, errorCode: 'INVALID_ATTACHMENT', error: safeError(err) };
       }
     }
     const generation = this._currentClientGeneration(client);
     if (!this._ownsClient(client, generation)) return this._cancelledWork();
 
     this._advanceWorkEpoch();
-    const threadRes = await client.startThread({
-      cwd,
-      model: resolved.model,
-      sandbox: resolved.sandbox,
-      approvalPolicy: 'never',
-      developerInstructions: developerInstructions ?? existingAgent?.developerInstructions ?? null,
-      ephemeral: Boolean(ephemeral),
-    });
+    let threadRes;
+    try {
+      threadRes = await client.startThread({
+        cwd,
+        model: resolved.model,
+        sandbox: resolved.sandbox,
+        approvalPolicy: 'never',
+        developerInstructions: developerInstructions ?? existingAgent?.developerInstructions ?? null,
+        ephemeral: Boolean(ephemeral),
+      });
+    } catch (err) {
+      if (!this._ownsClient(client, generation)) return this._cancelledWork();
+      return {
+        ok: false,
+        errorCode: 'ROLLOVER_FAILED',
+        error: `Account rollover failed: ${safeError(err)}`,
+        ...(existingAgent ? { agentId: existingAgent.agentId, threadId: existingAgent.threadId } : {}),
+        ...(taskKey ? { taskKey } : {}),
+      };
+    }
     if (!this._ownsClient(client, generation)) return this._cancelledWork();
     const newThreadId = threadRes?.thread?.id;
     if (!newThreadId) {
@@ -3131,7 +3144,7 @@ export class GptAgentManager extends EventEmitter {
         try {
           this.taskStore.removeCheckpoint(cleanupPreviousCheckpointId);
         } catch (cleanErr) {
-          this._recordEvent(agent, 'checkpoint_cleanup_failed', cleanErr?.message || String(cleanErr));
+          this._recordEvent(agent, 'checkpoint_cleanup_failed', safeError(cleanErr));
         }
       }
       return {
@@ -3320,8 +3333,8 @@ export class GptAgentManager extends EventEmitter {
     const hasPrompt = Boolean(effectivePrompt);
 
     let cwdCheck = null;
-    if (cwd !== undefined && cwd !== null) {
-      cwdCheck = validateWorkspaceCwd(cwd);
+    if (cwd !== undefined) {
+      cwdCheck = validateWorkspaceCwd(cwd, this.env);
       if (!cwdCheck.ok) {
         return cwdCheck;
       }
@@ -3449,7 +3462,7 @@ export class GptAgentManager extends EventEmitter {
             return {
               ok: false,
               errorCode: 'ACCOUNT_ROLLOVER_DISABLED',
-              error: `Cross-account rollover disabled while resuming thread "${validThreadId}": ${err.message}`,
+              error: `Cross-account rollover disabled while resuming thread "${validThreadId}": ${safeError(err)}`,
               threadId: validThreadId,
               ...(taskKey ? { taskKey } : {}),
               authReloaded: Boolean(authSync?.authReloaded),
@@ -3457,7 +3470,7 @@ export class GptAgentManager extends EventEmitter {
           }
 
           const rolloverCwdRaw = cwdCheck?.cwd || savedTask?.cwd || savedCheckpoint?.cwd || existingAgent?.cwd || process.cwd();
-          const rolloverCwdCheck = validateWorkspaceCwd(rolloverCwdRaw);
+          const rolloverCwdCheck = validateWorkspaceCwd(rolloverCwdRaw, this.env);
           if (!rolloverCwdCheck.ok) {
             return rolloverCwdCheck;
           }
@@ -3513,7 +3526,7 @@ export class GptAgentManager extends EventEmitter {
         return {
           ok: false,
           errorCode: 'THREAD_RESUME_FAILED',
-          error: `${err.message}${resetHint}`,
+          error: `${safeError(err)}${resetHint}`,
           threadId: validThreadId,
           ...(taskKey ? { taskKey } : {}),
         };
@@ -3526,7 +3539,7 @@ export class GptAgentManager extends EventEmitter {
         || savedCheckpoint?.cwd
         || existingAgent?.cwd
         || process.cwd();
-      const finalCwdCheck = validateWorkspaceCwd(finalCwdRaw);
+      const finalCwdCheck = validateWorkspaceCwd(finalCwdRaw, this.env);
       if (!finalCwdCheck.ok) {
         return finalCwdCheck;
       }
@@ -3568,9 +3581,9 @@ export class GptAgentManager extends EventEmitter {
       let input = null;
       if (hasPrompt) {
         try {
-          input = buildContextUserInput({ prompt: effectivePrompt, cwd: finalCwdCheck.cwd, files, images });
+          input = buildContextUserInput({ env: this.env, prompt: effectivePrompt, cwd: finalCwdCheck.cwd, files, images });
         } catch (err) {
-          return { ok: false, errorCode: 'INVALID_ATTACHMENT', error: err.message };
+          return { ok: false, errorCode: 'INVALID_ATTACHMENT', error: safeError(err) };
         }
       }
 
@@ -3692,9 +3705,9 @@ export class GptAgentManager extends EventEmitter {
           turns: new Map(),
           events: [],
           pendingUserInput: null,
-          lastMessagePreview: savedCheckpoint?.lastSummary ? savedCheckpoint.lastSummary.slice(-500) : '',
-          lastSummary: savedCheckpoint?.lastSummary || null,
-          lastPlan: savedCheckpoint?.lastPlan || null,
+          lastMessagePreview: savedCheckpoint?.lastSummary ? redactSensitiveText(savedCheckpoint.lastSummary).slice(-500) : '',
+          lastSummary: redactSensitiveText(savedCheckpoint?.lastSummary),
+          lastPlan: redactSensitiveText(savedCheckpoint?.lastPlan),
           cumulativeFileChanges: savedCheckpoint?.lastFileChanges ? [...savedCheckpoint.lastFileChanges] : [],
           completedTurnCount: savedCheckpoint?.completedTurnCount || 0,
           currentTurnPrompt: savedCheckpoint?.interruptedPrompt || null,
@@ -4056,8 +4069,8 @@ export class GptAgentManager extends EventEmitter {
     }
 
     let cwdCheck = null;
-    if (cwd !== undefined && cwd !== null) {
-      cwdCheck = validateWorkspaceCwd(cwd);
+    if (cwd !== undefined) {
+      cwdCheck = validateWorkspaceCwd(cwd, this.env);
       if (!cwdCheck.ok) {
         return cwdCheck;
       }
@@ -4182,13 +4195,13 @@ export class GptAgentManager extends EventEmitter {
             return {
               ok: false,
               errorCode: 'ACCOUNT_ROLLOVER_DISABLED',
-              error: `Cross-account rollover disabled while forking thread "${resolvedSourceThreadId}": ${err.message}`,
+              error: `Cross-account rollover disabled while forking thread "${resolvedSourceThreadId}": ${safeError(err)}`,
               parentThreadId: resolvedSourceThreadId,
               authReloaded: Boolean(authSync.authReloaded),
             };
           }
           const rolloverCwdRaw = cwdCheck?.cwd || sourceAgent?.cwd || savedSourceTask?.cwd || savedSourceCheckpoint?.cwd || process.cwd();
-          const rolloverCwdCheck = validateWorkspaceCwd(rolloverCwdRaw);
+          const rolloverCwdCheck = validateWorkspaceCwd(rolloverCwdRaw, this.env);
           if (!rolloverCwdCheck.ok) {
             return rolloverCwdCheck;
           }
@@ -4245,7 +4258,7 @@ export class GptAgentManager extends EventEmitter {
         return {
           ok: false,
           errorCode: 'THREAD_FORK_FAILED',
-          error: err.message,
+          error: safeError(err),
           parentThreadId: resolvedSourceThreadId,
         };
       }
@@ -4265,8 +4278,9 @@ export class GptAgentManager extends EventEmitter {
         || forkRes?.thread?.cwd
         || sourceAgent?.cwd
         || savedSourceTask?.cwd
+        || savedSourceCheckpoint?.cwd
         || process.cwd();
-      const finalCwdCheck = validateWorkspaceCwd(finalCwdRaw);
+      const finalCwdCheck = validateWorkspaceCwd(finalCwdRaw, this.env);
       if (!finalCwdCheck.ok) {
         return finalCwdCheck;
       }
@@ -4310,9 +4324,9 @@ export class GptAgentManager extends EventEmitter {
       let input = null;
       if (hasPrompt) {
         try {
-          input = buildContextUserInput({ prompt, cwd: finalCwdCheck.cwd, files, images });
+          input = buildContextUserInput({ env: this.env, prompt, cwd: finalCwdCheck.cwd, files, images });
         } catch (err) {
-          return { ok: false, errorCode: 'INVALID_ATTACHMENT', error: err.message };
+          return { ok: false, errorCode: 'INVALID_ATTACHMENT', error: safeError(err) };
         }
       }
 
@@ -4352,8 +4366,8 @@ export class GptAgentManager extends EventEmitter {
         pendingUserInput: null,
         lastMessagePreview: '',
         // G12: never copy post-cutoff summary/plan/fileChanges when forking at an explicit turn boundary.
-        lastSummary: hasTurnRangeCutoff ? null : (sourceAgent?.lastSummary || savedSourceCheckpoint?.lastSummary || null),
-        lastPlan: hasTurnRangeCutoff ? null : (sourceAgent?.lastPlan || savedSourceCheckpoint?.lastPlan || null),
+        lastSummary: hasTurnRangeCutoff ? null : redactSensitiveText(sourceAgent?.lastSummary || savedSourceCheckpoint?.lastSummary || null),
+        lastPlan: hasTurnRangeCutoff ? null : redactSensitiveText(sourceAgent?.lastPlan || savedSourceCheckpoint?.lastPlan || null),
         cumulativeFileChanges: hasTurnRangeCutoff ? [] : (sourceAgent?.cumulativeFileChanges ? [...sourceAgent.cumulativeFileChanges] : []),
         completedTurnCount: 0,
         currentTurnPrompt: hasPrompt ? prompt.trim() : null,
@@ -4582,7 +4596,7 @@ export class GptAgentManager extends EventEmitter {
           return {
             ok: false,
             errorCode: 'ACCOUNT_ROLLOVER_DISABLED',
-            error: `Cross-account rollover disabled after turn/start failed: ${err.message}`,
+            error: `Cross-account rollover disabled after turn/start failed: ${safeError(err)}`,
             agentId: agent.agentId,
             threadId: agent.threadId,
             ...(agent.taskKey ? { taskKey: agent.taskKey } : {}),
@@ -4626,13 +4640,13 @@ export class GptAgentManager extends EventEmitter {
               this._cleanupOrphanAgent(agent);
             } else {
               restoreLocalState();
-              if (ACTIVE_AGENT_STATES.has(agent.state)) {
+              if (rolloverRes?.errorCode === 'ROLLOVER_FAILED' || ACTIVE_AGENT_STATES.has(agent.state)) {
                 agent.state = 'failed';
               }
               agent.activeTurnId = null;
               agent.pendingUserInput = null;
-              if (!agent.lastError) {
-                agent.lastError = rolloverRes?.error || err.message;
+              if (rolloverRes?.errorCode === 'ROLLOVER_FAILED' || !agent.lastError) {
+                agent.lastError = redactSensitiveText(rolloverRes?.error) || safeError(err);
               }
             }
           }
@@ -4645,12 +4659,12 @@ export class GptAgentManager extends EventEmitter {
             agent.state = 'failed';
             agent.activeTurnId = null;
             agent.pendingUserInput = null;
-            agent.lastError = rolloverErr?.message || String(rolloverErr);
+            agent.lastError = safeError(rolloverErr);
           }
           return {
             ok: false,
             errorCode: 'ROLLOVER_FAILED',
-            error: `Account rollover failed: ${rolloverErr?.message || rolloverErr}`,
+            error: `Account rollover failed: ${safeError(rolloverErr)}`,
             agentId: agent.agentId,
             threadId: agent.threadId,
             ...(agent.taskKey ? { taskKey: agent.taskKey } : {}),
@@ -4671,7 +4685,7 @@ export class GptAgentManager extends EventEmitter {
       agent.state = 'failed';
       agent.activeTurnId = null;
       agent.pendingUserInput = null;
-      agent.lastError = err.message;
+      agent.lastError = safeError(err);
       agent.lastErrorCode = null;
       agent.quotaExhausted = false;
       agent.quotaResetsAt = null;
@@ -4688,10 +4702,10 @@ export class GptAgentManager extends EventEmitter {
         try {
           this.taskStore.removeCheckpoint(cleanupPreviousCheckpointId);
         } catch (cleanErr) {
-          this._recordEvent(agent, 'checkpoint_cleanup_failed', cleanErr?.message || String(cleanErr));
+          this._recordEvent(agent, 'checkpoint_cleanup_failed', safeError(cleanErr));
         }
       }
-      this._recordEvent(agent, 'turn_start_failed', err.message, {
+      this._recordEvent(agent, 'turn_start_failed', safeError(err), {
         errorCode: agent.lastErrorCode,
         quotaExhausted: Boolean(agent.quotaExhausted),
         quotaResetsAt: agent.quotaResetsAt,
@@ -4699,7 +4713,7 @@ export class GptAgentManager extends EventEmitter {
       return {
         ok: false,
         errorCode: agent.lastErrorCode || 'TURN_START_FAILED',
-        error: err.message,
+        error: safeError(err),
         agentId: agent.agentId,
         threadId: agent.threadId,
         ...(agent.taskKey ? { taskKey: agent.taskKey } : {}),
@@ -4731,7 +4745,7 @@ export class GptAgentManager extends EventEmitter {
         agent.activeTurnId = turnId;
       }
       agent.lastTurnId = turnId;
-      agent.turns.set(turnId, {
+      retainTurn(agent, turnId, {
         turnId,
         status: turnRes?.turn?.status || 'inProgress',
         text: '',
@@ -4770,7 +4784,7 @@ export class GptAgentManager extends EventEmitter {
         try {
           this.taskStore.removeCheckpoint(cleanupPreviousCheckpointId);
         } catch (cleanErr) {
-          checkpointCleanupError = cleanErr?.message || String(cleanErr);
+          checkpointCleanupError = safeError(cleanErr);
           this._recordEvent(agent, 'checkpoint_cleanup_failed', checkpointCleanupError);
         }
       }
@@ -4835,7 +4849,7 @@ export class GptAgentManager extends EventEmitter {
       expectedTurnId: agent.activeTurnId,
       input: [{ type: 'text', text: message.trim(), text_elements: [] }],
     });
-    this._recordEvent(agent, 'turn_steered', message.trim().slice(0, 200));
+    this._recordEvent(agent, 'turn_steered', redactSensitiveText(message.trim()).slice(0, 200));
     return {
       ok: true,
       agentId,
@@ -4907,6 +4921,10 @@ export class GptAgentManager extends EventEmitter {
       allowAccountRollover = true,
     } = params;
 
+    if (cwd !== undefined) {
+      const checked = validateWorkspaceCwd(cwd, this.env);
+      if (!checked.ok) return checked;
+    }
     if (params.reloadAuth !== undefined && typeof params.reloadAuth !== 'boolean') {
       return { ok: false, errorCode: 'INVALID_PARAM', error: 'reloadAuth must be a boolean.' };
     }
@@ -5091,7 +5109,7 @@ export class GptAgentManager extends EventEmitter {
           threadId: agent.threadId,
           ...(validTaskKey || agent.taskKey ? { taskKey: validTaskKey || agent.taskKey } : {}),
           prompt,
-          cwd: cwd || agent.cwd,
+          cwd: cwd ?? agent.cwd,
           model,
           ...(mode !== undefined ? { mode } : {}),
           reasoningEffort: effort ?? reasoningEffort ?? agent.reasoningEffort,
@@ -5187,9 +5205,9 @@ export class GptAgentManager extends EventEmitter {
 
     let input;
     try {
-      input = buildContextUserInput({ prompt: effectivePrompt, cwd: agent.cwd, files, images });
+      input = buildContextUserInput({ env: this.env, prompt: effectivePrompt, cwd: agent.cwd, files, images });
     } catch (err) {
-      return { ok: false, errorCode: 'INVALID_ATTACHMENT', error: err.message };
+      return { ok: false, errorCode: 'INVALID_ATTACHMENT', error: safeError(err) };
     }
 
     const op = this._reserveOperation({
@@ -5254,7 +5272,7 @@ export class GptAgentManager extends EventEmitter {
           return {
             ok: false,
             errorCode: 'ACCOUNT_ROLLOVER_DISABLED',
-            error: `Cross-account rollover disabled for agent "${agent.agentId}" (thread "${agent.threadId}"): ${err.message}`,
+            error: `Cross-account rollover disabled for agent "${agent.agentId}" (thread "${agent.threadId}"): ${safeError(err)}`,
             agentId: agent.agentId,
             threadId: agent.threadId,
             ...(agent.taskKey || validTaskKey ? { taskKey: agent.taskKey || validTaskKey } : {}),
@@ -5289,21 +5307,24 @@ export class GptAgentManager extends EventEmitter {
             authSync,
             client,
           });
-          if (!rolloverRes?.ok && ACTIVE_AGENT_STATES.has(agent.state)) {
-            agent.state = 'failed';
+          if (!rolloverRes?.ok) {
+            if (rolloverRes?.errorCode === 'ROLLOVER_FAILED' || ACTIVE_AGENT_STATES.has(agent.state)) {
+              agent.state = 'failed';
+            }
             agent.activeTurnId = null;
             agent.pendingUserInput = null;
+            agent.lastError = redactSensitiveText(rolloverRes?.error) || agent.lastError;
           }
           return rolloverRes;
         } catch (rolloverErr) {
           agent.state = 'failed';
           agent.activeTurnId = null;
           agent.pendingUserInput = null;
-          agent.lastError = rolloverErr?.message || String(rolloverErr);
+          agent.lastError = safeError(rolloverErr);
           return {
             ok: false,
             errorCode: 'ROLLOVER_FAILED',
-            error: `Account rollover failed: ${rolloverErr?.message || rolloverErr}`,
+            error: `Account rollover failed: ${safeError(rolloverErr)}`,
             agentId: agent.agentId,
             threadId: agent.threadId,
             ...(agent.taskKey ? { taskKey: agent.taskKey } : {}),
@@ -5341,7 +5362,7 @@ export class GptAgentManager extends EventEmitter {
           return {
             ok: false,
             errorCode: 'THREAD_RESUME_FAILED',
-            error: err.message,
+            error: safeError(err),
             agentId: agent.agentId,
             threadId: agent.threadId,
           };
@@ -5447,7 +5468,7 @@ export class GptAgentManager extends EventEmitter {
         agent.state = 'failed';
         agent.activeTurnId = null;
         agent.pendingUserInput = null;
-        agent.lastError = err.message;
+        agent.lastError = safeError(err);
         agent.lastErrorCode = null;
         agent.quotaExhausted = false;
         agent.quotaResetsAt = null;
@@ -5460,7 +5481,7 @@ export class GptAgentManager extends EventEmitter {
           reasoningEffort: effortCheck.reasoningEffort,
           interruptedPromptTruncatedOverride: combinedPromptTailTruncated,
         });
-        this._recordEvent(agent, 'turn_start_failed', err.message, {
+        this._recordEvent(agent, 'turn_start_failed', safeError(err), {
           errorCode: agent.lastErrorCode,
           quotaExhausted: Boolean(agent.quotaExhausted),
           quotaResetsAt: agent.quotaResetsAt,
@@ -5468,7 +5489,7 @@ export class GptAgentManager extends EventEmitter {
         return {
           ok: false,
           errorCode: agent.lastErrorCode || 'TURN_START_FAILED',
-          error: err.message,
+          error: safeError(err),
           agentId: agent.agentId,
           threadId: agent.threadId,
           ...(agent.taskKey ? { taskKey: agent.taskKey } : {}),
@@ -5501,7 +5522,7 @@ export class GptAgentManager extends EventEmitter {
           agent.activeTurnId = turnId;
         }
         agent.lastTurnId = turnId;
-        agent.turns.set(turnId, {
+        retainTurn(agent, turnId, {
           turnId,
           status: turnRes?.turn?.status || 'inProgress',
           text: '',
@@ -5691,7 +5712,7 @@ export class GptAgentManager extends EventEmitter {
       } catch (err) {
         rawCheckpoint = null;
         const tsErr = classifyTaskStoreError(err);
-        checkpointReadError = tsErr ? tsErr.error : (err?.message || String(err));
+        checkpointReadError = tsErr ? tsErr.error : (safeError(err));
       }
     }
     const checkpointMeta = projectCheckpointMetadata(rawCheckpoint, {
