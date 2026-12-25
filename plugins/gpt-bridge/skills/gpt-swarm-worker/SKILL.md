@@ -44,9 +44,8 @@ Run `gpt_doctor` first. Check authentication, model, supported effort and the th
    - Use `gpt_wait_agents` and send changes in requirements with `gpt_steer` while a turn runs.
    - If the agent enters `waiting_input`, obtain any required decision and pass it via `gpt_followup({ agentId, answers })`.
    - If GPT stops with `errorCode: "QUOTA_EXHAUSTED"`, keep the workspace untouched, wait non-polling until reset or account switch, and continue via `gpt_followup({ taskKey })`.
-4. **Independent Verification Before Reporting**:
-   - Inspect `gpt_result` and the actual modified files. Run the relevant test or build command before reporting results.
-5. **Cleanup** — Call `gpt_close_agent` with `forgetTask: false` to keep the thread binding. Hand the workspace back to the coordinator.
+4. **Collect results and release the workspace** — Read `gpt_result`, including all needed pages, commands and file changes. Call `gpt_close_agent` with `forgetTask: false` to retain the thread binding.
+5. **Verify independently** — Once the writer has closed, inspect the actual diff and run the relevant tests or build in the shared workspace. Report the evidence to the coordinator.
 
 ## Direct Node.js use without MCP
 
@@ -77,9 +76,20 @@ export async function runWorker({ cwd, taskKey, sourceTaskKey, prompt, model, re
         waited = await mgr.waitAgents({ agentIds: [agentId], timeoutMs: 30000 });
         if (!waited.ok) throw new Error(waited.error);
       } while (waited.timedOut);
-      return mgr.getResult({ agentId });
+      const first = mgr.getResult({ agentId });
+      if (!first.ok) throw new Error(first.error);
+      const pages = [first.text];
+      let offset = first.nextOffset;
+      while (offset !== null) {
+        const page = mgr.getResult({ agentId, turnId: first.turnId, offset });
+        if (!page.ok) throw new Error(page.error);
+        pages.push(page.text);
+        offset = page.nextOffset;
+      }
+      return { ...first, text: pages.join(''), hasMore: false, nextOffset: null };
     } finally {
-      await mgr.closeAgent({ agentId, forgetTask: false });
+      const closed = await mgr.closeAgent({ agentId, forgetTask: false });
+      if (!closed.ok) throw new Error(closed.error);
     }
   } finally {
     await mgr.shutdown();
@@ -87,4 +97,4 @@ export async function runWorker({ cwd, taskKey, sourceTaskKey, prompt, model, re
 }
 ```
 
-Check the returned `state`, `structured.error`, commands and file changes. For long answers, fetch additional pages with `nextOffset` before closing. For interactive tasks, handle `waiting_input` with `mgr.followupAgent` before closing the agent.
+This example collects all pages of a non-interactive task. Check `state`, `structured.error`, commands and file changes after it returns. Verify the workspace independently once the writer has closed. For interactive tasks, handle `waiting_input` with `mgr.followupAgent` inside the wait loop before closing the agent.

@@ -843,6 +843,35 @@ function isTransientCatalogError(err) {
   return /time(?:d\s*)?out|econnreset|epipe|econnrefused|eagain|temporar(?:y|ily) unavailable|\btemporary\s+model\s+service\s+failure\b|service unavailable|try again|server busy|transient|暂时不可用/i.test(text);
 }
 
+function isValidCatalogEntry(entry) {
+  const name = value => typeof value === 'string' && value.trim().length > 0;
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
+  if (!name(entry.model ?? entry.id)) return false;
+  if (entry.id !== undefined && !name(entry.id)) return false;
+  if (entry.model !== undefined && !name(entry.model)) return false;
+  const efforts = entry.supportedReasoningEfforts;
+  return efforts === undefined || (Array.isArray(efforts)
+    && efforts.every(item => name(typeof item === 'string' ? item : item?.reasoningEffort)));
+}
+
+function maskQuestionText(value) {
+  if (typeof value === 'string') return redactSensitiveText(value);
+  if (Array.isArray(value)) return value.map(maskQuestionText);
+  if (!value || typeof value !== 'object') return value;
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, maskQuestionText(item)]));
+}
+
+function recordRolloverFailure(agent, error) {
+  agent.state = 'failed';
+  agent.activeTurnId = null;
+  agent.pendingUserInput = null;
+  agent.lastError = redactSensitiveText(error);
+  agent.lastErrorCode = 'ROLLOVER_FAILED';
+  agent.quotaExhausted = false;
+  agent.quotaResetsAt = null;
+  agent.retryAfterSec = null;
+}
+
 // A single owner can wake a wait early on completion, invalidation or shutdown.
 function waitForSignal(owner, delayMs) {
   return new Promise((resolve) => {
@@ -927,6 +956,7 @@ export class GptAgentManager extends EventEmitter {
     this._workspaceRoutingReadyGeneration = null;
     this._workEpoch = 0;
     this._hardInvalidationEpoch = 0;
+    this._authReloadEpoch = 0;
     this._activeRefreshLineage = new Set();
     this._authBindingDisputed = false;
 
@@ -1313,7 +1343,7 @@ export class GptAgentManager extends EventEmitter {
         void listPromise.catch(() => {});
         const raw = await Promise.race([listPromise, flight.cancelled]);
         if (!current()) return result('aborted');
-        if (!Array.isArray(raw)) return result('terminal_error');
+        if (!Array.isArray(raw) || !raw.every(isValidCatalogEntry)) return result('terminal_error');
         if (raw.length > 0) {
           this.cachedModels = raw;
           this._cachedModelsGeneration = generation;
@@ -1613,6 +1643,7 @@ export class GptAgentManager extends EventEmitter {
     }
 
     const beforeCloseFp = computeAuthFingerprint(this.env); // F1, after drain and interrupts
+    this._authReloadEpoch += 1;
     const oldClient = this.client;
     this.client = null;
     this._invalidateCatalogCache();
@@ -1801,12 +1832,12 @@ export class GptAgentManager extends EventEmitter {
     tx.phase = 'settled';
   }
 
-  _recordEvent(agent, type, summary, data = null) {
+  _recordEvent(agent, type, summary, data = null, turnId = agent.activeTurnId || agent.lastTurnId || null) {
     const seq = ++this.globalSeq;
     const entry = {
       seq,
       agentId: agent.agentId,
-      turnId: agent.activeTurnId || agent.lastTurnId || null,
+      turnId,
       type,
       ts: nowIso(),
       summary: typeof summary === 'string' ? redactSensitiveText(summary) : summary,
@@ -2095,7 +2126,7 @@ export class GptAgentManager extends EventEmitter {
         questions,
       };
       agent.state = 'waiting_input';
-      this._recordEvent(agent, 'user_input_requested', `Waiting on ${questions.length} question(s)`, { questions });
+      this._recordEvent(agent, 'user_input_requested', `Waiting on ${questions.length} question(s)`, { questions: maskQuestionText(questions) });
       return true;
     }
 
@@ -2724,8 +2755,31 @@ export class GptAgentManager extends EventEmitter {
     if (!op.ok) return op.error;
 
     try {
-      const effectiveCwd = cwd === undefined ? await this.resolveDefaultCwd() : cwd;
-      if (this._shuttingDown || this._shutdownEpoch !== shutdownEpoch) return this._appServerNotRunning();
+      let effectiveCwd = cwd;
+      if (cwd === undefined) {
+        // Waiting for client roots can span an account switch. A deferred sync
+        // may use an existing client, but never start a new one with its old binding.
+        const invalidation = this._hardInvalidationEpoch;
+        const reload = this._authReloadEpoch;
+        const observed = computeAuthFingerprint(this.env);
+        const binding = authSync.authFingerprint;
+        const deferredGeneration = authSync.deferred ? this._currentClientGeneration() : null;
+        effectiveCwd = await this.resolveDefaultCwd();
+        if (this._shuttingDown || this._shutdownEpoch !== shutdownEpoch) return this._appServerNotRunning();
+        if (invalidation !== this._hardInvalidationEpoch || reload !== this._authReloadEpoch
+            || binding !== this.activeClientAuthFingerprint
+            || observed !== (authSync.pendingAuthFingerprint ?? binding)
+            || observed !== computeAuthFingerprint(this.env)
+            || (deferredGeneration && !this._ownsClient(this.client, deferredGeneration))) {
+          // The reservation must be released before another auth sync can drain work.
+          this.pendingAuthReload = true;
+          return {
+            ok: false, errorCode: 'AUTH_RELOAD_DEFERRED',
+            error: 'Authentication changed during workspace resolution. Retry the operation.',
+            authReloaded: Boolean(authSync.authReloaded), authReloadDeferred: true,
+          };
+        }
+      }
       const cwdCheck = validateWorkspaceCwd(effectiveCwd, this.env);
       if (!cwdCheck.ok) return cwdCheck;
       const busy = op.update({ cwd: cwdCheck.cwd });
@@ -3494,7 +3548,7 @@ export class GptAgentManager extends EventEmitter {
             return rolloverBusy;
           }
           const rolloverReason = authSwitched ? 'account_switch_resume_failed' : 'cross_account_thread_rejected';
-          return await this._rolloverToNewThread({
+          const rollover = await this._rolloverToNewThread({
             existingAgent,
             previousThreadId: validThreadId,
             parentThreadId: savedTask?.parentThreadId || existingAgent?.parentThreadId || null,
@@ -3520,6 +3574,10 @@ export class GptAgentManager extends EventEmitter {
             authSync: authSync || { authReloaded: false, deferred: false, authFingerprint: currentAuthFp },
             client,
           });
+          if (existingAgent && rollover.errorCode === 'ROLLOVER_FAILED') {
+            recordRolloverFailure(existingAgent, rollover.error);
+          }
+          return rollover;
         }
 
         const resetHint = taskKey ? ` Pass resetTask=true to start a fresh thread for taskKey "${taskKey}".` : '';
@@ -4605,6 +4663,7 @@ export class GptAgentManager extends EventEmitter {
         }
 
         // A15: guard rollover itself so a thrown/failed startThread never leaks a phantom 'running' agent.
+        const originalThreadId = agent.threadId;
         try {
           const rolloverRes = await this._rolloverToNewThread({
             existingAgent: agent,
@@ -4638,15 +4697,15 @@ export class GptAgentManager extends EventEmitter {
           if (!rolloverRes?.ok) {
             if (rolloverFallback.isNewForkChild) {
               this._cleanupOrphanAgent(agent);
-            } else {
+            } else if (agent.threadId === originalThreadId) {
               restoreLocalState();
-              if (rolloverRes?.errorCode === 'ROLLOVER_FAILED' || ACTIVE_AGENT_STATES.has(agent.state)) {
-                agent.state = 'failed';
-              }
-              agent.activeTurnId = null;
-              agent.pendingUserInput = null;
-              if (rolloverRes?.errorCode === 'ROLLOVER_FAILED' || !agent.lastError) {
-                agent.lastError = redactSensitiveText(rolloverRes?.error) || safeError(err);
+              if (rolloverRes?.errorCode === 'ROLLOVER_FAILED') {
+                recordRolloverFailure(agent, rolloverRes.error);
+              } else {
+                if (ACTIVE_AGENT_STATES.has(agent.state)) agent.state = 'failed';
+                agent.activeTurnId = null;
+                agent.pendingUserInput = null;
+                agent.lastError ||= redactSensitiveText(rolloverRes?.error) || safeError(err);
               }
             }
           }
@@ -4655,11 +4714,8 @@ export class GptAgentManager extends EventEmitter {
           if (rolloverFallback.isNewForkChild) {
             this._cleanupOrphanAgent(agent);
           } else {
-            restoreLocalState();
-            agent.state = 'failed';
-            agent.activeTurnId = null;
-            agent.pendingUserInput = null;
-            agent.lastError = safeError(rolloverErr);
+            if (agent.threadId === originalThreadId) restoreLocalState();
+            recordRolloverFailure(agent, safeError(rolloverErr));
           }
           return {
             ok: false,
@@ -4844,17 +4900,18 @@ export class GptAgentManager extends EventEmitter {
 
     const client = this._ensureClient();
     this._advanceWorkEpoch();
-    const res = await client.steerTurn({
+    const expectedTurnId = agent.activeTurnId;
+    await client.steerTurn({
       threadId: agent.threadId,
-      expectedTurnId: agent.activeTurnId,
+      expectedTurnId,
       input: [{ type: 'text', text: message.trim(), text_elements: [] }],
     });
-    this._recordEvent(agent, 'turn_steered', redactSensitiveText(message.trim()).slice(0, 200));
+    this._recordEvent(agent, 'turn_steered', redactSensitiveText(message.trim()).slice(0, 200), null, expectedTurnId);
     return {
       ok: true,
       agentId,
       threadId: agent.threadId,
-      turnId: res?.turnId || agent.activeTurnId,
+      turnId: expectedTurnId,
       state: agent.state,
       cursor: this.globalSeq,
     };
@@ -5307,20 +5364,17 @@ export class GptAgentManager extends EventEmitter {
             authSync,
             client,
           });
-          if (!rolloverRes?.ok) {
-            if (rolloverRes?.errorCode === 'ROLLOVER_FAILED' || ACTIVE_AGENT_STATES.has(agent.state)) {
-              agent.state = 'failed';
-            }
+          if (rolloverRes?.errorCode === 'ROLLOVER_FAILED') {
+            recordRolloverFailure(agent, rolloverRes.error);
+          } else if (!rolloverRes?.ok) {
+            if (ACTIVE_AGENT_STATES.has(agent.state)) agent.state = 'failed';
             agent.activeTurnId = null;
             agent.pendingUserInput = null;
             agent.lastError = redactSensitiveText(rolloverRes?.error) || agent.lastError;
           }
           return rolloverRes;
         } catch (rolloverErr) {
-          agent.state = 'failed';
-          agent.activeTurnId = null;
-          agent.pendingUserInput = null;
-          agent.lastError = safeError(rolloverErr);
+          recordRolloverFailure(agent, safeError(rolloverErr));
           return {
             ok: false,
             errorCode: 'ROLLOVER_FAILED',
@@ -5697,6 +5751,9 @@ export class GptAgentManager extends EventEmitter {
       return { ok: false, errorCode: 'AGENT_NOT_FOUND', error: `Unknown agentId: ${agentId}` };
     }
 
+    if (turnId !== undefined && !agent.turns.has(turnId)) {
+      return { ok: false, errorCode: 'TURN_NOT_FOUND', error: 'The requested turn is unknown or no longer retained.' };
+    }
     const latestTurnId = agent.lastTurnId || agent.activeTurnId;
     const targetTurnId = turnId || latestTurnId;
     const isHistoricalTurn = Boolean(turnId && latestTurnId && turnId !== latestTurnId);
@@ -5720,7 +5777,7 @@ export class GptAgentManager extends EventEmitter {
       scopeCwd: agent.cwd,
     });
 
-    const effectiveError = isHistoricalTurn ? (turn?.error || null) : (turn?.error || agent.lastError || null);
+    const effectiveError = isHistoricalTurn ? (turn?.error || null) : (agent.lastError || turn?.error || null);
     const effectiveErrorCode = isHistoricalTurn ? (turn?.errorCode || null) : (agent.lastErrorCode || null);
     const effectiveQuotaExhausted = isHistoricalTurn ? Boolean(turn?.quotaExhausted) : Boolean(agent.quotaExhausted);
     const effectiveResetsAt = isHistoricalTurn ? null : (agent.quotaResetsAt || null);
@@ -5956,6 +6013,8 @@ export class GptAgentManager extends EventEmitter {
     this.client = null;
     let promise;
     promise = (async () => {
+      // Publish the shared promise before cleanup, including when there is no client.
+      await Promise.resolve();
       try {
         if (client) {
           return await client.close();

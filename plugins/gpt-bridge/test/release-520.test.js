@@ -4,9 +4,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import { syncBuiltinESMExports } from 'node:module';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import childProcess, { spawnSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { PassThrough, Writable } from 'node:stream';
 import { pathToFileURL } from 'node:url';
-import { autoCollectFiles, readFiles, resolveProjectFilePath as legacyFile, runCodex } from '../index.js';
+import { autoCollectFiles, buildStdin, readFiles, resolveProjectFilePath as legacyFile, runCodex } from '../index.js';
 import { resolveProjectFilePath, resolveScopedPath, validateWorkspaceCwd } from '../src/path-policy.js';
 import { TaskStore } from '../src/task-store.js';
 import { AppServerClient } from '../src/app-server-client.js';
@@ -47,6 +49,12 @@ test('legacy rejects model and session before cwd, then cwd before files or sche
   const restricted = path.join(cwd, '.ssh');
   fs.mkdirSync(restricted);
   const args = { cwd: restricted, files: ['missing.txt'], prompt: 'offline', outputSchema: {} };
+  const write = t.mock.method(fs.promises, 'writeFile');
+  syncBuiltinESMExports();
+  t.after(() => {
+    write.mock.restore();
+    syncBuiltinESMExports();
+  });
   assert.match((await runCodex({ ...args, model: 'gpt-6-astra' })).error, /Unsupported model ID/);
   assert.equal((await runCodex({ ...args, sessionId: '-' })).error, 'Invalid sessionId');
   assert.match((await runCodex(args)).error, /protected/);
@@ -64,6 +72,7 @@ test('legacy rejects model and session before cwd, then cwd before files or sche
   assert.equal(calls, 0);
   assert.match((await runCodex(omitted, resolve)).error, /protected/);
   assert.equal(calls, 1);
+  assert.equal(write.mock.calls.length, 0, 'validation failure must precede schema writes');
 });
 
 test('legacy explicit and glob reads share protected and canonical boundaries', async t => {
@@ -271,6 +280,13 @@ test('history keeps newest records within per-turn and per-agent limits', t => {
   assert.equal(agent.turns.size, 50);
   assert.ok(!agent.turns.has('turn-1'));
   assert.ok(agent.turns.has('turn-51'));
+  for (const turnId of ['turn-1', 'unknown']) {
+    const missing = result({ turnId });
+    assert.equal(missing.ok, false);
+    assert.equal(missing.errorCode, 'TURN_NOT_FOUND');
+  }
+  assert.equal(result({ turnId: 'turn-2' }).ok, true);
+  assert.equal(result().turnId, 'turn-51');
   for (let i = 0; i < 203; i++) item('commandExecution', { command: 'cmd' + i });
   item('fileChange', { changes: Array.from({ length: 550 }, (_, i) => ({ path: 'file' + i })) });
   assert.equal(agent.events.at(-1).data.changes.length, 500);
@@ -309,6 +325,8 @@ test('result pages normalize non-numbers and always advance across surrogate pai
 
 test('catalog accepts exact bounds and stops cycles or overflow without publishing partial data', async () => {
   const client = new AppServerClient();
+  client.ensureReady = async () => {};
+  client.isRunning = () => true;
   let calls;
   async function list(page) {
     calls = 0;
@@ -376,8 +394,13 @@ test('generator emits parseable client snippets, no server startup, invalid opti
     assert.equal(run.status, 0, run.stderr);
     const args = [path.join(root, 'index.js'), '--default-cwd', cwd];
     if (name === 'codex') {
-      assert.match(run.stdout, /^\[mcp_servers\.gpt-bridge\]/);
-      assert.deepEqual(JSON.parse(run.stdout.match(/^args = (.+)$/m)[1]), args);
+      const lines = run.stdout.trimEnd().split(/\r?\n/);
+      assert.equal(lines.length, 3);
+      assert.equal(lines[0], '[mcp_servers.gpt-bridge]');
+      assert.match(lines[1], /^command = ".*"$/);
+      assert.match(lines[2], /^args = \[.*\]$/);
+      assert.equal(JSON.parse(lines[1].slice('command = '.length)), process.execPath);
+      assert.deepEqual(JSON.parse(lines[2].slice('args = '.length)), args);
     } else {
       const server = JSON.parse(run.stdout)[name === 'vscode' ? 'servers' : 'mcpServers']['gpt-bridge'];
       if (name === 'vscode') assert.equal(server.type, 'stdio');
@@ -405,7 +428,7 @@ test('roots default respects configuration, rejects invalid directories and disc
   fs.writeFileSync(file, 'text');
   let invalidate, calls = 0, release;
   const server = {
-    getClientCapabilities: () => ({ roots: {} }),
+    getClientCapabilities: () => ({ roots: { listChanged: true } }),
     setNotificationHandler: (_, fn) => { invalidate = fn; },
     listRoots() {
       calls++;
@@ -434,12 +457,179 @@ test('roots default respects configuration, rejects invalid directories and disc
     assert.equal(attempts, 1);
   }
   server.getClientCapabilities = () => undefined;
+  assert.equal(Object.hasOwn(env, 'GPT_BRIDGE_DEFAULT_CWD'), false);
   assert.equal(await resolve(), process.cwd());
+  env.GPT_BRIDGE_DEFAULT_CWD = '';
+  assert.equal(await resolve(), '');
+  assert.equal(validateWorkspaceCwd(await resolve(), env).errorCode, 'INVALID_CWD');
   env.GPT_BRIDGE_DEFAULT_CWD = other;
   assert.equal(await resolve(), other);
   for (const alias of ['--cwd', '--default-cwd']) {
     for (const args of [[alias, cwd], [alias + '=' + cwd]]) {
       assert.equal(await createDefaultCwdResolver(server, { env, ...parseOptions(args) })(), cwd);
     }
+  }
+});
+
+test('roots without change notifications share only the current lookup', async t => {
+  const { cwd, dir, env } = workspace(t);
+  const other = dir('other');
+  const { createDefaultCwdResolver } = await import('../src/mcp-config.js');
+  for (const roots of [{}, { listChanged: false }]) {
+    const gate = Promise.withResolvers();
+    let calls = 0;
+    const resolve = createDefaultCwdResolver({
+      getClientCapabilities: () => ({ roots }),
+      setNotificationHandler() {},
+      async listRoots() {
+        const selected = ++calls === 1 ? cwd : other;
+        await gate.promise;
+        return { roots: [{ uri: pathToFileURL(selected).href }] };
+      },
+    }, { env });
+    const first = Promise.all([resolve(), resolve(), resolve()]);
+    gate.resolve();
+    assert.deepEqual(await first, [cwd, cwd, cwd]);
+    assert.equal(calls, 1);
+    assert.equal(await resolve(), other);
+    assert.equal(calls, 2);
+  }
+});
+
+test('notifying roots revalidate the cached workspace and share a replacement lookup', async t => {
+  const { cwd, dir, env } = workspace(t);
+  const other = dir('other');
+  const { createDefaultCwdResolver } = await import('../src/mcp-config.js');
+  let calls = 0;
+  const resolve = createDefaultCwdResolver({
+    getClientCapabilities: () => ({ roots: { listChanged: true } }),
+    setNotificationHandler() {},
+    listRoots() {
+      calls++;
+      return { roots: [cwd, other].map(p => ({ uri: pathToFileURL(p).href })) };
+    },
+  }, { env });
+  assert.equal(await resolve(), cwd);
+  assert.equal(await resolve(), cwd);
+  assert.equal(calls, 1);
+  fs.rmdirSync(cwd);
+  assert.deepEqual(await Promise.all([resolve(), resolve()]), [other, other]);
+  assert.equal(await resolve(), other);
+  assert.equal(calls, 2);
+});
+
+test('file names retain significant whitespace, empty files and zero auto-context limits', async t => {
+  const { cwd } = workspace(t);
+  const file = ' report.txt';
+  fs.writeFileSync(path.join(cwd, file), '');
+  fs.writeFileSync(path.join(cwd, file.trim()), 'different file');
+  assert.equal(resolveProjectFilePath(cwd, file).fullPath, path.join(cwd, file));
+  assert.equal(resolveScopedPath(cwd, file).fullPath, path.join(cwd, file));
+  const trailing = 'nested/data.txt ';
+  assert.equal(resolveScopedPath(cwd, trailing, { allowCreate: true }).fullPath, path.join(cwd, trailing));
+  assert.throws(() => resolveProjectFilePath(cwd, '   '));
+  assert.throws(() => resolveScopedPath(cwd, '   '));
+  const { contents } = await readFiles([file], cwd);
+  assert.deepEqual(contents, ['']);
+  const input = buildStdin({ prompt: 'test', files: [file, 'missing'], fileContents: ['', null] });
+  assert.equal(input.match(/file not readable/g)?.length, 1);
+  const auto = { cwd, patterns: ['*.txt'] };
+  assert.deepEqual(await autoCollectFiles({ ...auto, maxFiles: 0 }), []);
+  assert.deepEqual(await autoCollectFiles({ ...auto, maxSizeKB: 0 }), [{ path: file, content: '' }]);
+});
+
+test('question events mask the projection and keep live questions usable for answers', async t => {
+  const { manager, agent } = notificationFixture(t);
+  const questions = [{ id: 'choice', question: sensitive, header: sensitive, isOther: false,
+    options: [{ label: 'keep', description: sensitive }] }];
+  await manager._handleServerRequest({ id: 17, method: 'item/tool/requestUserInput',
+    params: { threadId: agent.threadId, questions } });
+  const event = agent.events.at(-1);
+  assert.equal(event.type, 'user_input_requested');
+  assert.ok(!JSON.stringify(event.data).includes(secret));
+  assert.match(event.data.questions[0].question, /REDACTED/);
+  assert.equal(event.data.questions[0].isOther, false);
+  assert.equal(agent.pendingUserInput.questions[0].question, sensitive);
+  let reply;
+  manager.client.respondSuccess = (id, payload) => { reply = { id, payload }; return true; };
+  const sent = await manager.steerAgent({ agentId: agent.agentId, answers: { choice: ['keep'] } });
+  assert.equal(sent.ok, true);
+  assert.deepEqual(reply, { id: 17, payload: { answers: { choice: { answers: ['keep'] } } } });
+});
+
+test('steering acknowledges the original turn after a newer turn starts', async t => {
+  const { manager, agent, start, notify } = notificationFixture(t);
+  const gate = Promise.withResolvers();
+  manager.client.steerTurn = request => {
+    assert.equal(request.expectedTurnId, 'initial');
+    return gate.promise;
+  };
+  const steered = manager.steerAgent({ agentId: agent.agentId, message: sensitive });
+  notify('turn/completed', { turn: { id: 'initial', status: 'completed' } });
+  start('newer');
+  gate.resolve({});
+  assert.equal((await steered).turnId, 'initial');
+  assert.equal(agent.events.at(-1).turnId, 'initial');
+  assert.equal(agent.activeTurnId, 'newer');
+});
+
+test('model pagination stops on shutdown, exit and generation replacement', async () => {
+  for (const change of ['close', 'exit', 'replace']) {
+    const client = new AppServerClient();
+    let running = true;
+    client.ensureReady = async () => {};
+    client.isRunning = () => running;
+    let calls = 0;
+    client.request = async () => {
+      calls++;
+      if (change === 'close') client.closing = true;
+      if (change === 'exit') running = false;
+      if (change === 'replace') client.generation++;
+      return { data: [], nextCursor: calls === 1 ? 'more' : null };
+    };
+    await assert.rejects(client.listModels(), /closed|changed|stopped/i);
+    assert.equal(calls, 1);
+  }
+});
+
+test('legacy progress and stdin errors settle without leaking diagnostics or losing a valid answer', async t => {
+  const { cwd } = workspace(t);
+  const original = process.env.CODEX_PATH;
+  process.env.CODEX_PATH = process.execPath;
+  const broken = () => new Writable({
+    write(_chunk, _encoding, done) { done(new Error(sensitive)); },
+  });
+  const log = t.mock.method(fs, 'createWriteStream', broken);
+  syncBuiltinESMExports();
+  let failInput = false;
+  t.mock.method(childProcess, 'spawn', () => {
+    const proc = Object.assign(new EventEmitter(), {
+      stdout: new PassThrough(), stderr: new PassThrough(),
+      stdin: failInput ? broken() : new PassThrough(),
+    });
+    proc.stdin.once(failInput ? 'error' : 'finish', () => {
+      proc.stdout.end('{"type":"thread.started","thread_id":"fixture"}\n');
+      setImmediate(() => proc.emit('close', 0));
+    });
+    return proc;
+  });
+  try {
+    const outputFile = 'answer.txt';
+    fs.writeFileSync(path.join(cwd, outputFile), 'offline answer');
+    const args = { cwd, prompt: 'offline', outputFile, timeout: 5 };
+    const logged = await runCodex(args);
+    assert.equal(logged.success, true);
+    assert.match(logged.result, /offline answer/);
+    assert.match(logged.result, /progress log unavailable/);
+    failInput = true;
+    const failed = await runCodex(args);
+    assert.equal(failed.success, false);
+    assert.match(failed.error, /stdin.*REDACTED/);
+    assert.ok(!failed.error.includes(secret));
+  } finally {
+    log.mock.restore();
+    syncBuiltinESMExports();
+    if (original === undefined) delete process.env.CODEX_PATH;
+    else process.env.CODEX_PATH = original;
   }
 });

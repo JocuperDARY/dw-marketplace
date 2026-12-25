@@ -142,6 +142,9 @@ test('new Codex exec calls use --sandbox instead of old -p profile misuse', asyn
     timeout: 5,
   });
   assert.strictEqual(result.success, true, result.error);
+  assert.equal(result.cwd, realpathSync(cwd));
+  const continuation = formatToolResult(result).split('\n').find(line => line.startsWith('continueWith: '));
+  assert.deepEqual(JSON.parse(continuation.slice('continueWith: '.length)), { sessionId: 'abc-session', cwd: result.cwd });
   const argv = JSON.parse(readFileSync(join(cwd, 'argv.json'), 'utf8'));
   assert.deepStrictEqual(argv.slice(0, 3), ['exec', '--sandbox', 'workspace-write']);
   assert(!argv.includes('-p'), `did not expect old -p profile flag in ${argv.join(' ')}`);
@@ -569,7 +572,7 @@ test('tool result exposes continuation metadata when Codex returns a session id'
   assert.match(text, /<gpt-bridge-session>/);
   assert.match(text, /sessionId: sid-"123/);
   const continueLine = text.split('\n').find(line => line.startsWith('continueWith: '));
-  assert.strictEqual(JSON.parse(continueLine.replace('continueWith: ', '')).sessionId, 'sid-"123');
+  assert.deepStrictEqual(JSON.parse(continueLine.replace('continueWith: ', '')), { sessionId: 'sid-"123' });
   assert.match(text, /sync boundary/);
   assert.match(text, /Answer body/);
 });
@@ -597,7 +600,15 @@ test('outputSchema responses preserve raw JSON and move session data to metadata
   assert.deepStrictEqual(JSON.parse(response.content[0].text), { ok: true });
   assert.deepStrictEqual(response.structuredContent, { ok: true });
   assert.strictEqual(response._meta['gpt-bridge/sessionId'], 'abc-session');
-  assert.deepStrictEqual(response._meta['gpt-bridge/continueWith'], { sessionId: 'abc-session' });
+  const continuation = response._meta['gpt-bridge/continueWith'];
+  assert.deepStrictEqual(continuation, { sessionId: 'abc-session', cwd: realpathSync(cwd) });
+  const bare = buildToolResponse({ sessionId: 'abc-session', result: '{}' }, { preserveRawText: true });
+  assert.deepStrictEqual(bare._meta['gpt-bridge/continueWith'], { sessionId: 'abc-session' });
+  write(join(cwd, 'resume.txt'), 'original workspace');
+  const server = makeDir();
+  const replay = callMcpTool({ ...continuation, files: ['resume.txt'] }, server);
+  assert.equal(replay.isError, undefined, replay.content[0].text);
+  assert.match(readFileSync(join(server, 'stdin.txt'), 'utf8'), /original workspace/);
   assert.strictEqual(response._meta['gpt-bridge/requestedModel'], 'gpt-6.2-sol');
   assert.strictEqual(response._meta['gpt-bridge/requestedEffort'], 'medium');
   assert.strictEqual(response._meta['gpt-bridge/actualModel'], 'unknown');

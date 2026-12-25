@@ -136,31 +136,14 @@ export class AppServerClient {
     });
     this.child = child;
 
-    const spawnFailure = new Promise((_, reject) => {
-      child.once('error', (err) => {
-        reject(new Error(redactSensitiveText(`Failed to spawn codex app-server (${this.invocation.command}): ${err.message}`)));
-      });
-    });
-
-    child.stdout?.setEncoding('utf8');
-    child.stdout?.on('data', (chunk) => this._handleStdoutChunk(chunk));
-
-    if (child.stderr) {
-      // A credential can span multiple stream chunks.
-      const lines = createInterface({ input: child.stderr, crlfDelay: Infinity });
-      lines.on('line', diagnosticWriter(this.stderrLines));
-    }
-
-    child.once('exit', (code, signal) => {
-      const reason = `codex app-server exited (code=${code}, signal=${signal})`;
-      for (const [id, entry] of this.pending.entries()) {
+    const disconnect = (reason, code = null, signal = null) => {
+      if (this.child !== child) return;
+      this.child = null;
+      this.initializeResult = null;
+      for (const [id, entry] of this.pending) {
         clearTimeout(entry.timer);
         this.pending.delete(id);
         entry.reject(new Error(reason));
-      }
-      if (this.child === child) {
-        this.child = null;
-        this.initializeResult = null;
       }
       for (const handler of this.exitHandlers) {
         try {
@@ -169,7 +152,32 @@ export class AppServerClient {
           // Ignore exit listener errors.
         }
       }
+    };
+    child.once('exit', (code, signal) => {
+      disconnect(`codex app-server exited (code=${code}, signal=${signal})`, code, signal);
     });
+    child.stdin?.on('error', err => {
+      if (this.child !== child) return;
+      disconnect('codex app-server stdin failed: ' + redactSensitiveText(err.message));
+      terminateChildTree(child).catch(() => {});
+    });
+
+    const spawnFailure = new Promise((_, reject) => {
+      child.once('error', (err) => {
+        reject(new Error(redactSensitiveText(`Failed to spawn codex app-server (${this.invocation.command}): ${err.message}`)));
+      });
+    });
+
+    child.stdout?.setEncoding('utf8');
+    child.stdout?.on('data', chunk => {
+      if (this.child === child) this._handleStdoutChunk(chunk);
+    });
+
+    if (child.stderr) {
+      // A credential can span multiple stream chunks.
+      const lines = createInterface({ input: child.stderr, crlfDelay: Infinity });
+      lines.on('line', diagnosticWriter(this.stderrLines));
+    }
 
     const initRpc = this._sendRequestRaw('initialize', {
       clientInfo: {
@@ -184,6 +192,7 @@ export class AppServerClient {
     });
 
     const result = await Promise.race([initRpc, spawnFailure]);
+    if (this.child !== child || !this.isRunning()) throw new Error('App-server stopped during initialization');
     this.initializeResult = result;
     this.generation += 1;
     this._writeJson({ jsonrpc: '2.0', method: 'initialized' });
@@ -229,7 +238,10 @@ export class AppServerClient {
     }
 
     if (msg && typeof msg.method === 'string' && msg.id !== undefined) {
-      this._handleServerRequest(msg);
+      this._handleServerRequest(msg).catch(err => {
+        // A reply can fail after the server request handler has already settled.
+        this.recordInvalidStdout('Server request reply failed: ' + (err?.message ?? String(err)));
+      });
       return;
     }
 
@@ -293,7 +305,12 @@ export class AppServerClient {
     if (!this.child || !this.child.stdin || !this.child.stdin.writable) {
       throw new Error('codex app-server stdin is not writable');
     }
-    this.child.stdin.write(`${JSON.stringify(payload)}\n`);
+    const line = JSON.stringify(payload) + '\n';
+    try {
+      this.child.stdin.write(line);
+    } catch (err) {
+      throw new Error('codex app-server stdin failed: ' + redactSensitiveText(err.message));
+    }
   }
 
   _sendRequestRaw(method, params, timeoutMs = this.rpcTimeoutMs) {
@@ -316,8 +333,12 @@ export class AppServerClient {
     });
   }
 
-  async request(method, params = {}, timeoutMs = this.rpcTimeoutMs) {
-    await this.ensureReady();
+  async request(method, params = {}, timeoutMs = this.rpcTimeoutMs, expectedGeneration) {
+    if (expectedGeneration === undefined) {
+      await this.ensureReady();
+    } else if (this.closing || !this.isRunning() || this.getGeneration() !== expectedGeneration) {
+      throw new Error('App-server closed or changed during pagination');
+    }
     return this._sendRequestRaw(method, params, timeoutMs);
   }
 
@@ -350,11 +371,17 @@ export class AppServerClient {
    * @param {{ includeHidden?: boolean, limit?: number }} [options]
    */
   async listModels({ includeHidden = false, limit = 100 } = {}) {
+    if (this.closing) throw new Error('App-server closed before model discovery');
+    await this.ensureReady();
+    const generation = this.getGeneration();
     const models = [];
     const seen = new Set();
     let cursor = null;
     for (let page = 0; page < MAX_MODEL_LIST_PAGES; page++) {
-      const res = await this.request('model/list', { includeHidden, limit, cursor });
+      const res = await this.request('model/list', { includeHidden, limit, cursor }, this.rpcTimeoutMs, generation);
+      if (this.closing || !this.isRunning() || this.getGeneration() !== generation) {
+        throw new Error('App-server closed or changed during pagination');
+      }
       // Only return a complete catalog. A partial result would poison discovery's cache.
       if (!Array.isArray(res?.data)) throw new Error('Invalid model/list page');
       if (models.length + res.data.length > MAX_MODELS_TOTAL) throw new Error('Model list exceeded total limit');

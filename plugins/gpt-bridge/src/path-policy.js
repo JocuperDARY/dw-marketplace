@@ -186,9 +186,8 @@ export function resolveProjectDirectory(projectDir, directory, env = process.env
 
 export function resolveProjectFilePath(projectDir, rawPath, env = process.env) {
   if (typeof rawPath !== 'string') throw new Error('File path must be a non-empty string');
-  const trimmed = rawPath.trim();
-  if (!trimmed || trimmed.includes('\0')) throw new Error(`Invalid file path: ${JSON.stringify(rawPath)}`);
-  const expanded = resolveUserPath(trimmed);
+  if (!rawPath.trim() || rawPath.includes('\0')) throw new Error(`Invalid file path: ${JSON.stringify(rawPath)}`);
+  const expanded = resolveUserPath(rawPath);
   if (path.isAbsolute(expanded)) {
     throw new Error(`Absolute file paths are not allowed in files; use a path relative to cwd: ${rawPath}`);
   }
@@ -198,7 +197,6 @@ export function resolveProjectFilePath(projectDir, rawPath, env = process.env) {
 export function resolveScopedPath(projectDir, rawPath, options = {}, env = process.env) {
   const { allowCreate = false, label = 'path' } = options;
   if (typeof rawPath !== 'string') throw new Error(`${label} must be a non-empty string`);
-  const trimmed = rawPath.trim();
-  if (!trimmed || trimmed.includes('\0')) throw new Error(`Invalid ${label}: ${JSON.stringify(rawPath)}`);
-  return resolveInside(projectDir, rawPath, resolveUserPath(trimmed), label, allowCreate, env);
+  if (!rawPath.trim() || rawPath.includes('\0')) throw new Error(`Invalid ${label}: ${JSON.stringify(rawPath)}`);
+  return resolveInside(projectDir, rawPath, resolveUserPath(rawPath), label, allowCreate, env);
 }

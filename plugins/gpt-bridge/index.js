@@ -172,7 +172,7 @@ function buildStdin({ prompt, systemPrompt, files, fileContents, autoCollected }
     parts.push('\n\n## Context Files\n');
     for (let i = 0; i < files.length; i++) {
       const path = files[i];
-      const content = fileContents[i] || '(file not readable)';
+      const content = fileContents[i] ?? '(file not readable)';
       parts.push(`\n### File: ${path}\n\`\`\`\n${content}\n\`\`\`\n`);
     }
   }
@@ -203,8 +203,8 @@ async function readFiles(filePaths, cwd) {
 }
 
 async function autoCollectFiles({ patterns, cwd, maxFiles, maxSizeKB, explicitFiles }) {
-  const maxF = maxFiles || 10;
-  const maxSize = (maxSizeKB || 50) * 1024;
+  const maxF = maxFiles ?? 10;
+  const maxSize = (maxSizeKB ?? 50) * 1024;
   const explicitSet = new Set((explicitFiles || []).map(normalizeProjectPath));
   const collected = [];
 
@@ -337,12 +337,16 @@ function extractSessionId(stderr, stdout) {
   return null;
 }
 
+function continuation(result) {
+  return { sessionId: result.sessionId, ...(result.cwd ? { cwd: result.cwd } : {}) };
+}
+
 function formatToolResult(result) {
   if (!result.sessionId) return result.result || '';
   return [
     '<gpt-bridge-session>',
     `sessionId: ${result.sessionId}`,
-    `continueWith: ${JSON.stringify({ sessionId: result.sessionId })}`,
+    `continueWith: ${JSON.stringify(continuation(result))}`,
     'note: Use sessionId to continue in Codex. This result is the sync boundary with the calling client.',
     '</gpt-bridge-session>',
     '',
@@ -400,7 +404,7 @@ function buildToolResponse(result, { preserveRawText = false } = {}) {
     response._meta = {
       ...response._meta,
       'gpt-bridge/sessionId': result.sessionId,
-      'gpt-bridge/continueWith': { sessionId: result.sessionId },
+      'gpt-bridge/continueWith': continuation(result),
     };
   }
   return response;
@@ -549,12 +553,25 @@ async function executeCodex({ prompt, model, mode, files, images, outputSchema, 
     let stderr = '';
     let stdout = '';
     const progressStream = createWriteStream(progressFile);
+    // A failed progress log is optional. Always settle the flush wait and
+    // preserve the separate answer file and bounded stdout diagnostics.
+    const progressDone = new Promise(done => {
+      progressStream.on('error', () => done(false));
+      progressStream.once('close', () => done(true));
+    });
+    let inputError;
+    const failInput = err => {
+      if (!err || inputError || settled) return;
+      inputError = err;
+      proc.stdin.destroy();
+    };
+    proc.stdin.on('error', failInput);
 
     // Stream JSONL events to progress file in real-time for `tail -f`
     proc.stdout.on('data', (d) => {
       const chunk = d.toString();
       if (stdout.length < 65536) stdout += chunk;
-      progressStream.write(d);
+      if (progressStream.writable) progressStream.write(d);
     });
     proc.stderr.on('data', (d) => {
       if (stderr.length < 8192) stderr += d.toString();
@@ -565,6 +582,7 @@ async function executeCodex({ prompt, model, mode, files, images, outputSchema, 
       settled = true;
       clearTimeout(timer);
       progressStream.end();
+      progressDone.then(() => unlink(progressFile)).catch(() => {});
       resolve({ success: false, error: `Failed to start codex: ${err.message}. Is Codex CLI installed?` });
     });
 
@@ -572,7 +590,8 @@ async function executeCodex({ prompt, model, mode, files, images, outputSchema, 
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      await new Promise(done => progressStream.end(done));
+      progressStream.end();
+      const logged = await progressDone;
 
       // Read final answer from -o file (bypasses stdout buffer truncation)
       let output = '';
@@ -592,7 +611,7 @@ async function executeCodex({ prompt, model, mode, files, images, outputSchema, 
       let workLog = '';
       let progressEvents = [];
       try {
-        const raw = await readFile(progressFile, 'utf-8');
+        const raw = logged ? await readFile(progressFile, 'utf-8') : stdout;
         progressEvents = parseJsonlEvents(raw);
 
         const turns = progressEvents.filter(e => e.type === 'turn.started');
@@ -641,6 +660,7 @@ async function executeCodex({ prompt, model, mode, files, images, outputSchema, 
           for (const e of errors) parts.push(`  ❌ ${redactSensitiveText(e.message || JSON.stringify(e)).slice(0, 120)}`);
         }
 
+        if (!logged) parts.push('(progress log unavailable, showing buffered events)');
         workLog = parts.join('\n');
       } catch {
         workLog = '(work log unavailable)';
@@ -652,12 +672,13 @@ async function executeCodex({ prompt, model, mode, files, images, outputSchema, 
       // Parse session id from stderr
       const detectedSessionId = extractSessionId(stderr, stdout);
 
-      if (code === 0) {
+      if (code === 0 && !inputError) {
         const outputText = output.trim();
         const structuredContent = outputSchema ? parseStructuredContent(outputText) : undefined;
         const resultText = outputSchema ? outputText : outputText + (workLog ? '\n\n' + workLog : '');
         resolve({
           success: true,
+          cwd: scopedCwd,
           result: resultText,
           ...modelMetadata,
           sessionId: detectedSessionId,
@@ -671,7 +692,8 @@ async function executeCodex({ prompt, model, mode, files, images, outputSchema, 
           // mention model/provider/reasoning in the middle and must remain visible.
           .filter(l => !/^\s*(?:Tracing initialized\b|OpenAI Codex\b|-{3,}\s*$|(?:workdir|model|provider|approval|sandbox|reasoning(?: effort| summaries)?|session id)\s*:)/i.test(l))
           .join('\n').trim();
-        const combinedError = [stderrClean, ...jsonErrors].filter(Boolean).join('; ');
+        const inputFailure = inputError ? `Codex stdin failed: ${inputError.message}` : '';
+        const combinedError = [stderrClean, ...jsonErrors, inputFailure].filter(Boolean).join('; ');
         let errorText;
         if (timedOut) {
           errorText = `codex timed out after ${timeout || 300}s${combinedError ? `: ${combinedError}` : ''}`;
@@ -698,8 +720,11 @@ async function executeCodex({ prompt, model, mode, files, images, outputSchema, 
       }
     });
 
-    proc.stdin.write(stdin);
-    proc.stdin.end();
+    try {
+      proc.stdin.end(stdin, failInput);
+    } catch (err) {
+      failInput(err);
+    }
   }).finally(async () => {
     if (schemaFile) await unlink(schemaFile).catch(() => {});
   });

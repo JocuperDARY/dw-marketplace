@@ -204,7 +204,12 @@ class Wire {
     };
     child.kill = () => child.finish();
     child.stdin.once('finish', () => child.finish());
-    createInterface({ input: child.stdin }).on('line', line => {
+    const input = createInterface({ input: child.stdin });
+    // The fake server shares the client stream. readline forwards its injected errors.
+    input.on('error', err => {
+      if (err !== child.expectedInputFailure) this.errors.push(err);
+    });
+    input.on('line', line => {
       const msg = JSON.parse(line);
       if (msg.id === undefined) return;
       const req = { ...msg, child };
@@ -1044,6 +1049,116 @@ test('5.2 resume and followup replies bound turns even without turn/started noti
     assert.equal(turns.keys().next().value, 'turn_3');
   }));
 
+test('pending roots defer a stale account before dispatch and retry with a fresh binding', async () => {
+  for (const change of ['switch', 'notification', 'shutdown']) {
+    await fixture(async ({ manager, wire, spawn, store, cwd, env }) => {
+      if (change === 'notification') ok(await manager.doctor());
+      const entered = Promise.withResolvers();
+      const released = Promise.withResolvers();
+      manager.resolveDefaultCwd = () => {
+        entered.resolve();
+        return released.promise;
+      };
+      const taskKey = 'root-race';
+      const attempt = spawn({ taskKey, cwd: undefined });
+      await entered.promise;
+      if (change === 'switch') wire.writeAuth('B');
+      if (change === 'notification') wire.notify('auth/updated');
+      if (change === 'shutdown') await manager.shutdown();
+      const starts = wire.processStarts;
+      released.resolve(cwd);
+      const rejected = await attempt;
+      fails(rejected, change === 'shutdown' ? 'APP_SERVER_NOT_RUNNING' : 'AUTH_RELOAD_DEFERRED');
+      assert.equal(wire.processStarts, starts);
+      assert.equal(wire.calls('thread/start').length, 0);
+      assert.equal(wire.calls('turn/start').length, 0);
+      assert.equal(store.get(taskKey), null);
+      const fresh = await finish(manager, wire, spawn({ taskKey, cwd: undefined }));
+      const fp = computeAuthFingerprint(env);
+      assert.equal(fresh.authFingerprint, fp);
+      assert.equal(store.get(taskKey).authFingerprint, fp);
+      assert.equal(wire.threads.get(fresh.threadId).owner, wire.account);
+      if (change !== 'shutdown') assert.equal(fresh.authReloaded, true);
+    }, FAST);
+  }
+});
+
+test('idle shutdown releases its promise before the next start and shutdown', () =>
+  fixture(async ({ manager, wire }) => {
+    assert.equal((await manager.shutdown()).method, 'none');
+    catalog(await manager.doctor());
+    const client = manager.client;
+    assert.equal(client.isRunning(), true);
+    await manager.shutdown();
+    assert.equal(client.isRunning(), false);
+    catalog(await manager.doctor());
+    assert.equal(wire.processStarts, 2);
+  }));
+
+test('malformed model records cannot poison discovery or subsequent selection', async () => {
+  for (const bad of [null, {}, { id: 7 }, { model: ASTRA, supportedReasoningEfforts: 'low' },
+    { id: ASTRA, supportedReasoningEfforts: [null] }, { id: ASTRA, supportedReasoningEfforts: [{}] }]) {
+    await fixture(async ({ manager, wire, spawn }) => {
+      wire.list = () => ({ data: [model(ASTRA), bad], nextCursor: null });
+      catalog(await manager.doctor(), []);
+      assert.equal(manager.cachedModels, null);
+      wire.list = () => page();
+      await finish(manager, wire, spawn());
+      catalog(await manager.doctor());
+      assert.equal(wire.lists.length, 2);
+    }, FAST);
+  }
+});
+
+test('concurrent model requests wait for initialization and pagination never reopens a closed child', () =>
+  fixture(async ({ manager, wire }) => {
+    const gate = wire.gate('initialize');
+    const doctor = manager.doctor();
+    await gate.entered;
+    const client = manager.client;
+    const listing = client.listModels();
+    await nextEventLoopTurn();
+    assert.equal(wire.lists.length, 0);
+    gate.release();
+    assert.equal((await listing).length, IDS.length);
+    catalog(await doctor);
+    const count = wire.lists.length;
+    wire.list = () => {
+      // The first response resolves before the next page can be dispatched.
+      queueMicrotask(() => client.close());
+      return page([ASTRA], 'more');
+    };
+    await assert.rejects(client.listModels(), /closed|changed|stopped/i);
+    assert.equal(wire.lists.length, count + 1);
+    assert.equal(wire.processStarts, 1);
+  }));
+
+test('RPC input failures settle pending requests and failed server replies stay handled', () =>
+  fixture(async ({ manager, wire }) => {
+    await manager.doctor();
+    const client = manager.client;
+    const gate = wire.gate('model/list');
+    const waiting = client.listModels();
+    await gate.entered;
+    const rejection = assert.rejects(waiting, /stdin/);
+    wire.current.expectedInputFailure = new Error('password=' + TOKEN_MARKER);
+    wire.current.stdin.emit('error', wire.current.expectedInputFailure);
+    await rejection;
+    gate.release();
+    assert.equal(client.pending.size, 0);
+    assert.ok(!JSON.stringify(client.getDiagnostics()).includes(TOKEN_MARKER));
+    assert.equal(client.isRunning(), false);
+    catalog(await manager.doctor());
+    assert.equal(wire.processStarts, 2);
+    client.setServerRequestHandler(async () => { throw new Error('handler failure'); });
+    client.respondError = () => { throw new Error('reply failed password=' + TOKEN_MARKER); };
+    wire.current.send({ id: 'rpc-request', method: 'unknown' });
+    await nextEventLoopTurn();
+    const tail = client.getDiagnostics().stderrTail.join('\n');
+    assert.match(tail, /reply failed/);
+    assert.ok(!tail.includes(TOKEN_MARKER));
+  }));
+
 test('5.2 incomplete model catalogs cannot be reused on the next discovery', async () => {
   for (const invalid of [() => page([ASTRA], 'repeated'), (_, n) => page([ASTRA], String(n)),
     () => page(Array(1001).fill(ASTRA))]) {
@@ -1143,12 +1258,31 @@ test('5.2 start failures, rollover and split diagnostic lines are masked at mana
     fails(rolled, 'ROLLOVER_FAILED');
     assert.match(rolled.error, /REDACTED/);
     assert.ok(!JSON.stringify(rolled).includes(secret));
+    await assertRolloverFailure(manager, parent.agentId);
   }));
+
+async function assertRolloverFailure(manager, agentId) {
+  const current = manager.getResult({ agentId });
+  const { agentsSummary: [summary] } = await manager.waitAgents({ agentIds: [agentId], timeoutMs: 0 });
+  for (const result of [summary, current, current.structured]) {
+    assert.equal(result.errorCode, 'ROLLOVER_FAILED');
+    assert.equal(result.quotaExhausted, false);
+    assert.equal(result.retryAfterSec, null);
+    assert.equal(result.quotaResetsAt, null);
+  }
+  assert.equal(current.state, 'failed');
+  assert.equal(summary.state, 'failed');
+  assert.equal(current.structured.error, summary.lastError);
+  assert.match(summary.lastError, /REDACTED/);
+}
 
 test('5.2 followup rollover rejection preserves the agent identity and reports a failed state', () =>
   fixture(async ({ manager, spawn, wire }) => {
     const taskKey = 'rejected-followup';
-    const { agentId, threadId } = await finish(manager, wire, spawn({ taskKey }));
+    const { agentId, threadId, turnId } = ok(await spawn({ taskKey }));
+    wire.notify('error', { threadId, willRetry: false, error: { message: 'UsageLimitExceeded', retry_after_sec: 0 } });
+    wire.complete(threadId, 'failed');
+    assert.equal(manager.getResult({ agentId }).quotaExhausted, true);
     wire.writeAuth('B');
     wire.next('thread/start', req => { req.error = fault('password=' + TOKEN_MARKER); });
     const result = await manager.followupAgent({ agentId, prompt: 'Continue' });
@@ -1160,6 +1294,12 @@ test('5.2 followup rollover rejection preserves the agent identity and reports a
     assert.equal(current.state, 'failed');
     assert.match(current.structured.error, /REDACTED/);
     assert.ok(!JSON.stringify(result).includes(TOKEN_MARKER));
+    await assertRolloverFailure(manager, agentId);
+    const retried = await finish(manager, wire, manager.followupAgent({ agentId, prompt: 'Retry' }));
+    assert.notEqual(retried.threadId, threadId);
+    const previous = manager.getResult({ agentId, turnId });
+    assert.equal(previous.errorCode, 'QUOTA_EXHAUSTED');
+    assert.equal(previous.quotaExhausted, true);
   }));
 
 // Force-drain ordering, continuation and thread-level model synchronization.

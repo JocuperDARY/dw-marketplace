@@ -58,25 +58,38 @@ async function firstRoot(server, env) {
   return null;
 }
 
-// Keep the generation separate from the cached promise. All waiters on a
-// failed lookup can fall back together, while a later call can retry.
+// Every client shares an active request. Only notifying clients can safely
+// reuse a completed selection, and even then the directory may disappear.
 export function createDefaultCwdResolver(server, { defaultCwd, env = process.env } = {}) {
-  let cached;
   let generation = 0;
+  let cachedCwd;
+  let pending;
   server.setNotificationHandler(RootsListChangedNotificationSchema, () => {
     generation++;
-    cached = undefined;
+    cachedCwd = undefined;
+    pending = undefined;
   });
   return async () => {
     if (defaultCwd !== undefined) return defaultCwd;
     if (env.GPT_BRIDGE_DEFAULT_CWD !== undefined) return env.GPT_BRIDGE_DEFAULT_CWD;
-    if (!server.getClientCapabilities()?.roots) return process.cwd();
     while (true) {
+      const roots = server.getClientCapabilities()?.roots;
+      if (!roots) return process.cwd();
+      if (cachedCwd) {
+        const checked = validateWorkspaceCwd(cachedCwd, env);
+        if (roots.listChanged === true && checked.ok) return checked.cwd;
+        cachedCwd = undefined;
+      }
+
       const current = generation;
-      const flight = cached ??= firstRoot(server, env).catch(() => null);
+      pending ??= firstRoot(server, env).catch(() => null);
+      const flight = pending;
       const cwd = await flight;
       if (current !== generation) continue;
-      if (!cwd && cached === flight) cached = undefined;
+      if (pending === flight) {
+        pending = undefined;
+        if (roots.listChanged === true) cachedCwd = cwd;
+      }
       return cwd ?? process.cwd();
     }
   };
