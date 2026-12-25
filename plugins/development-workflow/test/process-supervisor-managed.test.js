@@ -129,7 +129,7 @@ if (process.platform !== 'win32') {
   });
 
   test('graceful EOF request and forced terminate act on the retained Job', async () => {
-    const graceful = start('eof'); await graceful.wait('started');
+    const graceful = start('eof', { flags: { '--grace-ms': '1500' } }); await graceful.wait('started');
     assert.equal((await graceful.response(graceful.command('graceful'))).state.gracefulRequested, true);
     assert.equal((await graceful.wait('terminal')).forced, false); await release(graceful);
     const forced = start('idle'); await forced.wait('started');
