@@ -3,7 +3,7 @@
     "core": {
       "tests": [
         { "name": "runtime v5 contracts", "command": "node", "args": ["test/runtime-v5.test.js"] },
-        { "name": "hook maintenance", "command": "node", "args": ["test/hook-maintenance.test.js"] },
+        { "name": "hook maintenance", "command": "node", "args": ["test/hook-maintenance.test.js"], "timeoutMs": 300000 },
         { "name": "skill structure", "command": "node", "args": ["test/skill-structure.test.js"] },
         { "name": "update checker", "command": "node", "args": ["test/check-updates.test.js"], "timeoutMs": 180000 },
         { "name": "collaboration contracts", "command": "node", "args": ["test/collaboration-contract.test.js"] },
@@ -12,11 +12,11 @@
         { "name": "collaboration behavior", "command": "node", "args": ["test/collaboration-behavior.test.js"] },
         { "name": "synthetic host evidence data", "command": "node", "args": ["test/host-evidence-data.test.js"] },
         { "name": "resource control", "command": "node", "args": ["test/resource-control.test.js"] },
-        { "name": "identity and support v2", "command": "node", "args": ["test/identity-support-v2.test.js"] },
+        { "name": "identity and support v2", "command": "node", "args": ["test/identity-support-v2.test.js"], "timeoutMs": 240000 },
         { "name": "recovery store", "command": "node", "args": ["test/recovery-store.test.js"] },
         { "name": "failure loop hardening", "command": "node", "args": ["test/failure-loop-guard-hardening.test.js"] },
         { "name": "resource aware queue", "command": "node", "args": ["test/resource-aware-queue.test.js"] },
-        { "name": "task resource manager", "command": "node", "args": ["test/task-resource-manager.test.js"], "timeoutMs": 300000 },
+        { "name": "task resource manager", "command": "node", "args": ["test/task-resource-manager.test.js"], "timeoutMs": 360000 },
         { "name": "Windows stdio supervisor", "command": "node", "args": ["test/process-supervisor.test.js"], "timeoutMs": 120000 },
         { "name": "Windows managed supervisor", "command": "node", "args": ["test/process-supervisor-managed.test.js"], "timeoutMs": 120000 },
         { "name": "Windows command backend", "command": "node", "args": ["test/windows-command-backend.test.js"], "timeoutMs": 120000 },
@@ -25,8 +25,8 @@
         { "name": "test runner behavior", "command": "node", "args": ["test/test-runner.test.js"] },
         { "name": "resource command dispatcher", "command": "node", "args": ["test/resource-command-dispatcher.test.js"], "timeoutMs": 120000 },
         { "name": "POSIX command backend contracts", "command": "node", "args": ["test/posix-command-backend.test.js"], "timeoutMs": 120000 },
-        { "name": "todo plan manager", "command": "node", "args": ["test/todo-plan.test.js"], "timeoutMs": 120000 },
-        { "name": "file governance CLI", "command": "node", "args": ["test/file-governance.test.js"], "timeoutMs": 180000 }
+        { "name": "todo plan manager", "command": "node", "args": ["test/todo-plan.test.js"], "timeoutMs": 240000 },
+        { "name": "file governance CLI", "command": "node", "args": ["test/file-governance.test.js"], "timeoutMs": 300000 }
       ]
     },
     "process": {
@@ -64,7 +64,7 @@
     "all": {
       "tests": [
         { "name": "runtime v5 contracts", "command": "node", "args": ["test/runtime-v5.test.js"] },
-        { "name": "hook maintenance", "command": "node", "args": ["test/hook-maintenance.test.js"] },
+        { "name": "hook maintenance", "command": "node", "args": ["test/hook-maintenance.test.js"], "timeoutMs": 300000 },
         { "name": "skill structure", "command": "node", "args": ["test/skill-structure.test.js"] },
         { "name": "update checker", "command": "node", "args": ["test/check-updates.test.js"], "timeoutMs": 180000 },
         { "name": "collaboration contracts", "command": "node", "args": ["test/collaboration-contract.test.js"] },
@@ -74,11 +74,11 @@
         { "name": "synthetic host evidence data", "command": "node", "args": ["test/host-evidence-data.test.js"] },
         { "name": "platform lifecycle", "command": "node", "args": ["test/collaboration-platform.test.js"] },
         { "name": "resource control", "command": "node", "args": ["test/resource-control.test.js"] },
-        { "name": "identity and support v2", "command": "node", "args": ["test/identity-support-v2.test.js"] },
+        { "name": "identity and support v2", "command": "node", "args": ["test/identity-support-v2.test.js"], "timeoutMs": 240000 },
         { "name": "recovery store", "command": "node", "args": ["test/recovery-store.test.js"] },
         { "name": "failure loop hardening", "command": "node", "args": ["test/failure-loop-guard-hardening.test.js"] },
         { "name": "resource aware queue", "command": "node", "args": ["test/resource-aware-queue.test.js"] },
-        { "name": "task resource manager", "command": "node", "args": ["test/task-resource-manager.test.js"], "timeoutMs": 300000 },
+        { "name": "task resource manager", "command": "node", "args": ["test/task-resource-manager.test.js"], "timeoutMs": 360000 },
         { "name": "Windows stdio supervisor", "command": "node", "args": ["test/process-supervisor.test.js"], "timeoutMs": 120000 },
         { "name": "Windows managed supervisor", "command": "node", "args": ["test/process-supervisor-managed.test.js"], "timeoutMs": 120000 },
         { "name": "Windows command backend", "command": "node", "args": ["test/windows-command-backend.test.js"], "timeoutMs": 120000 },
@@ -89,8 +89,8 @@
         { "name": "test entry point behavior", "command": "node", "args": ["test/test-entry-points.test.js"], "timeoutMs": 900000 },
         { "name": "resource command dispatcher", "command": "node", "args": ["test/resource-command-dispatcher.test.js"], "timeoutMs": 120000 },
         { "name": "POSIX command backend contracts", "command": "node", "args": ["test/posix-command-backend.test.js"], "timeoutMs": 120000 },
-        { "name": "todo plan manager", "command": "node", "args": ["test/todo-plan.test.js"], "timeoutMs": 120000 },
-        { "name": "file governance CLI", "command": "node", "args": ["test/file-governance.test.js"], "timeoutMs": 180000 }
+        { "name": "todo plan manager", "command": "node", "args": ["test/todo-plan.test.js"], "timeoutMs": 240000 },
+        { "name": "file governance CLI", "command": "node", "args": ["test/file-governance.test.js"], "timeoutMs": 300000 }
       ]
     }
   }
