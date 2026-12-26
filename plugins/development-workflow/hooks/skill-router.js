@@ -159,6 +159,11 @@ function summaryTag(src, start) {
 // Link delimiters as they arrive. Unmatched ones remain ordinary text.
 // A closing run can also begin a span when its predecessor was inside another literal.
 function lexDocument(src) {
+  // A single line of loose comma groups needs no delimiter linking or visibility pass.
+  // Keep markup, colons, other boundaries and tight argv commas on the full lexer.
+  if (/[,，]/.test(src) && !/[\r\n\u2028\u2029\\\x60~<>"'「」“”‘’。；;!?！？:：]|\S,\S/.test(src)) {
+    return { rows: [[{ kind: 'commaList', raw: src }]], hasSummary: false, length: src.length };
+  }
   const tokens = [], summaryKeys = new Set();
   let line = 0, bol = 0, escaped = false, command = false, fence = null, opens = 0, blocks = 0, summaryDepth = 0, summaryOddQuote = false;
   let pending = new Map(), stack = [], openCodes = [];
@@ -832,6 +837,14 @@ function isIndependentTightTail(words, spec) {
 // inline code into ordinary prose. The raw spelling is retained independently.
 function wordsOf(row) {
   const groups = [], merged = [];
+  if (row[0]?.kind === 'commaList') {
+    const parts = row[0].raw.split(/([,，])/);
+    for (let i = 0; i < parts.length; i += 2) {
+      const fields = parts[i].match(/\S+/g), sep = parts[i + 1] || '';
+      if (fields || sep) groups.push({ words: fields ? fields.map(word) : [], sep, tight: false });
+    }
+    return groups;
+  }
   let words = [], last = -1;
   for (const t of row) {
     if (t.kind === 'sep') { groups.push({ words, sep: t.raw, tight: !!t.tight }); words = []; continue; }
@@ -1113,7 +1126,7 @@ function selectGroups(rows) {
     const intro = !mode && BAN.exec(head), isExplain = /^(?:(?:[只仅]\s*)?解释|(?:(?:only|just)\s+)?explain\b)/i.test(head);
     const leadColonSkill = /^(?:(?:[只仅]\s*)?(?:翻译|解释)|(?:(?:only|just)\s+)?(?:translate|explain)|(?:quoted\s+)?example):(?=development-workflow:|dw-|check-updates\b)/i.test(head);
     let colonG = -1, colonW = -1, colonM = null;
-    for (let g = 0; g < groups.length && !colonM; g++) {
+    if (row[0].kind !== 'commaList') for (let g = 0; g < groups.length && !colonM; g++) {
       for (let wi = 0; wi < groups[g].words.length; wi++) {
         const wt = groups[g].words[wi].text;
         if (!wt.includes(':') && !wt.includes('：')) continue;
@@ -1587,10 +1600,45 @@ function parseGroup({ words, text, question, boundary, src }, out) {
   if (start < words.length) natural(prose(words.slice(start)), out);
 }
 
+// In a plain Git list, a collective ban affects exactly the commands to its left.
+// Reuse a parsed clause only while that mask is unchanged. Local restrictions,
+// mixed prose and command tails need the full forward grouping rules.
+function gitListActions(line) {
+  if (!/^git\s/i.test(line)) return;
+  const parts = line.split(/[,，]/), cache = new Map(), actions = [];
+  let sweepMask = 0;
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const raw = parts[i].trim();
+    let action = cache.get(raw);
+    if (action === undefined) {
+      const words = raw.split(/\s+/).map(word), text = prose(words);
+      if (/^git /i.test(text) && isGitCommandHead(text, true)) {
+        const out = [];
+        if (gitCommand(words, 0, '', out, { sweepMask }) !== words.length) return;
+        action = out[0] || null;
+      } else {
+        const ban = PATH_BAN.exec(text), target = { sep: ',' };
+        if (!ban || applyGitBan([target], 0, text, ban, words) || !target.sweepMask
+          || Object.keys(target).some(key => key !== 'sep' && key !== 'sweepMask')) return;
+        if (target.sweepMask & ~sweepMask) cache.clear();
+        sweepMask |= target.sweepMask;
+        action = null;
+      }
+      cache.set(raw, action);
+    }
+    if (action) actions.push(action);
+  }
+  return actions.reverse();
+}
+
 function analyze(prompt, bounded) {
   if (typeof prompt !== 'string' || !prompt || (bounded && prompt.length > RAW_PROMPT_LIMIT)) return { actions: [] };
   const { rows, hasSummary, length } = lexDocument(prompt), actions = [];
   if (bounded && length > PROMPT_LIMIT) return { actions, hasSummary };
+  if (rows[0]?.[0]?.kind === 'commaList') {
+    const list = gitListActions(prompt);
+    if (list) return { actions: list, hasSummary };
+  }
   const groups = selectGroups(rows);
   for (const group of groups) parseGroup(group, actions);
   if (actions.length === 1 && groups.length === 1 && !actions[0].git && !actions[0].id && ROUTES[0].pattern.test(groups[0].text)) actions[0].id = 'interaction';
