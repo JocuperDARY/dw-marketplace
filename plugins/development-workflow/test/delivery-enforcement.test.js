@@ -138,10 +138,12 @@ test('handoff checks cover hashes, snapshots, traversal, links and nested prose 
   const item = path.join(snap, 'raw.md');
   const check = () => checkHandoffDir(dir).ok;
   assert(!check());
+  fs.mkdirSync(dir, { recursive: true });
+  assert.equal(checkHandoffDir(dir).errors[0].rule, 'handoff');
   write(sums, Buffer.from([0xff, 0xfe]));
   assert.equal(checkHandoffDir(dir).errors[0].rule, 'binary-or-encoding');
   write(sums, '');
-  assert(!check());
+  assert.equal(checkHandoffDir(dir).errors[0].rule, 'checksum-empty');
   write(path.join(dir, 'notes/a.md'), 'clean');
   const record = sha('clean') + '  notes/a.md\n';
   write(sums, record);
@@ -185,6 +187,48 @@ test('handoff checks cover hashes, snapshots, traversal, links and nested prose 
   assert.equal(fs.readFileSync(item, 'utf8'), '[TODO]');
 });
 
+test('a root SHA256SUMS can cover both snapshot and backup bundles', ({ cwd }) => {
+  const dir = path.join(cwd, 'docs/handoff');
+  const snapshot = 'snapshots/v1/notes.md';
+  const backup = 'backups/b1/notes.md';
+  write(path.join(dir, snapshot), '[TODO]');
+  write(path.join(dir, backup), '[FIXME]');
+  const sums = path.join(dir, 'SHA256SUMS');
+  const record = sha('[TODO]') + '  ' + snapshot + '\n';
+  write(sums, record + sha('[FIXME]') + '  ' + backup + '\n');
+  assert(checkHandoffDir(dir).ok);
+  write(sums, record);
+  assert(checkHandoffDir(dir).errors.some(e => e.rule === 'backup' && e.file === backup));
+});
+
+test('bundle manifests seal archived files and sidecars while living Markdown stays visible', ({ cwd }) => {
+  const dir = path.join(cwd, 'docs/handoff');
+  const snap = path.join(dir, 'snapshots/v1');
+  const backup = path.join(dir, 'backups/b1');
+  const sidecar = sha('old') + '  historical.txt\n';
+  write(path.join(dir, 'index.md'), 'ready');
+  write(path.join(snap, 'notes.md'), '[TODO]');
+  write(path.join(snap, 'root-uncommitted.SHA256SUMS'), sidecar);
+  write(path.join(snap, 'SHA256SUMS'), sha('[TODO]') + '  notes.md\n' + sha(sidecar) + '  root-uncommitted.SHA256SUMS\n');
+  write(path.join(backup, 'nested/file.md'), '[FIXME]');
+  write(path.join(backup, 'SHA256SUMS'), sha('[FIXME]') + '  nested/file.md\n');
+  const result = checkHandoffDir(dir);
+  assert(result.ok);
+  assert.deepEqual(result.checked.sort(), ['backups/b1/SHA256SUMS', 'index.md', 'snapshots/v1/SHA256SUMS']);
+  const hasError = (rule, file) => checkHandoffDir(dir).errors.some(e => e.rule === rule && e.file === file);
+  write(path.join(backup, 'nested/file.md'), 'tampered');
+  assert(hasError('checksum', 'backups/b1/nested/file.md'));
+  write(path.join(backup, 'nested/file.md'), '[FIXME]');
+  write(path.join(snap, 'extra.txt'), 'unlisted');
+  assert(hasError('snapshot', 'snapshots/v1/extra.txt'));
+  fs.unlinkSync(path.join(snap, 'extra.txt'));
+  fs.mkdirSync(path.join(dir, 'snapshots/v2'));
+  assert(hasError('snapshot', 'snapshots/v2'));
+  fs.rmdirSync(path.join(dir, 'snapshots/v2'));
+  write(path.join(dir, 'index.md'), '[TODO]');
+  assert(hasError('placeholder', 'index.md'));
+});
+
 test('compaction is deterministic, limited to turn starts and unlocked by observed skill reads', ({ run, native, pre, post, state }) => {
   const route = fields => run('hooks/skill-router.js', ['--host=antigravity'], { ...native, invocationNum: 0, ...fields });
   post('dw-writing');
@@ -224,6 +268,10 @@ test('native pre-tool checks only deliverables, deduplicates warnings and plan o
     assert.deepEqual(Object.keys(out).sort(), ['decision', 'reason']);
     assert.equal(out.decision, 'deny');
   }
+  const backup = 'docs/handoff/backups/b1/notes.md';
+  assert.deepEqual(pre(backup, '[TODO]'), {});
+  hook('PostToolUse', { toolName: 'write_file', toolInput: { TargetFile: backup } });
+  assert.equal(read(state).handoffTouched, false);
   assert.equal(pre('README.md', '全绿').decision, 'deny');
   assert(Object.keys(read(state).warnedKeys).some(key => /readme\.md::/i.test(key)));
   assert.deepEqual(pre('./README.md', '全绿'), {});
@@ -380,6 +428,9 @@ test('each edit uses the original Markdown fence at its match or start line', ({
   write(file, '~~~\nrepeat\n~~~\nrepeat');
   assert.equal(hook('PreToolUse', { toolName: 'Edit', toolInput: {
     file_path: file, old_string: 'repeat', new_string: '[TODO]', replace_all: true,
+  } }).decision, 'deny');
+  assert.equal(hook('PreToolUse', { toolName: 'edit_file', toolInput: {
+    Path: file, Target: 'repeat', Replacement: '[TODO]',
   } }).decision, 'deny');
 });
 

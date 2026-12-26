@@ -166,21 +166,29 @@ function checkHandoffDir(directory, options = {}) {
   const key = file => fs.realpathSync.native(file);
   const manifest = path.join(root, 'SHA256SUMS');
   const snapshots = path.join(root, 'snapshots');
+  const sealedDirs = new Map();
+  const manifestKeys = new Set();
   const listed = new Set();
   const documents = [];
   let snapshotCount = 0;
-  function walk(dir, inSnapshots = false) {
+  function walk(dir, sealedKind = null) {
     for (const name of fs.readdirSync(dir)) {
       const file = path.join(dir, name);
       const stat = fs.lstatSync(file);
       if (stat.isSymbolicLink()) throw new Error('Linked entry refused');
-      const snapshot = inSnapshots || (dir === root && name.toLowerCase() === 'snapshots'
-        && fs.existsSync(snapshots) && key(file) === key(snapshots));
-      if (stat.isDirectory()) { walk(file, snapshot); continue; }
-      if (!stat.isFile() || (snapshot && !inSnapshots)) throw new Error('Invalid handoff entry');
-      if (inSnapshots) {
-        snapshotCount++;
-        if (!listed.has(key(file))) fail('snapshot', 'Snapshot missing from SHA256SUMS.', file);
+      if (stat.isDirectory()) {
+        walk(file, dir === root ? sealedDirs.get(key(file)) : sealedKind);
+        continue;
+      }
+      if (!stat.isFile()) throw new Error('Invalid handoff entry');
+      const fileKey = key(file);
+      if (manifestKeys.has(fileKey)) continue;
+      if (sealedKind) {
+        const snapshot = sealedKind === 'snapshots';
+        if (snapshot) snapshotCount++;
+        if (!listed.has(fileKey)) {
+          fail(snapshot ? 'snapshot' : 'backup', (snapshot ? 'Snapshot' : 'Backup') + ' missing from SHA256SUMS.', file);
+        }
       } else if (/\.md$/i.test(name)) {
         const content = fs.readFileSync(file);
         if (options.requireWrapupChecks || options.requireQualifiers) documents.push(content);
@@ -191,26 +199,27 @@ function checkHandoffDir(directory, options = {}) {
       }
     }
   }
-  try {
-    assertNoLinkedAncestors(path.parse(root).root, manifest);
-    if (!fs.lstatSync(manifest).isFile()) throw new Error('Missing regular SHA256SUMS');
-    checked.push(displayPath(root, manifest));
-    const sums = decodeText(fs.readFileSync(manifest));
+  function verifyManifest(baseDir, manifestFile) {
+    assertNoLinkedAncestors(path.parse(root).root, manifestFile);
+    if (!fs.lstatSync(manifestFile).isFile()) throw new Error('Missing regular SHA256SUMS');
+    checked.push(displayPath(root, manifestFile));
+    manifestKeys.add(key(manifestFile));
+    const sums = decodeText(fs.readFileSync(manifestFile));
     if (sums === null) {
-      fail('binary-or-encoding', 'Expected UTF-8 text.', manifest);
-      return report(errors, warnings, checked, options);
+      fail('binary-or-encoding', 'Expected UTF-8 text.', manifestFile);
+      return;
     }
     for (const line of sums.split(/\r?\n/)) {
       if (!line.trim()) continue;
       const m = /^([a-f0-9]{64}) [ *](.+)$/i.exec(line);
       if (!m || /[:\0]/.test(m[2]) || m[2].split(/[\\/]/).some(p => !p || (p !== '.' && /[. ]$/.test(p)))) {
-        fail('checksum-entry', 'Malformed or unsafe SHA256SUMS entry.', manifest);
+        fail('checksum-entry', 'Malformed or unsafe SHA256SUMS entry.', manifestFile);
         continue;
       }
-      const file = path.resolve(root, m[2].replace(/\\/g, '/'));
+      const file = path.resolve(baseDir, m[2].replace(/\\/g, '/'));
       try {
-        assertNoLinkedAncestors(root, file);
-        if (!isWithin(root, file) || !fs.lstatSync(file).isFile()) throw new Error('Expected a regular file');
+        assertNoLinkedAncestors(baseDir, file);
+        if (!isWithin(baseDir, file) || !fs.lstatSync(file).isFile()) throw new Error('Expected a regular file');
         const digest = crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
         if (digest !== m[1].toLowerCase()) fail('checksum', 'SHA-256 mismatch.', file);
         else listed.add(key(file));
@@ -218,7 +227,38 @@ function checkHandoffDir(directory, options = {}) {
         fail('checksum-entry', 'Missing, linked or unreadable SHA256SUMS target.', file);
       }
     }
-    if (!listed.size) fail('checksum-empty', 'SHA256SUMS requires a valid entry.', manifest);
+  }
+  try {
+    assertNoLinkedAncestors(path.parse(root).root, root);
+    const hasRootManifest = fs.existsSync(manifest);
+    if (hasRootManifest) verifyManifest(root, manifest);
+    for (const kind of ['snapshots', 'backups']) {
+      const dir = path.join(root, kind);
+      const stat = fs.lstatSync(dir, { throwIfNoEntry: false });
+      if (!stat) continue;
+      if (!stat.isDirectory()) throw new Error('Expected a handoff directory');
+      const dirKey = key(dir);
+      sealedDirs.set(dirKey, kind);
+      const covered = new Set();
+      if (kind === 'snapshots' && hasRootManifest) {
+        for (const file of listed) {
+          if (isWithin(dirKey, file)) covered.add(path.relative(dirKey, file).split(path.sep, 1)[0]);
+        }
+      }
+      for (const name of fs.readdirSync(dir)) {
+        const bundle = path.join(dir, name);
+        const child = fs.lstatSync(bundle);
+        if (child.isSymbolicLink()) throw new Error('Linked entry refused');
+        if (!child.isDirectory()) continue;
+        const local = path.join(bundle, 'SHA256SUMS');
+        if (fs.existsSync(local)) verifyManifest(bundle, local);
+        else if (kind === 'snapshots' && !covered.has(name)) {
+          fail('snapshot', 'Missing snapshot SHA256SUMS.', bundle);
+        }
+      }
+    }
+    if (!manifestKeys.size) throw new Error('Missing SHA256SUMS');
+    if (!listed.size) fail('checksum-empty', 'SHA256SUMS requires a valid entry.', hasRootManifest ? manifest : root);
     walk(root);
     if (options.requireWrapupChecks || options.requireQualifiers) {
       requireEvidence(documents.join('\n'), options, fail);

@@ -172,7 +172,7 @@ function classify(file, payload, env) {
   if (!target) return {};
   const key = target.replace(/\\/g, '/').toLowerCase();
   const relative = path.relative(root, target).replace(/\\/g, '/').toLowerCase();
-  const handoff = /^docs\/handoff\/(?!snapshots(?:\/|$))/.test(relative);
+  const handoff = /^docs\/handoff\/(?!(?:snapshots|backups)(?:\/|$))/.test(relative);
   const nested = /(?:^|\/)(?:skills|test)\//.test(relative);
   const sameDir = process.platform === 'win32'
     ? path.dirname(target).toLowerCase() === cwd.toLowerCase()
@@ -194,7 +194,8 @@ function readSource(file) {
   return '';
 }
 
-function candidate(args, file, editing) {
+function candidate(args, file, name) {
+  const editing = name !== 'write' && name !== 'write_file';
   const parts = [args, args.Edits, args.edits, args.ReplacementChunks].flat().filter(Boolean);
   const snippets = [];
   let source = editing ? readSource(file) : '';
@@ -211,7 +212,7 @@ function candidate(args, file, editing) {
       const lines = source.split('\n');
       if (line <= lines.length) offset = lines.slice(0, line - 1).join('\n').length + (line > 1 ? 1 : 0);
     }
-    const all = match && (part.replace_all || part.AllowMultiple || args.AllowMultiple);
+    const all = Boolean(match && (name === 'edit_file' || part.replace_all || part.AllowMultiple || args.AllowMultiple));
     let inside = '';
     if (offset > 0) {
       const before = pos => checks().scanMarkdown(source.slice(0, source.lastIndexOf('\n', pos - 1) + 1)).fence;
@@ -342,7 +343,7 @@ function checkTool(event, payload, env, host) {
   const errors = [], warnings = [];
   for (const target of targets) {
     const snippets = patch ? patchSnippets(target)
-      : candidate(args, target.path, name !== 'write' && name !== 'write_file');
+      : candidate(args, target.path, name);
     const options = {};
     if (target.local) {
       try {
