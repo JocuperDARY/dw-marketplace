@@ -336,6 +336,13 @@ function selectUniqueLine(text, pattern, label) {
   return matches[0];
 }
 
+function readRepoReleaseHistory() {
+  const changelogPath = path.join(repoRoot, 'CHANGELOG.md');
+  return fs.existsSync(changelogPath)
+    ? fs.readFileSync(changelogPath, 'utf8')
+    : fs.readFileSync(path.join(repoRoot, 'README.md'), 'utf8');
+}
+
 function npmCli() {
   const candidates = [process.env.npm_execpath, path.join(path.dirname(node), 'node_modules', 'npm', 'bin', 'npm-cli.js')];
   const resolved = candidates.find(candidate => candidate && fs.existsSync(candidate) && /npm-cli\.js$/i.test(candidate));
@@ -1236,6 +1243,14 @@ test('development-workflow manifests and README agree on version and skill count
   assert.strictEqual(packageJson.description, marketplaceEntry.description);
   assert.match(readme, new RegExp(`development-workflow.*${packageJson.version}`));
   assert(readme.includes(skillDescription));
+  assert(fs.existsSync(path.join(repoRoot, 'CHANGELOG.md')), 'expected root CHANGELOG.md');
+  assert(readme.includes('(./CHANGELOG.md)'), 'README.md must link to ./CHANGELOG.md');
+  assert(Buffer.byteLength(readme, 'utf8') <= 12288, 'root README.md must stay <= 12288 UTF-8 bytes');
+  const readmeDelivery = require('../skills/dw-tooling/scripts/check-delivery.js').checkDeliveryText(readme, {
+    file: path.join(repoRoot, 'README.md'),
+    strictWarn: true,
+  });
+  assert.strictEqual(readmeDelivery.ok, true, JSON.stringify(readmeDelivery));
 });
 
 test('documentation states evidence boundaries and manager entry points', () => {
@@ -1607,6 +1622,7 @@ test('v3.19 collaboration scheduling, composite seats, and cache-TTL diagnosis s
 
   if (isRepositoryCheckout) {
     const readme = fs.readFileSync(path.join(repoRoot, 'README.md'), 'utf8');
+    const releaseHistory = readRepoReleaseHistory();
     const dwTableRow = selectUniqueLine(
       readme,
       /^\|\s*\[development-workflow\]\(\.\/plugins\/development-workflow\/\)\s*\|/,
@@ -1619,7 +1635,7 @@ test('v3.19 collaboration scheduling, composite seats, and cache-TTL diagnosis s
       `README plugin table version cell (${dwTableCells[2]}) must equal package.json (${packageJson.version})`,
     );
     const readmeReleaseBlock = selectBlock(
-      readme,
+      releaseHistory,
       readmeV319StartRe,
       readmeNextPluginRe,
       `README.md release note for development-workflow ${v319InitialRelease} (v3.19)`,
@@ -1991,8 +2007,9 @@ test('v3.20 anti-drift, blast-radius sweep, fidelity, and wrap-up gates stay ven
 
   if (isRepositoryCheckout) {
     const readme = fs.readFileSync(path.join(repoRoot, 'README.md'), 'utf8');
+    const releaseHistory = readRepoReleaseHistory();
     const readmeV320Block = selectBlock(
-      readme,
+      releaseHistory,
       readmeV320StartRe,
       readmeNextPluginRe,
       `README.md release note for development-workflow ${v320InitialRelease} (v3.20)`,
@@ -2143,11 +2160,11 @@ test('v3.21 structural payload caps, hygiene checks, and release notes stay vend
   assert(release, 'dated changelog entry must identify the original plugin release');
   const targets = [['hub 3.21', hubV321Row], ['changelog 3.21', changelogV321]];
   if (isRepositoryCheckout) {
-    const readme = fs.readFileSync(path.join(repoRoot, 'README.md'), 'utf8');
+    const releaseHistory = readRepoReleaseHistory();
     const start = new RegExp('^\\*\\*development-workflow ' + release[1].replaceAll('.', '\\.') + '\\*\\*');
     const end = /^\*\*[^\s*]+ \d+\.\d+\.\d+(?:\s*\/\s*[^\s*]+ \d+\.\d+\.\d+)*\*\*/;
     const selectRelease = text => selectBlock(text, start, end, 'README 3.21', { requireBodyAfterStart: true });
-    const readmeV321Block = selectRelease(readme);
+    const readmeV321Block = selectRelease(releaseHistory);
     const header = readmeV321Block.split('\n')[0];
     assert(header.endsWith('（方法论总纲 [development-workflow](./plugins/development-workflow/skills/development-workflow/SKILL.md) v3.21）：'));
     assert.strictEqual(readmeV321Block.match(/^- /gm)?.length, 3);
@@ -2326,10 +2343,11 @@ test('v3.22 capability-verified autonomous write execution and host-neutral brid
     assert.strictEqual(entries.length, 1);
     assert.strictEqual(entries[0].version, pkg.version);
     const readme = fs.readFileSync(path.join(repoRoot, 'README.md'), 'utf8');
+    const releaseHistory = readRepoReleaseHistory();
     const tableRow = selectUniqueLine(readme, /^\| \[development-workflow\]\(\.\/plugins\/development-workflow\/\) \|/, 'README version');
     assert.strictEqual(tableRow.split('|')[2].trim(), pkg.version);
     const header = new RegExp('^\\*\\*development-workflow ' + release[1].replaceAll('.', '\\.') + '\\*\\*');
-    const note = selectBlock(readme, header, /^\*\*[^\s*]+ \d+\.\d+\.\d+\b/, 'README 3.22', { requireBodyAfterStart: true });
+    const note = selectBlock(releaseHistory, header, /^\*\*[^\s*]+ \d+\.\d+\.\d+\b/, 'README 3.22', { requireBodyAfterStart: true });
     assert(note.split('\n')[0].endsWith('（方法论总纲 [development-workflow](./plugins/development-workflow/skills/development-workflow/SKILL.md) v3.22）：'));
     assert.strictEqual(note.match(/^- /gm)?.length, 3);
     assert(note.trimEnd().endsWith('本次保留现有技能 ID、路由协议与脚本接口。真实宿主激活验证继续暂缓。'));
@@ -2489,11 +2507,11 @@ test('published skills and rules pass anonymization and vendor-neutrality guards
   const trackedExts = new Set(['.md', '.json', '.js', '.cjs', '.mjs', '.ts', '.cs', '.py', '.ps1', '.sh']);
   const scannedFiles = walkTextFiles(pluginRoot, trackedExts);
   if (isRepositoryCheckout) {
-    for (const extra of [path.join(repoRoot, 'README.md'), path.join(repoRoot, '.claude-plugin', 'marketplace.json')]) {
+    for (const extra of [path.join(repoRoot, 'README.md'), path.join(repoRoot, 'CHANGELOG.md'), path.join(repoRoot, '.claude-plugin', 'marketplace.json')]) {
       if (fs.existsSync(extra)) scannedFiles.push(extra);
     }
   } else {
-    skipTest('root README.md and marketplace.json are not part of the published package');
+    skipTest('root README.md, CHANGELOG.md, and marketplace.json are not part of the published package');
   }
   assert(scannedFiles.length > 0, 'expected shipped plugin source, test, and markdown files');
 
@@ -2522,8 +2540,9 @@ test('published skills and rules pass anonymization and vendor-neutrality guards
     ...walkMarkdownFiles(path.join(pluginRoot, 'rules')),
   ];
   if (isRepositoryCheckout) {
-    const rootReadme = path.join(repoRoot, 'README.md');
-    if (fs.existsSync(rootReadme)) markdownFiles.push(rootReadme);
+    for (const extra of [path.join(repoRoot, 'README.md'), path.join(repoRoot, 'CHANGELOG.md')]) {
+      if (fs.existsSync(extra)) markdownFiles.push(extra);
+    }
   }
   assert(markdownFiles.length > 0, 'expected shipped skill and rule markdown files');
 
