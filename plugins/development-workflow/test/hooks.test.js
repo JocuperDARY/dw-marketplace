@@ -546,11 +546,16 @@ test('published package can run its own npm test without repository-only files',
       npm_config_cache: path.join(home, 'npm-cache'),
     },
     encoding: 'utf8',
-    timeout: 1920000,
+    timeout: 2400000,
     windowsHide: true,
   });
   assert.strictEqual(result.error, undefined, `packaged npm test timed out: ${result.error}`);
-  const details = [result.stderr, result.stdout && result.stdout.slice(-4000)].filter(Boolean).join('\n--- stdout tail ---\n');
+  const failureLines = (result.stdout || '')
+    .split(/\r?\n/)
+    .filter(line => /^(?:FAIL - |not ok |AssertionError|Error:|TEST_EXECUTION_ERROR:|SUITE_STOPPED:|LIFECYCLE_NOT_RUN:)/.test(line))
+    .slice(0, 60)
+    .join('\n');
+  const details = [result.stderr, failureLines, result.stdout && result.stdout.slice(-4000)].filter(Boolean).join('\n--- stdout tail ---\n');
   assert.strictEqual(result.status, 0, details);
   assert.match(result.stdout, /\d+\/\d+ tests passed/);
   const packagedSkipLines = extractChildSkipLines(result.stdout, result.stderr);

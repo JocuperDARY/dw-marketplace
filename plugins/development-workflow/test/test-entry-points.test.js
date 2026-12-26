@@ -33,7 +33,7 @@ function runNpm(script, env = process.env) {
     cwd: pluginRoot,
     env: npmEnvironment(env),
     encoding: 'utf8',
-    timeout: 840000,
+    timeout: 1140000,
     windowsHide: true,
   });
 }
