@@ -212,10 +212,22 @@ function fenceBefore(prefix, line) {
   return checks().scanMarkdown(prefix + leading + 'x').fence;
 }
 
+// Use the real container for every changed line, without checking retained prose.
+function changedProse(prefix, text) {
+  if (!prefix || text.includes('\0')) return text;
+  const start = prefix.split('\n').length - 1;
+  const lines = text.split(/\r\n?|\n/);
+  const prose = [];
+  checks().scanMarkdown(prefix + text, index => {
+    if (index >= start) prose.push(lines[index - start]);
+  });
+  return prose.join('\n');
+}
+
 function candidate(args, file, name) {
   const editing = name !== 'write' && name !== 'write_file';
   const parts = [args, args.Edits, args.edits, args.ReplacementChunks].flat().filter(Boolean);
-  const snippets = [];
+  const snippets = new Set();
   let source = editing ? readSource(file) : '';
   for (const part of parts) {
     const text = part.Replacement ?? part.ReplacementContent ?? part.new_string
@@ -231,27 +243,25 @@ function candidate(args, file, name) {
       if (line <= lines.length) offset = lines.slice(0, line - 1).join('\n').length + (line > 1 ? 1 : 0);
     }
     const all = Boolean(match && (name === 'edit_file' || part.replace_all || part.AllowMultiple || args.AllowMultiple));
-    const contexts = new Map();
+    const contexts = new Set();
     const inspect = pos => {
-      if (pos <= 0) return contexts.set('', text);
+      if (pos <= 0) return snippets.add(text);
       const start = source.lastIndexOf('\n', pos - 1) + 1;
+      const prefix = source.slice(0, start);
       const retained = source.slice(start, match ? pos : undefined);
-      const inside = fenceBefore(source.slice(0, start), match ? retained + text : retained);
-      const quote = inside.startsWith('>') ? /^(?: {0,3}>[ \t]?)+/.exec(retained)?.[0] : '';
-      contexts.set(inside, (quote || '') + text);
+      if (all) contexts.add(fenceBefore(prefix, retained + text));
+      const leading = match ? retained : /^(?:[ \t]*>)*[ \t]*/.exec(retained)[0];
+      snippets.add(changedProse(prefix + leading, text));
     };
     inspect(offset);
     if (all) {
       const hasFence = /`{3,}|~{3,}/.test(text);
       for (let i = source.indexOf(match); i >= 0; i = source.indexOf(match, i + match.length)) {
-        if (!hasFence && contexts.has('')) break;
+        if (!hasFence && snippets.has(text)) break;
         if (i !== offset) inspect(i);
         // Mixed delimiters need a prose check as well as any fence the edit could close.
-        if (contexts.size > 1) contexts.set('', text);
+        if (contexts.size > 1) snippets.add(text);
       }
-    }
-    for (const [inside, replacement] of contexts) {
-      snippets.push(inside ? [inside, replacement, inside].join('\n') : text);
     }
     if (all) source = source.replaceAll(match, () => text);
     else if (match && offset >= 0 && source.startsWith(match, offset)) {
@@ -315,9 +325,8 @@ function patchSnippets({ path: file, additions, source: original }) {
       if (!line.startsWith('+')) continue;
       const added = [line.slice(1)];
       while (hunk[i]?.startsWith('+')) added.push(hunk[i++].slice(1));
-      const fence = hunk.eof && offset < 0 ? '' : fenceBefore(before, added[0]);
       const text = added.join('\n');
-      snippets.push(fence ? [fence, text, fence].join('\n') : text);
+      snippets.push(hunk.eof && offset < 0 ? text : changedProse(before, text));
       before += text + '\n';
     }
     if (offset >= 0) {

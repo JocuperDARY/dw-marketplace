@@ -499,6 +499,50 @@ test('each edit uses the original Markdown fence at its match or start line', ({
   } }), {});
 });
 
+test('a literal quote in a list fence leaves subsequent placeholders visible', () => {
+  const text = '- Example\n  ~~~md\n  > quote\n  ~~~\n\n[TODO] [link](missing.md)\n\n~~~md\nfoo\n~~~';
+  assert(checkDeliveryText(text).errors.some(issue => issue.rule === 'placeholder'));
+});
+
+test('multiline edits and patch additions inspect prose that exits a list or quote fence', ({ cwd, run, hook }) => {
+  const file = path.join(cwd, 'README.md');
+  const pre = (host, tool_name, tool_input) => run(gate, ['--host=' + host], {
+    cwd, hook_event_name: 'PreToolUse', tool_name, tool_input,
+  });
+  for (const [opener, indent, tail, deny] of [
+    ['- ', '  ', '  [TODO]\n  ~~~', false],
+    ['- ', '  ', '- [TODO]', true],
+    ['- ', '  ', '\n[TODO]', true],
+    ['> > ', '> > ', '> > [TODO]\n> > ~~~', false],
+    ['> > ', '> > ', '> [TODO]', true],
+  ]) {
+    const edit = { old_string: 'code\n' + indent + '~~~', new_string: 'ok\n' + tail };
+    write(file, opener + '~~~md\n' + indent + edit.old_string);
+    const command = ['*** Begin Patch', '*** Update File: README.md', '@@',
+      '-' + indent + 'code', '-' + indent + '~~~', '+' + indent + 'ok',
+      ...tail.split('\n').map(line => '+' + line), '*** End Patch'].join('\n');
+    for (const result of [
+      pre('claude', 'Edit', { file_path: file, ...edit }),
+      pre('claude', 'MultiEdit', { file_path: file, edits: [edit] }),
+      pre('codex', 'apply_patch', { command }),
+    ]) {
+      if (!deny) assert.deepEqual(result, {});
+      else {
+        assert.equal(result.hookSpecificOutput?.permissionDecision, 'deny');
+        assert.match(result.hookSpecificOutput.permissionDecisionReason, /placeholder/);
+      }
+    }
+    const native = hook('PreToolUse', { toolName: 'edit_file', toolInput: {
+      Path: file, Target: edit.old_string, Replacement: edit.new_string,
+    } });
+    if (!deny) assert.deepEqual(native, {});
+    else {
+      assert.equal(native.decision, 'deny');
+      assert.match(native.reason, /placeholder/);
+    }
+  }
+});
+
 test('Stop consumes each handoff warning once and only clears normally completed turns', ({ cwd, hook, pre, state }) => {
   const file = 'docs/handoff/notes.md';
   const stop = fields => hook('Stop', { last_assistant_message: 'ok', ...fields });
@@ -849,6 +893,34 @@ test('companion sync restores prior skills if the final workspace update fails',
   assert.equal(fs.readFileSync(custom, 'utf8'), 'must survive');
   assert(!fs.existsSync(options.target));
   assert(!fs.existsSync(manifest));
+});
+
+test('fresh rollback preserves the installed replacement directory after staging cleanup', ({ home, cwd }) => {
+  const install = require('../skills/dw-tooling/scripts/install-antigravity-plugin');
+  const env = { ...process.env, HOME: home, USERPROFILE: home };
+  const options = install.parse(['--skills-mode', 'companion', '--sync-companion-skills',
+    '--workspace', cwd, '--execute'], env);
+  const config = path.join(home, '.gemini/config');
+  const live = path.join(config, 'skills/dw-writing');
+  const manifest = path.join(cwd, '.agents/plugins.json');
+  const rename = fs.renameSync;
+  let inode, saved;
+  try {
+    fs.renameSync = (from, to) => {
+      if (to !== manifest) return rename(from, to);
+      inode = fs.statSync(live, { bigint: true }).ino;
+      const runId = from.slice(manifest.length + 1);
+      saved = path.join(config, 'skills-archive', runId + '-rolled-back', 'dw-writing');
+      throw new Error('manifest failure');
+    };
+    assert.throws(() => install.run(options, env), error =>
+      error.message === 'manifest failure' && error.details.rollbackComplete && error.details.archive === null);
+  } finally { fs.renameSync = rename; }
+  assert(!fs.existsSync(live));
+  assert.equal(fs.statSync(saved, { bigint: true }).ino, inode);
+  assert.deepEqual(fs.readFileSync(path.join(saved, 'SKILL.md')),
+    fs.readFileSync(path.join(plugin, 'skills/dw-writing/SKILL.md')));
+  assert(!fs.readdirSync(config).some(name => name.startsWith('.dw-sync-')));
 });
 
 for (const both of [false, true]) test('rollback restores the archive and quarantines ' +

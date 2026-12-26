@@ -553,19 +553,21 @@ function quarantineEdits(current, id, quarantine, rollbackErrors, quarantined) {
   rollbackErrors.push('quarantined local edits: ' + saved);
 }
 
-function restoreCompanion(swap, quarantine, rollbackErrors, quarantined) {
+function restoreCompanion(swap, rolledBack, quarantine, rollbackErrors, quarantined) {
   guard(swap.dir);
   if (swap.installed) {
-    // The staged directory was renamed into place. Its verified raw snapshot
-    // is the baseline. Check again after rename to catch a late local edit.
+    // Keep the live directory outside staging so late writes through open descriptors survive.
     const unchanged = dir => {
       try { return same(snapshot(dir), swap.desired); }
       catch { return false; } // Preserve unreadable or newly linked contents too.
     };
     let current = swap.dir;
     if (unchanged(current)) {
-      renameSyncWithRetry(current, swap.staged);
-      current = swap.staged;
+      const saved = path.join(rolledBack, swap.id);
+      guard(saved);
+      fs.mkdirSync(rolledBack, { recursive: true, mode: 0o700 });
+      renameSyncWithRetry(current, saved);
+      current = saved;
     }
     if (current === swap.dir || !unchanged(current)) {
       quarantineEdits(current, swap.id + '-replacement', quarantine, rollbackErrors, quarantined);
@@ -726,6 +728,7 @@ function run({ target: rawTarget, workspace: rawWorkspace, dryRun, dedupe,
   let stagedManifest = false;
   let primaryError = null;
   const quarantine = path.join(skillsArchive, runId + '-quarantine');
+  const rolledBack = path.join(skillsArchive, runId + '-rolled-back');
   const rollbackErrors = [], cleanupErrors = [], quarantined = [];
   let rollbackComplete = true;
 
@@ -850,7 +853,7 @@ function run({ target: rawTarget, workspace: rawWorkspace, dryRun, dedupe,
     if (!committed) {
       for (const swap of swaps.reverse()) {
         try {
-          restoreCompanion(swap, quarantine, rollbackErrors, quarantined);
+          restoreCompanion(swap, rolledBack, quarantine, rollbackErrors, quarantined);
           if (rollbackErrors.length) rollbackComplete = false;
         } catch (err) {
           rollbackComplete = false;

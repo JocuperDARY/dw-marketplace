@@ -4,7 +4,7 @@ const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { checkSkillStructure, frontmatter, markdownTargets } = require('../skills/dw-tooling/scripts/check-skill-structure.js');
+const { checkSkillStructure, frontmatter, markdownTargets, scanMarkdown } = require('../skills/dw-tooling/scripts/check-skill-structure.js');
 const catalogPath = 'skills/dw-tooling/references/automation-coverage.json';
 
 function coverageEntry(overrides = {}) {
@@ -319,6 +319,16 @@ const cases = [
     put('rules/test.md', 'Sample\n\n    [sample](missing.md)\n\t[tab](missing.md)\n\n   [real](broken.md)\n');
     const issues = checkSkillStructure(options).issues.filter(issue => issue.code.startsWith('LINK_'));
     assert.deepStrictEqual(issues.map(issue => [issue.code, issue.detail]), [['LINK_MISSING', 'broken.md']]);
+  }],
+  ['keeps literal quote markers inside list fences and scans the following prose', () => {
+    const text = '- Example\n  ~~~md\n  > quote\n  ~~~\n\n[TODO] [link](missing.md)\n\n~~~md\nfoo\n~~~';
+    const result = scanMarkdown(text);
+    assert.strictEqual(result.unclosedLine, 0);
+    assert.strictEqual(result.prose.trim(), '- Example\n\n[TODO] [link](missing.md)');
+    assert.deepStrictEqual(markdownTargets(text), ['missing.md']);
+    const shallower = scanMarkdown('> > - ~~~md\n> >   code\n>   ~~~md\n> [TODO]\n>   ~~~');
+    assert.strictEqual(shallower.prose, '');
+    assert.strictEqual(shallower.unclosedLine, 0);
   }],
   ['recognizes longer matching fences, inline spans, indentation and unclosed blocks', () => {
     const outside = '[c](../../outside.md)';

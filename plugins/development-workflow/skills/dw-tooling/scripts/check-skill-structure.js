@@ -102,27 +102,36 @@ function lfBytes(content) {
   return Buffer.byteLength(content.replace(/\r\n/g, '\n'), 'utf8');
 }
 
-function scanMarkdown(content) {
+function scanMarkdown(content, onProse) {
   let fence = '';
   let openingLine = 0, fenceDepth = 0, listIndent = 0;
   let anonymousStart = -1;
   const prose = [];
   const lines = content.split(/\r\n?|\n/);
   for (const [index, line] of lines.entries()) {
-    const quote = /^(?: {0,3}>[ \t]?)*/.exec(line)[0];
-    const depth = quote.split('>').length - 1;
-    const body = line.slice(quote.length);
     if (fence) {
+      // Any further quote markers are literal code, including their indentation.
+      let body = line, depth = 0;
+      while (depth < fenceDepth) {
+        const quote = /^ {0,3}>[ \t]?/.exec(body);
+        if (!quote) break;
+        body = body.slice(quote[0].length);
+        depth++;
+      }
       const close = /^( *)(`{3,}|~{3,})[ \t]*$/.exec(body);
       if (depth === fenceDepth && close && close[1].length <= listIndent + 3 && close[2].startsWith(fence)) {
         fence = '';
         continue;
       }
-      if (depth >= fenceDepth && (!listIndent || !body.trim() || body.search(/\S/) >= listIndent)) continue;
+      if (depth === fenceDepth && (!listIndent || !body.trim() || body.search(/\S/) >= listIndent)) continue;
       // The quote or list item ended. Inspect this line in its own context.
       fence = '';
       fenceDepth = 0;
+      listIndent = 0;
     }
+    const quote = /^(?: {0,3}>[ \t]?)*/.exec(line)[0];
+    const depth = quote.split('>').length - 1;
+    const body = line.slice(quote.length);
     const item = /^ {0,3}(?:[-*+]|\d+[.)])\s+/.exec(body);
     if (item) listIndent = item[0].length;
     else if (body.trim() && body.search(/\S/) < listIndent) listIndent = 0;
@@ -133,6 +142,7 @@ function scanMarkdown(content) {
       openingLine = index + 1;
       anonymousStart = marker[2].trim() ? -1 : index;
     } else {
+      onProse?.(index);
       prose.push(line);
     }
   }
