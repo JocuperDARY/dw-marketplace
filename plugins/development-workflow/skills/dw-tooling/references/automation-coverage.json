@@ -3,11 +3,25 @@
   "scope": "Inventory of production source under hooks/ and skills/*/scripts/. Test references identify registered checks, not evidence that they ran or that every behavior is covered. Enforcement describes the implementation boundary; it does not activate an adapter or establish host acceptance.",
   "entries": [
     {
+      "path": "hooks/delivery-gate.js",
+      "owner": "dw-writing",
+      "enforcement": "opt-in-runtime",
+      "tests": ["test/delivery-enforcement.test.js", "test/runtime-v5.test.js"],
+      "limits": "Checks selected tool payloads and bounded final replies when hooks run. Missing transcripts and unavailable state can prevent enforcement."
+    },
+    {
+      "path": "skills/dw-tooling/scripts/check-delivery.js",
+      "owner": "dw-tooling",
+      "enforcement": "validation",
+      "tests": ["test/delivery-enforcement.test.js"],
+      "limits": "Checks visible prose and local handoff checksums. Heuristics cannot establish privacy, authenticity or evidence quality."
+    },
+    {
       "path": "skills/dw-tooling/scripts/install-antigravity-plugin.js",
       "owner": "dw-tooling",
       "enforcement": "opt-in-runtime",
-      "tests": ["test/hook-maintenance.test.js", "test/hooks.test.js"],
-      "limits": "Explicit local installation and optional loose-skill archival. Path checks cannot prevent concurrent replacement or verify host loading."
+      "tests": ["test/hook-maintenance.test.js", "test/hooks.test.js", "test/delivery-enforcement.test.js"],
+      "limits": "Explicit local installation and optional verified loose-skill archival and synchronization. Path checks cannot prevent concurrent replacement or verify host loading."
     },
     {
       "path": "hooks/rules-migrate.js",
@@ -27,15 +41,15 @@
       "path": "hooks/session-start.js",
       "owner": "development-workflow",
       "enforcement": "advisory",
-      "tests": ["test/hooks.test.js", "test/hook-maintenance.test.js", "test/runtime-v5.test.js"],
-      "limits": "Emits session and repository context when the host invokes the hook (and claims a bounded per-conversation scratch marker on Antigravity); no task execution or host-installation guarantee."
+      "tests": ["test/hooks.test.js", "test/hook-maintenance.test.js", "test/runtime-v5.test.js", "test/delivery-enforcement.test.js"],
+      "limits": "Checks companion digests, resets compacted turn state and emits session context when the host invokes the hook (and claims a bounded per-conversation scratch marker on Antigravity); no task execution or host-installation guarantee."
     },
     {
       "path": "hooks/skill-router.js",
       "owner": "development-workflow",
       "enforcement": "advisory",
-      "tests": ["test/hooks.test.js", "test/hook-maintenance.test.js", "test/runtime-v5.test.js"],
-      "limits": "Suggests registered skills from prompt signals (and once backfills <dw-session> for pre-existing Antigravity conversations missing a session scratch marker); routing text is not an execution gate."
+      "tests": ["test/hooks.test.js", "test/hook-maintenance.test.js", "test/runtime-v5.test.js", "test/delivery-enforcement.test.js"],
+      "limits": "Resets delivery state on compaction and suggests registered skills from prompt signals (and once backfills <dw-session> for pre-existing Antigravity conversations missing a session scratch marker); routing text is not an execution gate."
     },
     {
       "path": "hooks/task-utils.js",

@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "algorithm": "SHA-256",
+  "eol": "lf",
+  "skills": {
+    "check-updates": "27f9f8ba0262778a493d9124e1ad7d8c616c504d28213e08da7e8a4c50065527",
+    "development-workflow": "0b6b7001729873ea90f985ec9f5f65b9f573379325df3e321ac0d3ce2db5671a",
+    "dw-collaboration": "8227d798c827c1f5157dbed68fd7f11f9ad2a6f9e856fd045fed9c559ff04754",
+    "dw-debugging": "81fd7ba6f0b58d3cf0c65233a3742506eebcd2b238e71b950de5305e00cdbd59",
+    "dw-diagnosis": "61b60c5680ecc7fca59a1721965af29c660ee19ed47276caed0e09eef8af270a",
+    "dw-file-governance": "d4df54da83a31d33dbbeb4724734f1162af6c84e303465a9816762e319f5083e",
+    "dw-handoff": "892b2acf32f0898256a00fe72dec3106ed2353c3db509611308992a7c6ed2953",
+    "dw-implementation": "6fe0a40be3068846884383706540e085b808ac66d8773e45329d5eef54723f1e",
+    "dw-interaction": "d0360004a3c98c088af16cccef61a909d1edf1437c9a7590b125dd9c424be5d5",
+    "dw-optimization": "4ca793448c0fca727363c1c9ad585b76e5a267952dcc87eb1875dd93e54e6f60",
+    "dw-planning": "9204fabfd013f28d6bfb1a20d51e12a0eea0986d26acf5eb23643a031b3fee86",
+    "dw-reference": "57f57b29b3329e04a1c3de3e8b36fbdb8763da3d40604a558cf4c5fd20db97ec",
+    "dw-tooling": "e75d181ad5b3b0b651bab68a8533341503f20d66096cbad560e6129641852d46",
+    "dw-verification": "d6d6bc49943de4d781dd7a28692091df9fbec7b7ad39e2b911fcb98961d25da3",
+    "dw-wrapup": "37ef65254b7211cd36561723a743803e55fa892ffbea55885b8f06387eec59b8",
+    "dw-writing": "05b3b0b888784aa3c6c1190566b0cf69769559e6a380b640bb37e3afb274b55a"
+  }
+}

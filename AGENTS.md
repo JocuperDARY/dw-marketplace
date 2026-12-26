@@ -13,7 +13,7 @@ plugins/
 
 ## Working on development-workflow
 
-- hooks/ — Session lifecycle (SessionStart, UserPromptSubmit)
+- hooks/ — Session lifecycle (SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, Stop)
 - skills/ — 1 core hub + 15 sub-skills
 - rules/ — Domain knowledge (coding style, security, testing)
 

@@ -16,5 +16,42 @@
         "timeout": 5
       }
     ]
+  },
+  "dw-delivery-pre-tool": {
+    "PreToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./hooks/delivery-gate.js --host=antigravity --event=PreToolUse",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  },
+  "dw-delivery-post-tool": {
+    "PostToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./hooks/delivery-gate.js --host=antigravity --event=PostToolUse",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  },
+  "dw-delivery-stop": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./hooks/delivery-gate.js --host=antigravity --event=Stop",
+        "timeout": 10
+      }
+    ]
   }
 }

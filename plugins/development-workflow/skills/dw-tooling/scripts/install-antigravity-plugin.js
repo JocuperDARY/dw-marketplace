@@ -30,6 +30,8 @@ const REQUIRED_COMPANION_FILES = [
   'hooks/session-rules.js',
   'hooks/session-start.js',
   'hooks/skill-router.js',
+  'hooks/delivery-gate.js',
+  'hooks/skill-hashes.json',
   'hooks/tool-inventory.js',
   'rules/development-workflow.md',
   'rules/rules-selection.md',
@@ -40,6 +42,8 @@ const REQUIRED_COMPANION_FILES = [
   'rules/security-pentest.md',
   'rules/testing-methodology.md',
 ];
+const COMPANION_RUNTIME = ['check-delivery.js', 'check-skill-structure.js']
+  .map(name => 'lib/dw-tooling/scripts/' + name);
 const REQUIRED_BUNDLED_FILES = [
   ...REQUIRED_COMPANION_FILES,
   ...SKILL_IDS.map(id => 'skills/' + id + '/SKILL.md'),
@@ -74,7 +78,7 @@ function renameSyncWithRetry(from, to, { attempts = process.platform === 'win32'
 }
 
 function isDirtyEntry(entryName) {
-  return DIRTY_NAMES.has(entryName) || /\.pyc$/i.test(entryName);
+  return DIRTY_NAMES.has(entryName) || /\.(?:pyc|tmp)$/i.test(entryName);
 }
 
 function guard(file) {
@@ -117,6 +121,7 @@ function parse(args, env = process.env) {
     seen.add(flag);
     if (flag === '--execute') options.dryRun = false;
     else if (flag === '--dedupe-loose-skills') options.dedupe = true;
+    else if (flag === '--sync-companion-skills') options.syncCompanionSkills = true;
     else if (flag === '--skills-mode') {
       const value = rawFlag.startsWith('--skills-mode=')
         ? rawFlag.slice('--skills-mode='.length)
@@ -134,6 +139,9 @@ function parse(args, env = process.env) {
     }
   }
   if (!options.dryRun && seen.has('--dry-run')) throw new Error('Choose --execute or --dry-run');
+  if (options.syncCompanionSkills && options.skillsMode !== 'companion') {
+    throw new Error('--sync-companion-skills requires --skills-mode companion');
+  }
   if (options.skillsMode === 'companion' && options.dedupe) {
     throw new Error('Cannot combine --skills-mode companion with --dedupe-loose-skills');
   }
@@ -191,14 +199,13 @@ function snapshot(root, entries = fs.readdirSync(root).sort(), options = {}) {
   const rows = [];
   function visit(relative) {
     const baseName = path.basename(relative);
-    if (excludeDirty && isDirtyEntry(baseName)) return;
     const file = path.join(root, relative);
     const stat = fs.lstatSync(file);
     if (stat.isSymbolicLink()) throw new Error('Linked entry refused');
+    if (excludeDirty && isDirtyEntry(baseName)) return;
     if (stat.isDirectory()) {
       rows.push({ path: relative, directory: true });
       for (const entry of fs.readdirSync(file).sort()) {
-        if (excludeDirty && isDirtyEntry(entry)) continue;
         visit(relative + '/' + entry);
       }
     } else if (stat.isFile()) {
@@ -211,11 +218,11 @@ function snapshot(root, entries = fs.readdirSync(root).sort(), options = {}) {
   return rows;
 }
 
-function copyVerified(from, to, rows) {
+function copyVerified(from, to, rows, sourcePath = name => name) {
   for (const row of rows) {
     const dest = path.join(to, row.path);
     if (row.directory) fs.mkdirSync(dest, { recursive: true });
-    else fs.copyFileSync(path.join(from, row.path), dest, fs.constants.COPYFILE_EXCL);
+    else fs.copyFileSync(path.join(from, sourcePath(row.path)), dest, fs.constants.COPYFILE_EXCL);
   }
   if (!same(snapshot(to), rows)) throw new Error('Staged file verification failed');
 }
@@ -287,7 +294,7 @@ function syncDirectoryInPlace(from, to, desiredRows, runId) {
 }
 
 function validateStagedBundle(stagedRoot, skillsMode = 'bundled') {
-  const required = skillsMode === 'companion' ? REQUIRED_COMPANION_FILES : REQUIRED_BUNDLED_FILES;
+  const required = skillsMode === 'companion' ? [...REQUIRED_COMPANION_FILES, ...COMPANION_RUNTIME] : REQUIRED_BUNDLED_FILES;
   for (const rel of required) {
     const abs = path.join(stagedRoot, rel);
     if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
@@ -371,9 +378,20 @@ function workspaceUpdate(rawWorkspace, target, home) {
   return { file, previous, content: json(data) };
 }
 
+function runtimeSource(name) {
+  return COMPANION_RUNTIME.includes(name) ? name.replace(/^lib\//, 'skills/') : name;
+}
+
 function captureSourceRows(sourceRoot, assets = BUNDLED_ASSETS) {
   const rows = [];
   for (const asset of [...assets].sort()) {
+    if (asset === 'lib') {
+      for (const dir of ['lib', 'lib/dw-tooling', 'lib/dw-tooling/scripts']) rows.push({ path: dir, directory: true });
+      for (const file of COMPANION_RUNTIME) {
+        rows.push({ ...snapshot(sourceRoot, [runtimeSource(file)])[0], path: file });
+      }
+      continue;
+    }
     if (asset.startsWith('skills/') && !rows.some(row => row.path === 'skills')) {
       rows.push({ path: 'skills', directory: true });
     }
@@ -403,7 +421,7 @@ function inspectLooseCoexistence(looseDir, ccSwitchSkillsDir) {
     let found = false;
     if (looseReady) {
       const skillFile = path.join(looseDir, id, 'SKILL.md');
-      try { found = fs.statSync(skillFile).isFile(); }
+      try { guard(skillFile); found = fs.lstatSync(skillFile).isFile(); }
       catch { found = false; }
     }
     if (found) present.push(id);
@@ -457,14 +475,66 @@ function dedupeLooseSkills({ skills, target, archive }) {
   return { dedupeComplete: failedSkills.length === 0, failedSkills };
 }
 
-function run({ target: rawTarget, workspace: rawWorkspace, dryRun, dedupe, skillsMode = 'bundled', sourceRoot }, env = process.env) {
+function compareCompanions(source, loose) {
+  return SKILL_IDS.map(id => {
+    const from = path.join(source, 'skills', id);
+    const dir = path.join(loose, id);
+    guard(from);
+    guard(dir);
+    const desired = snapshot(from, undefined, { excludeDirty: true });
+    const rows = fs.existsSync(dir) ? snapshot(dir) : null;
+    const current = rows?.filter(row => !row.path.split('/').some(isDirtyEntry));
+    return { id, from, dir, desired, rows, changed: !same(current, desired) };
+  });
+}
+
+// Stage on the same volume. Only swap named directories, keeping the
+// originals available until the whole installation commits.
+function syncCompanions(changes, loose, staging, archive, swaps) {
+  const next = path.join(staging, 'next');
+  const previous = path.join(staging, 'previous');
+  fs.mkdirSync(next);
+  fs.mkdirSync(previous);
+  for (const { id, from, desired } of changes) {
+    const staged = path.join(next, id);
+    fs.mkdirSync(staged);
+    copyVerified(from, staged, desired);
+  }
+  const record = archive ? JSON.parse(fs.readFileSync(path.join(archive, 'manifest.json'), 'utf8')) : null;
+  for (const { id, rows } of changes) {
+    if (rows === null) continue;
+    const entry = record?.skills.find(item => item.name === id);
+    if (!entry || !same(entry.files, rows) || !same(snapshot(path.join(archive, id)), rows)) {
+      throw new Error('Companion archive verification failed: ' + id);
+    }
+  }
+  fs.mkdirSync(loose, { recursive: true });
+  for (const { id, dir, rows } of changes) {
+    guard(dir);
+    const current = fs.existsSync(dir) ? snapshot(dir) : null;
+    if (!same(current, rows)) throw new Error('Loose skill changed during installation: ' + id);
+    const swap = { dir, staged: path.join(next, id), old: path.join(previous, id) };
+    swaps.push(swap);
+    if (rows !== null) {
+      renameSyncWithRetry(dir, swap.old);
+      swap.moved = true;
+    }
+    renameSyncWithRetry(swap.staged, dir);
+    swap.installed = true;
+  }
+}
+
+function run({ target: rawTarget, workspace: rawWorkspace, dryRun, dedupe,
+  skillsMode = 'bundled', syncCompanionSkills = false, sourceRoot }, env = process.env) {
   if (!SKILLS_MODES.has(skillsMode)) {
     throw new Error('Invalid --skills-mode (expected bundled or companion)');
   }
   if (skillsMode === 'companion' && dedupe) {
     throw new Error('Cannot combine --skills-mode companion with --dedupe-loose-skills');
   }
-  const assets = skillsMode === 'companion' ? CORE_ASSETS : BUNDLED_ASSETS;
+  const companion = skillsMode === 'companion';
+  if (syncCompanionSkills && !companion) throw new Error('--sync-companion-skills requires --skills-mode companion');
+  const assets = companion ? [...CORE_ASSETS, 'lib'] : BUNDLED_ASSETS;
   const rawSource = sourceRoot ? path.resolve(sourceRoot) : path.resolve(__dirname, '../../..');
   const rawHome = resolveHome(env);
   guard(rawHome);
@@ -485,7 +555,7 @@ function run({ target: rawTarget, workspace: rawWorkspace, dryRun, dedupe, skill
   // Place previous-install backup adjacent to target's parent so it always
   // stays on the same filesystem volume (no EXDEV) and outside active plugins/.
   const pluginsArchive = targetParent + '-archive';
-  const sources = assets.map(asset => path.join(source, asset));
+  const sources = BUNDLED_ASSETS.map(asset => path.join(source, asset));
 
   const insideGemini = isWithin(geminiRoot, target);
   const strictlyUnderPlugins = isWithin(pluginsRoot, target)
@@ -501,12 +571,16 @@ function run({ target: rawTarget, workspace: rawWorkspace, dryRun, dedupe, skill
     throw new Error('Unsafe installation target');
   }
 
+  if (syncCompanionSkills && (overlaps(source, loose) || overlaps(source, skillsArchive)
+    || (rawWorkspace && isWithin(loose, rawWorkspace)))) throw new Error('Unsafe companion skill overlap');
+
   const update = workspaceUpdate(rawWorkspace, target, home);
   const candidates = dedupe ? SKILL_IDS.map(id => path.join(loose, id)) : [];
   const inspectPaths = [];
-  if (dedupe) inspectPaths.push(skillsArchive);
+  if (dedupe || syncCompanionSkills) inspectPaths.push(skillsArchive);
   inspectPaths.push(pluginsArchive);
-  inspect(inspectPaths, [...sources, target, ...candidates]);
+  const looseDirs = companion ? SKILL_IDS.map(id => path.join(loose, id)) : candidates;
+  inspect(inspectPaths, [...sources, target, ...looseDirs]);
 
   const existing = fs.existsSync(target);
   if (existing) {
@@ -534,6 +608,8 @@ function run({ target: rawTarget, workspace: rawWorkspace, dryRun, dedupe, skill
   // Single authoritative source snapshot for both preview and staged copy.
   const sourceRows = captureSourceRows(source, assets);
   const coexistence = inspectLooseCoexistence(loose, ccSwitchSkills);
+  const differences = companion ? compareCompanions(source, loose).filter(item => item.changed) : [];
+  const changes = syncCompanionSkills ? differences : [];
   const previewSkills = [];
   for (const dir of candidates) {
     if (!fs.existsSync(dir)) continue;
@@ -549,7 +625,11 @@ function run({ target: rawTarget, workspace: rawWorkspace, dryRun, dedupe, skill
     replace: existing,
     ccSwitchDetected: coexistence.ccSwitchDetected,
     coexistingLooseSkills: coexistence.present,
-    ...(skillsMode === 'companion' ? { missingLooseSkills: coexistence.missing } : {}),
+    ...(companion ? {
+      missingLooseSkills: coexistence.missing,
+      driftedLooseSkills: differences.filter(item => item.rows !== null).map(item => item.id),
+      syncCompanionSkills,
+    } : {}),
     dedupe: previewSkills.map(({ id, archive }) => ({ id, archive })),
   };
   if (skillsMode === 'bundled' && !dedupe && coexistence.present.length > 0) {
@@ -565,6 +645,8 @@ function run({ target: rawTarget, workspace: rawWorkspace, dryRun, dedupe, skill
   const stage = fs.mkdtempSync(path.join(pluginsArchive, '.dw-stage-'));
   const next = path.join(stage, 'next');
   const temp = update && update.file + '.' + runId;
+  const swaps = [];
+  let companionStage = null;
   let archiveStage = null;
   let backupRunDir = null;
   let old = null;
@@ -581,7 +663,7 @@ function run({ target: rawTarget, workspace: rawWorkspace, dryRun, dedupe, skill
 
   try {
     fs.mkdirSync(next);
-    copyVerified(source, next, sourceRows);
+    copyVerified(source, next, sourceRows, runtimeSource);
     validateStagedBundle(next, skillsMode);
 
     // Compute archive requirement against the validated staged skills (never raw source).
@@ -598,7 +680,7 @@ function run({ target: rawTarget, workspace: rawWorkspace, dryRun, dedupe, skill
       stagedManifest = true;
     }
 
-    const changed = skills.filter(skill => skill.archive);
+    const changed = [...skills.filter(skill => skill.archive), ...changes.filter(item => item.rows !== null)];
     if (changed.length) {
       fs.mkdirSync(skillsArchive, { recursive: true });
       archiveStage = path.join(skillsArchive, '.archive-tmp-' + runId);
@@ -621,7 +703,7 @@ function run({ target: rawTarget, workspace: rawWorkspace, dryRun, dedupe, skill
 
     inspect(
       [...(update ? [update.file, temp] : []), pluginsArchive],
-      [target, stage, ...candidates],
+      [target, stage, ...looseDirs, ...(plan.archive ? [plan.archive] : [])],
     );
 
     if (existing) {
@@ -652,6 +734,20 @@ function run({ target: rawTarget, workspace: rawWorkspace, dryRun, dedupe, skill
       installed = true;
     }
 
+    if (syncCompanionSkills) {
+      if (changes.length) {
+        fs.mkdirSync(skillsArchive, { recursive: true });
+        companionStage = fs.mkdtempSync(path.join(skillsArchive, '.dw-sync-'));
+        syncCompanions(changes, loose, companionStage, plan.archive, swaps);
+      }
+      const remaining = compareCompanions(source, loose).filter(item => item.changed);
+      if (remaining.length) throw new Error('Companion verification failed: ' + remaining.map(item => item.id).join(', '));
+      plan.syncedLooseSkills = changes.map(item => item.id);
+      plan.coexistingLooseSkills = [...SKILL_IDS];
+      plan.missingLooseSkills = [];
+      plan.driftedLooseSkills = [];
+    }
+
     if (update) {
       const current = fs.existsSync(update.file) ? fs.readFileSync(update.file, 'utf8') : null;
       if (current !== update.previous) throw new Error('Workspace manifest changed during installation');
@@ -678,6 +774,16 @@ function run({ target: rawTarget, workspace: rawWorkspace, dryRun, dedupe, skill
     primaryError = error;
   } finally {
     if (!committed) {
+      for (const swap of swaps.reverse()) {
+        try {
+          guard(swap.dir);
+          if (swap.installed) renameSyncWithRetry(swap.dir, swap.staged);
+          if (swap.moved) renameSyncWithRetry(swap.old, swap.dir);
+        } catch (err) {
+          rollbackComplete = false;
+          rollbackErrors.push('restore-companion: ' + err.message);
+        }
+      }
       if (backedUpInPlace && inPlaceMutated && old && existingRows) {
         try {
           cleanupInPlaceTemps(target, `.dw-tmp-${runId}`);
@@ -704,6 +810,10 @@ function run({ target: rawTarget, workspace: rawWorkspace, dryRun, dedupe, skill
         catch { /* best-effort rolled-back backup cleanup */ }
       }
     }
+    if (companionStage && rollbackComplete) {
+      try { fs.rmSync(companionStage, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
+      catch (err) { rollbackErrors.push('cleanup-companion-stage: ' + err.message); }
+    }
     if (stagedManifest && temp) {
       try { fs.unlinkSync(temp); }
       catch (err) { rollbackErrors.push('cleanup-manifest: ' + err.message); }
@@ -728,6 +838,7 @@ function run({ target: rawTarget, workspace: rawWorkspace, dryRun, dedupe, skill
       installed,
       rollbackComplete,
       rollbackErrors,
+      ...(!rollbackComplete && companionStage ? { companionStage } : {}),
       previous: (moved || (backedUpInPlace && !rollbackComplete)) ? old : (plan.previous || null),
       archive: plan.archive || null,
       failedSkills: [],

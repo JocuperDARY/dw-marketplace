@@ -106,4 +106,8 @@ description: "Use when 需要撰写或改写面向用户的技术说明、论文
 4. **数值、单位与进度诚实核对**：严格区分独立百分比（`%`）、百分点差值（`pp`）与相对倍数，统一采用通用物理或计算单位（`tokens`、`GPU-h`、`CPU core-h`、`ms`、`GiB`）并遵守 `PROPRIETARY_CREDITS=0`；缺少稳定总量或速率分母时，禁止估算完成百分比或剩余时间。
 5. **末轮改动后的图文表联动与终稿 `PII=0` 重校**：任何热修、返工或写出锁冲突修订副本后，必须重新核对标题、摘要、正文、表格、图注中的指标及提交哈希与最新实测结果一致（已封存历史批次仅追加 `ERRATA`），并对正文、测试夹具、容器元数据与提交头复验 `PII=0` 及领域中性合成示例。
 
+从插件目录运行 `npm run check:delivery -- --stdin`，或传入文档路径。`--strict-warn` 将提醒计为失败。用 `--require-wrapup-checks` 检查五问状态数量，用 `--require-qualifiers "UNVERIFIED,# SKIP,HOLD"` 核对本次须保留的原文。脚本跳过代码示例，仍需人工核实引文、数据与证据。
+
+压缩后重读 `dw-writing`。写交接文档再读 `dw-handoff`，写变更或发布说明再读 `dw-wrapup`。交接目录用 `--handoff-dir <dir>` 检查 `SHA256SUMS` 及快照，勿改写历史快照。
+
 核对大纲、术语、数值、适用范围和脱敏结果。论文、图表和网页按对应规范从读者入口复验，分别记录生成结果与实际可用性。交接见 [dw-handoff](../dw-handoff/SKILL.md)，证据复核见 [dw-verification](../dw-verification/SKILL.md)。

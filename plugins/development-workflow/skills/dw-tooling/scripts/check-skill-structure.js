@@ -2,6 +2,7 @@
 'use strict';
 
 const fs = require('fs');
+const crypto = require('node:crypto');
 const path = require('path');
 const { ROUTES, SKILL_IDS } = require('../../../hooks/skill-router.js');
 const { inspectNativeHooksManifest } = require('../../../hooks/task-utils.js');
@@ -305,24 +306,52 @@ function checkSkillStructure({ pluginRoot = DEFAULT_ROOT, routes = ROUTES, skill
       }
     }
 
+    const hashFile = 'hooks/skill-hashes.json';
+    requirePackaged(hashFile);
+    const hashes = json(hashFile);
+    const digests = hashes?.skills;
+    const ids = Array.isArray(skillIds) ? skillIds : [];
+    if (hashes?.schemaVersion !== 1 || hashes.algorithm !== 'SHA-256' || hashes.eol !== 'lf'
+      || !digests || typeof digests !== 'object' || Array.isArray(digests)
+      || Object.keys(digests).length !== ids.length
+      || ids.some(id => typeof digests[id] !== 'string' || !/^[a-f0-9]{64}$/i.test(digests[id]))) {
+      add('SKILL_HASHES_INVALID', hashFile, 'Expected one LF SHA-256 digest per registered skill');
+    } else if (!companion) {
+      for (const id of ids) {
+        const file = 'skills/' + id + '/SKILL.md';
+        if (!files.includes(file)) continue;
+        const content = read(file);
+        if (content !== null && crypto.createHash('sha256').update(content.replace(/\r\n?/g, '\n')).digest('hex') !== digests[id].toLowerCase()) {
+          add('SKILL_HASH_MISMATCH', file, 'Refresh ' + hashFile);
+        }
+      }
+    }
+
     const native = json('hooks.json');
     try { inspectNativeHooksManifest(native); }
     catch (error) { add('ANTIGRAVITY_HOOK_INVALID', 'hooks.json', error.message); }
     const expected = [
       ['dw-session-start', 'SessionStart', 'hooks/session-start.js', 'node ./hooks/session-start.js --host=antigravity', 10],
       ['dw-skill-router', 'PreInvocation', 'hooks/skill-router.js', 'node ./hooks/skill-router.js --host=antigravity', 5],
+      ['dw-delivery-pre-tool', 'PreToolUse', 'hooks/delivery-gate.js', 'node ./hooks/delivery-gate.js --host=antigravity --event=PreToolUse', 5],
+      ['dw-delivery-post-tool', 'PostToolUse', 'hooks/delivery-gate.js', 'node ./hooks/delivery-gate.js --host=antigravity --event=PostToolUse', 5],
+      ['dw-delivery-stop', 'Stop', 'hooks/delivery-gate.js', 'node ./hooks/delivery-gate.js --host=antigravity --event=Stop', 10],
     ];
-    if (Object.keys(native || {}).length !== expected.length) add('ANTIGRAVITY_HOOK_INVALID', 'hooks.json', 'Expected two named groups');
+    if (Object.keys(native || {}).length !== expected.length) add('ANTIGRAVITY_HOOK_INVALID', 'hooks.json', 'Expected five named groups');
     for (const [name, event, script, command, timeout] of expected) {
       const group = native?.[name];
       const groupKeys = Object.keys(group || {}).filter(key => key !== 'enabled');
       const enabledOk = !Object.hasOwn(group || {}, 'enabled') || typeof group.enabled === 'boolean';
       const handlers = group?.[event];
-      const handler = handlers?.[0];
-      if (!enabledOk || groupKeys.length !== 1 || groupKeys[0] !== event || !Array.isArray(handlers) || handlers.length !== 1
+      const grouped = event === 'PreToolUse' || event === 'PostToolUse';
+      const entry = handlers?.[0];
+      const validGroup = !grouped || (entry?.matcher === '.*' && Object.keys(entry).length === 2
+        && Array.isArray(entry.hooks) && entry.hooks.length === 1);
+      const handler = grouped ? entry?.hooks?.[0] : entry;
+      if (!validGroup || !enabledOk || groupKeys.length !== 1 || groupKeys[0] !== event || !Array.isArray(handlers) || handlers.length !== 1
         || handler?.type !== 'command' || handler.command !== command || handler.timeout !== timeout
         || Object.keys(handler).some(key => !['type', 'command', 'timeout'].includes(key))) {
-        add('ANTIGRAVITY_HOOK_INVALID', 'hooks.json', name + ' requires a flat ' + event + ' command array');
+        add('ANTIGRAVITY_HOOK_INVALID', 'hooks.json', name + ' has an invalid ' + event + ' command or matcher');
       }
       if (!files.includes(script)) add('HOOK_MISSING', 'hooks.json', script);
       requirePackaged(script);
@@ -558,4 +587,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { checkSkillStructure, frontmatter, markdownTargets, markdownLinks, gfmHeadingSlug, extractHeadingAnchors };
+module.exports = { scanMarkdown, checkSkillStructure, frontmatter, markdownTargets, markdownLinks, gfmHeadingSlug, extractHeadingAnchors };

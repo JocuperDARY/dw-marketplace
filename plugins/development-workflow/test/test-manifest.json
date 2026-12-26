@@ -3,6 +3,7 @@
     "core": {
       "tests": [
         { "name": "runtime v5 contracts", "command": "node", "args": ["test/runtime-v5.test.js"] },
+        { "name": "delivery enforcement", "command": "node", "args": ["test/delivery-enforcement.test.js"], "timeoutMs": 120000 },
         { "name": "hook maintenance", "command": "node", "args": ["test/hook-maintenance.test.js"], "timeoutMs": 300000 },
         { "name": "skill structure", "command": "node", "args": ["test/skill-structure.test.js"] },
         { "name": "update checker", "command": "node", "args": ["test/check-updates.test.js"], "timeoutMs": 180000 },
@@ -64,6 +65,7 @@
     "all": {
       "tests": [
         { "name": "runtime v5 contracts", "command": "node", "args": ["test/runtime-v5.test.js"] },
+        { "name": "delivery enforcement", "command": "node", "args": ["test/delivery-enforcement.test.js"], "timeoutMs": 120000 },
         { "name": "hook maintenance", "command": "node", "args": ["test/hook-maintenance.test.js"], "timeoutMs": 300000 },
         { "name": "skill structure", "command": "node", "args": ["test/skill-structure.test.js"] },
         { "name": "update checker", "command": "node", "args": ["test/check-updates.test.js"], "timeoutMs": 180000 },

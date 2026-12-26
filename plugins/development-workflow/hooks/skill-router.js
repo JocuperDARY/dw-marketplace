@@ -1640,6 +1640,9 @@ function handleHookInput(raw, env = process.env, argv = process.argv) {
   const payload = parseHookInput(raw), host = detectHookHost(payload, env, argv), invocation = invocationNumber(payload);
   if (host === 'antigravity' && invocation !== null && invocation > 0) return '{}\n';
   const { route, hasSummary } = parseRequest(promptFrom(payload));
+  if ((host !== 'antigravity' || invocation === 0) && (payload?.source === 'compact' || hasSummary === true)) {
+    require('./delivery-gate').markCompactionReset(payload, env);
+  }
   let lazySession = null;
   if (host === 'antigravity' && payload?.artifactDirectoryPath && payload?.conversationId) {
     const { maybeBuildLazySessionContext, resolveSessionMarkerPath, buildCompactReanchorContext, buildSummaryReanchorContext } = require('./session-start.js');

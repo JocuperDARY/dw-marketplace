@@ -232,7 +232,7 @@ test('always-on rules preserve links and bind review, evidence and delivery to t
     'PASS', 'NOT_APPLICABLE', 'HOLD', 'UNVERIFIED', 'blocks delivery', 'pp', 'PII=0', '# SKIP', 'deferred']);
 });
 
-test('manifest registers only the two deliberate v5 hooks', () => {
+test('manifest registers session, routing and three delivery events', () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(pluginRoot, 'hooks', 'hooks.json'), 'utf8'));
   const registrations = Object.entries(manifest.hooks).flatMap(([event, groups]) => (
     groups.flatMap(group => group.hooks.map(hook => ({ event, matcher: group.matcher, command: hook.command })))
@@ -248,6 +248,10 @@ test('manifest registers only the two deliberate v5 hooks', () => {
       matcher: '',
       command: 'node "${CLAUDE_PLUGIN_ROOT}/hooks/skill-router.js"',
     },
+    ...['PreToolUse', 'PostToolUse', 'Stop'].map(event => ({
+      event, matcher: event === 'Stop' ? '' : '.*',
+      command: 'node "${CLAUDE_PLUGIN_ROOT}/hooks/delivery-gate.js" --event=' + event,
+    })),
   ]);
 });
 
@@ -585,7 +589,7 @@ test('Antigravity session prefers cwd then workspace and wraps context in protoj
     const context = JSON.parse(result.stdout).injectSteps[0].systemMessage.systemMessage;
     assert.strictEqual(result.stdout, JSON.stringify({ injectSteps: [{ systemMessage: { systemMessage: context } }] }) + '\n');
     assert(context.includes('Project root: ' + project));
-    assert.match(context, /2 registered, 0 missing/);
+    assert.match(context, /3 registered, 0 missing/);
     assert.match(context, /Python marker/);
   }
   assert.deepStrictEqual(snapshotTree(home), before);
@@ -648,7 +652,7 @@ test('Antigravity session handles no-workspace, file URI, Claude rule body fallb
   assert(noWsCtx.includes('Project root: none (no active workspace)'), noWsCtx);
   assert(noWsCtx.includes('Technology: Unknown'), noWsCtx);
   assert(noWsCtx.includes('Git branch: not-a-repository'), noWsCtx);
-  assert(noWsCtx.includes('2 registered, 0 missing'), noWsCtx);
+  assert(noWsCtx.includes('3 registered, 0 missing'), noWsCtx);
   assert(noWsCtx.includes('COMMON-AGY-BASE'), noWsCtx);
 
   // 2) file:// URI workspace + fallback to ~/.claude/rules injects body (not autoLoaded)

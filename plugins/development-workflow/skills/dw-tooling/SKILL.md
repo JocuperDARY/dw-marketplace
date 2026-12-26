@@ -7,7 +7,7 @@ description: "Use when 需要发现、选择或组合当前可用工具，盘点
 > **定位（L4）**：发现可用工具，检查插件结构，维护只读监控入口。
 > **Scope**: Discover capabilities, validate plugin structure and guide read-only monitoring.
 
-本页落实 [development-workflow](../development-workflow/SKILL.md) 的工具选择原则（A4）。先确认当前环境提供什么，再决定下一步用什么。
+按 [development-workflow](../development-workflow/SKILL.md) 的 A4 选择工具。
 
 ## 能力发现与路由
 
@@ -35,7 +35,7 @@ description: "Use when 需要发现、选择或组合当前可用工具，盘点
 - 有依赖的步骤顺序执行。仅在允许委派、写入互不影响且有收益时并行。改动后集中检查，修正后只复核受影响部分。仍然适用的证据直接复用。
 - 核验能力后，一名执行者独占 `write_domain`，自主读写和测试。维护本插件时先用 `npm run test:hooks:fast` 检查契约，发布前完整运行 `npm test`。
 
-子代理分派、消息、资源账本和生命周期恢复统一见 [dw-collaboration](../dw-collaboration/SKILL.md)。普通分派用宿主工具，需要持久记录与资源恢复时才启用受管协议。
+子代理分派、消息、资源记录和生命周期恢复统一见 [dw-collaboration](../dw-collaboration/SKILL.md)。普通分派用宿主工具，需要持久记录与资源恢复时才启用受管协议。
 
 ## 子进程与共享环境
 
@@ -47,14 +47,15 @@ description: "Use when 需要发现、选择或组合当前可用工具，盘点
 
 ## 自带辅助脚本
 
-以下路径相对插件根目录。Claude Code 用 `hooks/hooks.json` 注册 `SessionStart` 和 `UserPromptSubmit`。Antigravity 用根目录 `hooks.json` 注册 `SessionStart` 和 `PreInvocation`。Codex 通过 `.codex-plugin/plugin.json` 发现技能。
+路径相对插件根目录。两份清单均注册 `SessionStart`、提示路由和 `PreToolUse`、`PostToolUse`、`Stop`。
 
 | 入口 | 用途与影响 |
 |---|---|
-| `hooks/tool-inventory.js --json` | 只读列出 Claude 与 Antigravity 已配置的技能和 MCP 名称与来源。Antigravity 扫描用户目录和当前工作区，未核对界面开关。`configured` 仅表示已配置，显式加 `--write-cache` 才写缓存。 |
-| `hooks/session-rules.js` | 按[规则选择](../../rules/rules-selection.md)匹配语言。Antigravity 优先选用 Gemini 规则库中的文件，Claude 优先使用活跃目录。跳过链接目录，超过预算的完整规则标为 `deferred`。 |
+| `hooks/tool-inventory.js --json` | 列出技能和 MCP 配置与来源。`configured` 表示已配置，加 `--write-cache` 才写缓存。 |
+| `hooks/session-rules.js` | 按[规则选择](../../rules/rules-selection.md)匹配语言，跳过链接目录，超出预算的规则标为 `deferred`。 |
 | `hooks/rules-migrate.js --dry-run` | 预览全局规则迁移。明确授权后用 `--apply` 执行并保留恢复档案。路径链接检查无法消除并发替换风险。 |
-| `skills/dw-tooling/scripts/check-skill-structure.js --json` | 只读检查元数据、导航、本地链接、路由目标、发布清单、源码登记与测试入口。不一致时返回非零退出码。也可运行 `npm run check:skills`。 |
+| `npm run check:skills` | [结构检查](scripts/check-skill-structure.js)核对清单、路由、链接、技能摘要与测试登记。 |
+| `npm run check:delivery -- --stdin` | [交付检查](scripts/check-delivery.js)核对正文。`--handoff-dir <dir>` 校验交接材料。 |
 | `skills/dw-planning/scripts/todo-plan.js` | [分层 TODO 与计划管理器](../dw-planning/references/todo-plan-manager.md)支持 `init`、`status`、`check-complete`、`render` 和加锁原子更新。仅维护任务记录和本地视图。 |
 | `skills/dw-file-governance/scripts/workspace_governance.py` | 用 Python 3.9+ 标准库按需检查路径、管理租约、盘点与归档。仅显式调用生效，不自动拦截命令或监督进程。 |
 | [check-updates](../check-updates/SKILL.md) | 按其网络、报告与子进程规则检查可用更新，不执行升级。 |
@@ -64,10 +65,10 @@ description: "Use when 需要发现、选择或组合当前可用工具，盘点
 在插件根目录运行 `npm run install:antigravity '--' --skills-mode companion --dry-run --json` 预览[安装脚本](scripts/install-antigravity-plugin.js)的计划（在 Windows PowerShell 中给 `'--'` 加引号，可防止 `npm.ps1` 吞掉 `--` 导致后续参数失效）。默认目标为 `~/.gemini/config/plugins/development-workflow`。用 `--target <dir>` 指向独立目录，`--workspace <projectDir>` 会将目标加入该工作区的 `.agents/plugins.json`，保留其他条目。无需修改全局设置。
 
 安装器提供两种技能部署模式：
-- **与 `cc-switch` 共存（`--skills-mode companion`）**：适合已用 `cc-switch` 同步 `~/.gemini/config/skills/` 的环境。插件仅安装 `plugin.json`、清单、根目录 `hooks.json`、`hooks/` 和 `rules/`，不复制重复的 `skills/`，也不修改或归档现有散装技能目录，避免在上下文技能列表产生双份条目。不可与 `--dedupe-loose-skills` 同用。
-- **独立完整包（`--skills-mode bundled`，省略参数时的默认值）**：适合未使用 `cc-switch` 的环境，随包一并安装 16 个 `skills/`（以及 `test/`）。若确认改由插件独占接管技能，才额外显式加 `--dedupe-loose-skills`：仅对与随包 16 个技能同名的用户技能目录去重，内容有差异时先在 `~/.gemini/config/skills-archive/<runId>/` 保存原目录及 SHA-256 `manifest.json`。恢复前核对清单，将需要的目录复制回 `skills/`。
+- **伴生安装**（`--skills-mode companion`）不在插件中复制 `skills/`。默认只报告缺失和有差异的技能。加 `--sync-companion-skills` 并执行时，先核验旧目录归档，再按目录替换，复查 16 项。不可与 `--dedupe-loose-skills` 合用。
+- **独立完整包**（默认 `--skills-mode bundled`）含 16 个技能与测试。显式加 `--dedupe-loose-skills` 才清理同名散装技能。两种模式均先将有差异的目录存入 `~/.gemini/config/skills-archive/<runId>/`，恢复前核对 SHA-256 `manifest.json`。
 
-确认目标和授权后将 `--dry-run` 换为 `--execute`。脚本在同级 `<parent>-archive/` 暂存并校验文件，通过重命名切换版本（并在短暂锁冲突时自动重试）。更新时输出的 `previous` 指向原目录（位于 `<parent>-archive/`），恢复前先停用插件并保留当前副本。安装与工作区登记分步完成，执行时避免并发修改。已开启的旧 Antigravity 对话若此前未写过 `artifactDirectoryPath/scratch/.dw-session-state.json`，会在下次发言的 `PreInvocation` 自动补注入一次 `<dw-session>`，新旧对话均无需手动补跑 `SessionStart`。
+确认目标和授权后将 `--dry-run` 换为 `--execute`。执行期间避免并发修改。更新时 `previous` 指向原目录，恢复前先停用插件并保留当前副本。旧对话缺少会话标记时，`PreInvocation` 会补充一次上下文。
 
 ## 维护技能与自动化检查
 

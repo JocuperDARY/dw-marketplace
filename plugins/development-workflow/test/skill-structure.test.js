@@ -16,6 +16,11 @@ function catalog(entries = [coverageEntry()]) {
   return { schemaVersion: 1, scope: 'Source inventory and test references, not execution evidence.', entries };
 }
 
+const samples = {
+  'development-workflow': '---\nname: development-workflow\ndescription: "Use when coordinating work (workflow)."\n---\n[Writing](../dw-writing/SKILL.md)\n',
+  'dw-writing': '---\nname: dw-writing\ndescription: "Use when writing (prose)."\n---\n[Hub](../development-workflow/SKILL.md)\n',
+};
+
 function fixture() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dw-structure-'));
   const put = (file, value) => {
@@ -24,8 +29,7 @@ function fixture() {
     fs.writeFileSync(target, typeof value === 'string' ? value : JSON.stringify(value));
   };
   put('package.json', { files: ['skills/', 'hooks/', 'rules/', 'test/'] });
-  put('skills/development-workflow/SKILL.md', '---\nname: development-workflow\ndescription: "Use when coordinating work (workflow)."\n---\n[Writing](../dw-writing/SKILL.md)\n');
-  put('skills/dw-writing/SKILL.md', '---\nname: dw-writing\ndescription: "Use when writing (prose)."\n---\n[Hub](../development-workflow/SKILL.md)\n');
+  for (const [id, text] of Object.entries(samples)) put('skills/' + id + '/SKILL.md', text);
   put('hooks/hooks.json', { hooks: { SessionStart: [{ hooks: [{ type: 'command', command: 'node "${CLAUDE_PLUGIN_ROOT}/hooks/session-start.js"' }] }] } });
   put('hooks/session-start.js', "'use strict';\n");
   put('test/sample.test.js', "'use strict';\n");
@@ -53,14 +57,49 @@ function hosts(put) {
   const hooks = {
     'dw-session-start': { SessionStart: [{ type: 'command', command: 'node ./hooks/session-start.js --host=antigravity', timeout: 10 }] },
     'dw-skill-router': { PreInvocation: [{ type: 'command', command: 'node ./hooks/skill-router.js --host=antigravity', timeout: 5 }] },
+    'dw-delivery-pre-tool': { PreToolUse: [{ matcher: '.*', hooks: [
+      { type: 'command', command: 'node ./hooks/delivery-gate.js --host=antigravity --event=PreToolUse', timeout: 5 },
+    ] }] },
+    'dw-delivery-post-tool': { PostToolUse: [{ matcher: '.*', hooks: [
+      { type: 'command', command: 'node ./hooks/delivery-gate.js --host=antigravity --event=PostToolUse', timeout: 5 },
+    ] }] },
+    'dw-delivery-stop': { Stop: [
+      { type: 'command', command: 'node ./hooks/delivery-gate.js --host=antigravity --event=Stop', timeout: 10 },
+    ] },
   };
   put('hooks.json', hooks);
   put('hooks/skill-router.js', '');
-  put(catalogPath, catalog([coverageEntry(), coverageEntry({ path: 'hooks/skill-router.js' })]));
+  put('hooks/delivery-gate.js', '');
+  put('hooks/skill-hashes.json', {
+    schemaVersion: 1, algorithm: 'SHA-256', eol: 'lf',
+    skills: Object.fromEntries(Object.entries(samples).map(([id, text]) => [
+      id, require('node:crypto').createHash('sha256').update(text).digest('hex'),
+    ])),
+  });
+  put(catalogPath, catalog([coverageEntry(), coverageEntry({ path: 'hooks/skill-router.js' }), coverageEntry({ path: 'hooks/delivery-gate.js' })]));
   return { plugin, hooks };
 }
 
 const cases = [
+  ['five hook groups and LF skill digests are checked independently', ({ put, options }) => {
+    const { hooks } = hosts(put);
+    for (const key of Object.keys(hooks)) {
+      const partial = { ...hooks };
+      delete partial[key];
+      put('hooks.json', partial);
+      assert(checkSkillStructure(options).issues.some(i => i.code === 'ANTIGRAVITY_HOOK_INVALID'));
+    }
+    put('hooks.json', { ...hooks, 'dw-delivery-pre-tool': { PreToolUse: hooks['dw-delivery-pre-tool'].PreToolUse[0].hooks } });
+    assert(checkSkillStructure(options).issues.some(i => i.code === 'ANTIGRAVITY_HOOK_INVALID'));
+    put('hooks.json', hooks);
+    const file = 'skills/dw-writing/SKILL.md';
+    put(file, samples['dw-writing'].replace(/\n/g, '\r\n'));
+    assert.deepStrictEqual(checkSkillStructure(options).issues, []);
+    put(file, samples['dw-writing'] + 'Changed');
+    assert(checkSkillStructure(options).issues.some(i => i.code === 'SKILL_HASH_MISMATCH'));
+    put('hooks/skill-hashes.json', { schemaVersion: 1, algorithm: 'SHA-256', eol: 'lf', skills: { 'dw-writing': 'bogus' } });
+    assert(checkSkillStructure(options).issues.some(i => i.code === 'SKILL_HASHES_INVALID'));
+  }],
   ['any native surface activates host parity and package checks', ({ put, options }) => {
     for (const file of ['plugin.json', 'hooks.json', '.codex-plugin/plugin.json', '.claude-plugin/plugin.json']) {
       put(file, {});
@@ -503,9 +542,9 @@ if (!current.ok) {
   process.exitCode = 1;
 } else {
   assert.strictEqual(current.skills.length, 16);
-  assert.strictEqual(current.testFiles.length, 28);
-  assert.strictEqual(current.scripts.length, 29, 'Inventory includes command dispatch, platform clients and todo-plan CLI');
-  assert.strictEqual(current.runtimeSources.length, 33, 'Inventory includes Windows native, POSIX supervisor, todo-plan and file-governance sources');
+  assert.strictEqual(current.testFiles.length, 29);
+  assert.strictEqual(current.scripts.length, 31, 'Inventory includes command dispatch, platform clients and todo-plan CLI');
+  assert.strictEqual(current.runtimeSources.length, 35, 'Inventory includes Windows native, POSIX supervisor, todo-plan and file-governance sources');
   console.log('ok - current plugin has no missing skills, references, route targets or test registrations');
 }
 if (!process.exitCode) console.log(`${cases.length + 1}/${cases.length + 1} skill structure tests passed`);

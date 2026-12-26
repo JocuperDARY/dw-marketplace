@@ -3,6 +3,7 @@
 
 const childProcess = require('child_process');
 const fs = require('fs');
+const crypto = require('node:crypto');
 const os = require('os');
 const path = require('path');
 const { fileURLToPath } = require('url');
@@ -165,6 +166,32 @@ function antiDriftLines(source) {
   return lines;
 }
 
+function companionDrift(pluginRoot, home) {
+  const manifest = path.join(pluginRoot, 'hooks/skill-hashes.json');
+  let hashes;
+  try {
+    assertNoLinkedAncestors(path.parse(manifest).root, manifest);
+    hashes = JSON.parse(fs.readFileSync(manifest, 'utf8')).skills;
+  } catch { return ''; }
+  const drift = [];
+  for (const [id, digest] of Object.entries(hashes || {})) {
+    if (!/^[a-z0-9-]+$/.test(id)) continue;
+    const file = path.join(home, '.gemini/config/skills', id, 'SKILL.md');
+    try {
+      assertNoLinkedAncestors(path.parse(file).root, file);
+      const stat = fs.lstatSync(file);
+      if (!stat.isFile() || stat.size > 36000 ||
+        crypto.createHash('sha256').update(fs.readFileSync(file, 'utf8').replace(/\r\n?/g, '\n')).digest('hex') !== digest) {
+        drift.push(id);
+      }
+    } catch (error) {
+      if (error.code !== 'ENOENT') drift.push(id);
+    }
+  }
+  return drift.length ? 'Companion skills drift: ' + drift.join(', ')
+    + ' — run install-antigravity-plugin.js --skills-mode companion --sync-companion-skills --execute' : '';
+}
+
 function buildSessionContext(options) {
   const pluginRoot = normalizePath(options.pluginRoot);
   const home = normalizePath(options.home);
@@ -203,6 +230,7 @@ function buildSessionContext(options) {
     `Registered hooks: ${health.registered.join(', ') || 'none'}`,
     'Hook policy: advisory and read-only at session start; workflow enforcement remains in the DW skills.',
     ...antiDriftLines(options.source),
+    companionDrift(pluginRoot, home),
     boundary,
     '</dw-session>',
     '',
@@ -323,6 +351,7 @@ function main() {
   const home = resolveHome();
   const payload = parseHookInput(readStdinSafe());
   const host = detectHookHost(payload, process.env, process.argv);
+  if (payload?.source === 'compact') require('./delivery-gate').markCompactionReset(payload, process.env);
   const projectDir = host === 'antigravity'
     ? selectAntigravityWorkspace(payload)
     : process.env.CLAUDE_PROJECT_DIR || process.cwd();
@@ -336,8 +365,6 @@ function main() {
   }
   outputHook('SessionStart', context, null, { host });
 }
-
-if (require.main === module) main();
 
 module.exports = {
   SESSION_CONTEXT_BUDGET,
@@ -356,3 +383,5 @@ module.exports = {
   selectAntigravityWorkspace,
   technologyLabel,
 };
+
+if (require.main === module) main();

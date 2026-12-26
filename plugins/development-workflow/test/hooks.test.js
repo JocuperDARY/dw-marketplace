@@ -495,6 +495,15 @@ test('native manifests, named hooks and all progressive rules agree with package
   assert.deepStrictEqual(get('hooks.json'), {
     'dw-session-start': { SessionStart: [{ type: 'command', command: 'node ./hooks/session-start.js --host=antigravity', timeout: 10 }] },
     'dw-skill-router': { PreInvocation: [{ type: 'command', command: 'node ./hooks/skill-router.js --host=antigravity', timeout: 5 }] },
+    'dw-delivery-pre-tool': { PreToolUse: [{ matcher: '.*', hooks: [
+      { type: 'command', command: 'node ./hooks/delivery-gate.js --host=antigravity --event=PreToolUse', timeout: 5 },
+    ] }] },
+    'dw-delivery-post-tool': { PostToolUse: [{ matcher: '.*', hooks: [
+      { type: 'command', command: 'node ./hooks/delivery-gate.js --host=antigravity --event=PostToolUse', timeout: 5 },
+    ] }] },
+    'dw-delivery-stop': { Stop: [
+      { type: 'command', command: 'node ./hooks/delivery-gate.js --host=antigravity --event=Stop', timeout: 10 },
+    ] },
   });
   for (const file of fs.readdirSync(path.join(pluginRoot, 'rules')).filter(name => name.endsWith('.md'))) {
     const text = fs.readFileSync(path.join(pluginRoot, 'rules', file), 'utf8');
@@ -646,7 +655,7 @@ test('collaboration integration exposes one canonical discovery path', () => {
   assert.match(agentDomain.text, /Read rules\/ai-agent-dev\.md/);
   assert.match(agentRule, /\.\.\/skills\/dw-collaboration\/SKILL\.md/);
   assert.match(workflowRule, /\.\.\/skills\/dw-collaboration\/SKILL\.md/);
-  assert.deepStrictEqual(Object.keys(hooks.hooks).sort(), ['SessionStart', 'UserPromptSubmit']);
+  assert.deepStrictEqual(Object.keys(hooks.hooks).sort(), ['PostToolUse', 'PreToolUse', 'SessionStart', 'Stop', 'UserPromptSubmit']);
   assert(!fs.existsSync(path.join(pluginRoot, 'hooks', 'subagent-context.js')),
     'deleted subagent-context.js must stay absent');
 
@@ -656,8 +665,7 @@ test('collaboration integration exposes one canonical discovery path', () => {
   }
 
   const agents = fs.readFileSync(path.join(repoRoot, 'AGENTS.md'), 'utf8');
-  assert.match(agents, /SessionStart, UserPromptSubmit/);
-  assert.doesNotMatch(agents, /PreToolUse|PostToolUse/);
+  assert.match(agents, /SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, Stop/);
 
   const requiredPaths = [
     'plugins/development-workflow/skills/dw-collaboration/SKILL.md',

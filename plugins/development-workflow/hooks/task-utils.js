@@ -65,6 +65,7 @@ function readStdinSafe(fd = 0) {
 function detectHookHost(payload, env = process.env, argv = process.argv) {
   if (Array.isArray(argv)) {
     if (argv.includes('--host=antigravity')) return 'antigravity';
+    if (argv.includes('--host=codex')) return 'codex';
     if (argv.includes('--host=claude')) return 'claude';
   }
   const markers = ['hookEventName', 'conversationId', 'workspacePaths', 'artifactDirectoryPath', 'lastUserInput'];
@@ -172,7 +173,7 @@ function getGitInfo(root) {
 
 function verifyHookScripts() {
   const hooksDirectory = __dirname;
-  const required = ['task-utils.js', 'session-rules.js', 'rules-migrate.js', 'session-start.js', 'skill-router.js', 'tool-inventory.js'];
+  const required = ['task-utils.js', 'session-rules.js', 'rules-migrate.js', 'session-start.js', 'skill-router.js', 'delivery-gate.js', 'tool-inventory.js'];
   return required.filter(file => !fs.existsSync(path.join(hooksDirectory, file)));
 }
 
