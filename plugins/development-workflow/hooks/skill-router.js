@@ -156,14 +156,120 @@ function summaryTag(src, start) {
   return hit[1] ? null : { kind: 'broken', end: TAG.lastIndex };
 }
 
+// Plain rows have no literal fragments to link. Preserve the first token for
+// list continuations, and leave tight commas to the normal argv merger.
+function plainRows(src, wholeDocument = true) {
+  if (/[\\\x60~<>"'「」“”‘’。；;!?！？]/.test(src)) return;
+  if (/[,，]/.test(src)) {
+    if (/[\r\n\u2028\u2029]/.test(src)) return;
+    const loose = wholeDocument && !/[:：]|\S,\S/.test(src);
+    return [[{ kind: loose ? 'commaList' : 'plainList', raw: src }]];
+  }
+  const rows = src.split(/\r\n|[\r\n\u2028\u2029]/);
+  if (!rows.at(-1).trim()) rows.pop();
+  for (let i = 0; i < rows.length; i++) {
+    const s = rows[i].trim();
+    if (!s) { rows[i] = []; continue; }
+    const space = s.search(/\s/);
+    rows[i] = space < 0 ? [{ kind: 'text', raw: s }] : [{ kind: 'plain', raw: s.slice(0, space), lineText: s }];
+  }
+  return rows;
+}
+
+// Skip unambiguous leading history without allocating hidden tokens. Consume
+// complete atoms only. Anything that may cross the closing tag (including
+// fences, nested markup and unfinished literals) needs the full linker.
+const HISTORY_OPEN = /<CONTEXT_SUMMARY>/iy;
+const HISTORY_CLOSE = /<\/CONTEXT_SUMMARY>/iy;
+const SINGLE_FRAME = /^<CONTEXT_SUMMARY>[^<>]*<\/CONTEXT_SUMMARY>/iy;
+const INLINE_HISTORY = /(?:<CONTEXT_SUMMARY>[^<>\r\n\u2028\u2029\\\x60~"'「」“”‘’]*<\/CONTEXT_SUMMARY>)+/iy;
+const HISTORY_ATOM = new RegExp([
+  /[^\r\n\u2028\u2029\\\x60~<>"']+/.source,
+  /(?:\r\n|[\r\n\u2028\u2029])(?:[^\S\r\n\u2028\u2029]*>[^\r\n\u2028\u2029]*)?/.source,
+  /(?<![0-9０-９>])"(?!\s)[^"\\\x60<\r\n\u2028\u2029]+(?<!\s)"/.source,
+  /\x60<[^\x60\\\r\n\u2028\u2029]*\x60(?!\x60)/.source,
+  /(\x60+)(?!\x60)[^\x60\\<\r\n\u2028\u2029]*\1(?!\x60)/.source,
+].join('|'), 'y');
+function leadingHistory(src) {
+  let i = 0;
+  // No intervening tag or blockquote and no delimiter in the suffix means
+  // that even a multiline literal cannot hide this frame's only close.
+  SINGLE_FRAME.lastIndex = 0;
+  if (SINGLE_FRAME.test(src)) {
+    const suffix = src.slice(SINGLE_FRAME.lastIndex), rows = plainRows(suffix, false);
+    if (rows) return { rows, hasSummary: true, length: suffix.length };
+  }
+  if (/[「」“”‘’]/.test(src)) return;
+  do {
+    HISTORY_OPEN.lastIndex = i;
+    if (!HISTORY_OPEN.test(src)) return;
+    i = HISTORY_OPEN.lastIndex;
+    HISTORY_ATOM.lastIndex = i;
+    while (HISTORY_ATOM.test(src)) i = HISTORY_ATOM.lastIndex;
+    if (i === src.length) return { rows: [], hasSummary: true, length: 0 };
+    HISTORY_CLOSE.lastIndex = i;
+    if (!HISTORY_CLOSE.test(src)) return;
+    i = HISTORY_CLOSE.lastIndex;
+  } while (src[i] === '<');
+  const suffix = src.slice(i), rows = plainRows(suffix, false);
+  if (rows) return { rows, hasSummary: true, length: suffix.length };
+}
+
+// A complete directional quote can contain literal opening tags. With no
+// structural close or other markup outside the quotes there is no checkpoint
+// to roll back. Fall back on the first ambiguous delimiter, without searching
+// for another closer from each possible start.
+const PAIR_BODY = /(?:[^\r\n\u2028\u2029\\\x60~<>"'「」“”‘’]|<CONTEXT_SUMMARY>)*[」”’]/iy;
+const INLINE_WORD = /[^\s\\\x60~<>"'「」“”‘’。，,；;!?！？]+/y;
+const INLINE_SPACE = /[^\S\r\n\u2028\u2029]+/y;
+function inlineRows(src) {
+  const rows = [];
+  let row = [];
+  for (let i = 0; i < src.length;) {
+    const start = i, ch = src[i];
+    if (ch === '\n' || ch === '\r' || ch === '\u2028' || ch === '\u2029') {
+      rows.push(row); row = [];
+      i += ch === '\r' && src[i + 1] === '\n' ? 2 : 1;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      INLINE_SPACE.lastIndex = i; INLINE_SPACE.test(src); i = INLINE_SPACE.lastIndex;
+      continue;
+    }
+    let kind = 'text', quote;
+    if (PAIRS[ch]) {
+      PAIR_BODY.lastIndex = i + 1;
+      if (!PAIR_BODY.test(src)) return;
+      i = PAIR_BODY.lastIndex;
+      if (src[i - 1] !== PAIRS[ch] || src[i] === PAIRS[ch]
+        || (/\s/.test(src[i - 2]) && /[\p{L}\p{N}_]/u.test(src[i] || ''))) return;
+      kind = 'quote'; quote = ch;
+    } else if (ch === '\x60') {
+      SIMPLE_CODE.lastIndex = i + 1;
+      if (src[i + 1] === ch || !SIMPLE_CODE.test(src)) return;
+      i = SIMPLE_CODE.lastIndex;
+      kind = 'code'; quote = ch;
+    } else {
+      INLINE_WORD.lastIndex = i;
+      if (!INLINE_WORD.test(src)) return;
+      i = INLINE_WORD.lastIndex;
+    }
+    row.push({ kind, raw: src.slice(start, i), start, end: i, quote });
+  }
+  if (row.length) rows.push(row);
+  return rows;
+}
+
 // Link delimiters as they arrive. Unmatched ones remain ordinary text.
 // A closing run can also begin a span when its predecessor was inside another literal.
 function lexDocument(src) {
-  // A single line of loose comma groups needs no delimiter linking or visibility pass.
-  // Keep markup, colons, other boundaries and tight argv commas on the full lexer.
-  if (/[,，]/.test(src) && !/[\r\n\u2028\u2029\\\x60~<>"'「」“”‘’。；;!?！？:：]|\S,\S/.test(src)) {
-    return { rows: [[{ kind: 'commaList', raw: src }]], hasSummary: false, length: src.length };
+  if (src[0] === '<') {
+    const history = leadingHistory(src);
+    if (history) return history;
   }
+  const rows = plainRows(src) || (/[「“‘]/.test(src) && inlineRows(src));
+  if (rows) return { rows, hasSummary: false, length: src.length };
+  const canFold = !/["'「」“”‘’]/.test(src);
   const tokens = [], summaryKeys = new Set();
   let line = 0, bol = 0, escaped = false, command = false, fence = null, opens = 0, blocks = 0, summaryDepth = 0, summaryOddQuote = false;
   let pending = new Map(), stack = [], openCodes = [];
@@ -214,8 +320,20 @@ function lexDocument(src) {
     const t = { kind: 'text', raw, start, end: i, line, opens, blocks, inSummary: summaryDepth > 0, mate: -1 };
     if (atom[2]) {
       t.kind = raw[1] === '/' ? 'close' : 'open';
-      if (t.kind === 'open') { if (!summaryDepth) clearSummaryState(); opens++; summaryDepth++; }
-      else if (summaryDepth > 0) summaryDepth--;
+      if (t.kind === 'open') {
+        if (!summaryDepth) clearSummaryState();
+        opens++;
+        // With no quote events, adjacent frames on one line have the same
+        // visibility and cross-span boundaries as one enclosing pair.
+        INLINE_HISTORY.lastIndex = start;
+        if (canFold && !fence && INLINE_HISTORY.test(src)) {
+          i = INLINE_HISTORY.lastIndex;
+          const close = i - '</CONTEXT_SUMMARY>'.length;
+          tokens.push(t, { kind: 'close', raw: src.slice(close, i), start: close, end: i, line, opens, blocks, inSummary: true, mate: -1 });
+          command = false; bol = -1; continue;
+        }
+        summaryDepth++;
+      } else if (summaryDepth > 0) summaryDepth--;
       command = false; bol = t.kind === 'open' ? i : -1;
     } else if (atom[1]) {
       if (/(?:^|[:：])(?:git|echo)$/i.test(raw)) command = true; bol = -1;
@@ -833,25 +951,41 @@ function isIndependentTightTail(words, spec) {
   return startsIndependentClause(words, 0, '', false, spec, true);
 }
 
+const LIST_FIELD = /[^\s,，]+|[,，]|\s+/y;
+function listGroups(s, groups, tightCommas) {
+  let words;
+  for (let start = 0; start < s.length;) {
+    LIST_FIELD.lastIndex = start;
+    LIST_FIELD.test(s);
+    const end = LIST_FIELD.lastIndex, sep = s[start];
+    if (sep === ',' || sep === '，') {
+      const tight = tightCommas && sep === ',' && end > 1 && end < s.length && !/\s/.test(s[end - 2]) && !/\s/.test(s[end]);
+      groups.push({ words: words || [], sep, tight });
+      words = undefined;
+    } else if (!/\s/.test(sep)) {
+      const w = word(s.slice(start, end));
+      if (words) words.push(w); else words = [w];
+    }
+    start = end;
+  }
+  if (words) groups.push({ words, sep: '', tight: false });
+}
+
 // Adjacent fragments form one argv element. Only an identifier may escape
 // inline code into ordinary prose. The raw spelling is retained independently.
 function wordsOf(row) {
   const groups = [], merged = [];
-  if (row[0]?.kind === 'commaList') {
-    const parts = row[0].raw.split(/([,，])/);
-    for (let i = 0; i < parts.length; i += 2) {
-      const fields = parts[i].match(/\S+/g), sep = parts[i + 1] || '';
-      if (fields || sep) groups.push({ words: fields ? fields.map(word) : [], sep, tight: false });
-    }
-    return groups;
-  }
+  const first = row[0];
   let words = [], last = -1;
-  for (const t of row) {
+  if (first?.kind === 'plain' || first?.kind === 'commaList' || first?.kind === 'plainList') {
+    listGroups(first.lineText ?? first.raw, groups, first.kind === 'plainList');
+    if (first.kind !== 'plainList') return groups;
+  } else for (const t of row) {
     if (t.kind === 'sep') { groups.push({ words, sep: t.raw, tight: !!t.tight }); words = []; continue; }
     const w = word(t.raw);
     if (t.quote) {
       const inner = t.raw.slice(t.quote.length, -t.quote.length), id = inner.trim();
-      w.quoted = true; w.value = inner.replace(/\\(.)/g, (s, c) => c === t.quote || c === '\\' ? c : s);
+      w.quoted = true; w.value = inner.includes('\\') ? inner.replace(/\\(.)/g, (s, c) => c === t.quote || c === '\\' ? c : s) : inner;
       w.text = t.quote === '\x60' && SKILL_IDS.includes(id.replace(/^(?:\$|development-workflow:)/i, '')) ? id : '';
     }
     if (words.length && last === t.start) {
@@ -873,7 +1007,9 @@ function wordsOf(row) {
     const spec = prev && prev.sep === ',' && prev.tight && prev.words.length ? gitSpecOf(prev.words) : undefined;
     if (spec !== undefined && !cur.words.length) {
       const lastW = prev.words.at(-1);
-      lastW.raw += ','; lastW.value += ','; lastW.text += ',';
+      lastW.raw += ',';
+      if (lastW.quoted) { lastW.value += ','; lastW.text += ','; }
+      else lastW.value = lastW.text = lastW.raw;
       if (prev.words._gitScan) prev.words._gitScan.skipArg = false;
       prev.sep = cur.sep; prev.tight = cur.tight; continue;
     }
@@ -890,8 +1026,10 @@ function wordsOf(row) {
     }
     if (spec !== undefined && cur.words.length && (chainTail || (spec === GIT_MUTATING_SPEC.commit && (/^(?:--|instead|but)$/i.test(cur.words[1]?.raw) || (cur.words.length === 1 && !cur.tight && /[,，]/.test(cur.sep))) && /^[\w.-]+$/.test(cur.words[0].raw) && !prev.words.at(-1).quoted && (/^(?:-[asnvq]*m|--message)$/.test(prev.words.at(-2)?.raw) || /^(?:-[asnvq]*m.|--message=.)/.test(prev.words.at(-1).raw))) || !isIndependentTightTail(cur.words, spec))) {
       const lastW = prev.words.at(-1), firstN = cur.words[0];
-      lastW.raw += ',' + firstN.raw; lastW.value += ',' + firstN.value;
-      lastW.text += ',' + firstN.text; lastW.quoted ||= firstN.quoted;
+      lastW.raw += ',' + firstN.raw;
+      if (lastW.quoted || firstN.quoted) {
+        lastW.value += ',' + firstN.value; lastW.text += ',' + firstN.text; lastW.quoted = true;
+      } else lastW.value = lastW.text = lastW.raw;
       if (prev.words._gitScan) prev.words._gitScan.skipArg = false;
       for (let k = 1; k < cur.words.length; k++) prev.words.push(cur.words[k]);
       prev.sep = cur.sep; prev.tight = cur.tight; continue;
@@ -1122,11 +1260,13 @@ function selectGroups(rows) {
       if (BAN.test(s) && /[:：]$/.test(s)) { mode = 'list'; started = false; carryExplain = carryExplainSeq = false; continue; }
     }
     const groups = wordsOf(row);
-    const head = groups.length ? prose(groups[0].words).replace(POLITENESS_PREFIX_RE, '') : '';
+    const firstWords = groups[0]?.words;
+    const firstText = row[0].kind === 'plain' ? row[0].lineText.replace(/\s+/g, ' ') : firstWords ? prose(firstWords) : '';
+    const head = firstText.replace(POLITENESS_PREFIX_RE, '');
     const intro = !mode && BAN.exec(head), isExplain = /^(?:(?:[只仅]\s*)?解释|(?:(?:only|just)\s+)?explain\b)/i.test(head);
     const leadColonSkill = /^(?:(?:[只仅]\s*)?(?:翻译|解释)|(?:(?:only|just)\s+)?(?:translate|explain)|(?:quoted\s+)?example):(?=development-workflow:|dw-|check-updates\b)/i.test(head);
     let colonG = -1, colonW = -1, colonM = null;
-    if (row[0].kind !== 'commaList') for (let g = 0; g < groups.length && !colonM; g++) {
+    if (row[0].kind !== 'commaList' && (row[0].kind !== 'plain' || /[:：]/.test(firstText))) for (let g = 0; g < groups.length && !colonM; g++) {
       for (let wi = 0; wi < groups[g].words.length; wi++) {
         const wt = groups[g].words[wi].text;
         if (!wt.includes(':') && !wt.includes('：')) continue;
@@ -1192,7 +1332,7 @@ function selectGroups(rows) {
     for (let j = 0; j < groups.length; j++) {
       const { words, sep } = groups[j];
       if (mode && words.length === 1 && ITEM.test(words[0].text) && /[,，]/.test(sep)) { prev = sep; continue; }
-      let text = words.length === 1 ? words[0].text.trim() : prose(words);
+      let text = words.length === 1 ? words[0].text.trim() : words === firstWords ? firstText : prose(words);
       const correction = CORRECT.exec(text), cnCorrection = /^但(?:是)?\s*(?:而是(?!不)|改为|换成|转而)/.exec(text), comma = /[,，]/.test(prev), prior = out.at(-1);
       if (!comma) message = false;
       else if (!mode && j && prior?.words === groups[j - 1].words && isGitCommandHead(/^git\b/i.test(prior.text) ? prior.text : cleanRequest(prior.text), true) && (!groups[j - 1].tight || !bareMessage(prior.words) || prior.words.some(w => !w.quoted && w.raw === '--'))) banTarget = j - 1;
@@ -1323,6 +1463,8 @@ function isReadOnlySpecTailAt(words, tailIdx, spec) {
 // Inspect only a bounded action head. Option values never reach this function.
 function startsIndependentClause(words, i, attached, strong = false, spec = null, compact = false) {
   if (!attached && (!words[i] || (!words[i].quoted && /^(?:and|or|then)$/i.test(words[i].raw)))) return false;
+  if (!attached && !words[i].quoted && /^git$/i.test(words[i].raw) && words[i + 1] && !words[i + 1].quoted
+    && GIT_SUBCOMMAND_RE.test(words[i + 1].raw)) return true;
   const rawHead = (attached + ' ' + prose(words.slice(i, i + 8))).trim();
   const head = cleanRequest(rawHead);
   if (!head || head.startsWith('-')) return false;
@@ -1420,7 +1562,10 @@ function gitCommand(words, at, prefix, out, src, exception) {
   let refs = 0, slots = 0, zero = false, failure = false, cut, paths = false;
   for (; i < words.length; i++) {
     const arg = words[i];
-    if (!exception && (paths || rejected || !spec?.requireRef || refs > 0 || ASCII_REF_BOUNDARY_RE.test(arg.raw))) {
+    // Only connectors can split an argv element. Ordinary flags and paths
+    // still go through the same validation and destination accounting below.
+    if (!exception && (arg.quoted || /^(?:and|then|but|instead)$|然后|接着|而是|改为|换成|转而|并|再/i.test(arg.raw))
+      && (paths || rejected || !spec?.requireRef || refs > 0 || ASCII_REF_BOUNDARY_RE.test(arg.raw))) {
       if ((paths || (cmd !== 'grep' || refs) && !/^(?:-e|--grep|--regexp|-G|-S)$/.test(words[i - 1].value)) && !arg.quoted && ((/^but$/i.test(arg.raw) && /^instead$/i.test(words[i + 1]?.text) && !/^of$/i.test(words[i + 2]?.text) && startsIndependentClause(words, i + 2, '', true)) || (/^instead$/i.test(arg.raw) && !/^of$/i.test(words[i + 1]?.text) && startsIndependentClause(words, i + 1, '', true)))) { rejected = true; cut = { next: /^but$/i.test(arg.raw) ? i + 2 : i + 1 }; break; }
       if (paths && !arg.quoted && ((/^(?:and|并且?)$/i.test(arg.raw) && PATH_BAN.test(prose(words.slice(i + 1, i + 5)).replace(POLITENESS_PREFIX_RE, '')))
         || (/^并且?(?=\S)/.test(arg.raw) && PATH_BAN.test(arg.raw.replace(/^并且?/, '').replace(POLITENESS_PREFIX_RE, ''))))) invalid = true;
@@ -1467,9 +1612,7 @@ function gitCommand(words, at, prefix, out, src, exception) {
     if (spec && !invalid && !rejected) exception.cmd = cmd;
     return i;
   }
-  const raw = words.slice(at, i).map(w => w.raw);
   if (cut?.left) {
-    raw.push(cut.rawLeft || cut.left);
     if (targets) pushTarget(targets, cut.left, false);
     if (spec) {
       if (paths ? !validPathspec(cut.left) : (++slots > 4 || cut.left.length > 96 || !GIT_REF.test(cut.left))) invalid = true;
@@ -1486,7 +1629,12 @@ function gitCommand(words, at, prefix, out, src, exception) {
   // Keep mixed pushes active until every destination is covered.
   const destinations = targets?.bits ?? GIT_BIT.pushBranch;
   const canceled = src?.cancel === '*' || (mask & GIT_BIT[cmd]) || (targets && !(destinations & ~mask)) || (!cut && src?.cancel === 'ban');
-  if (!replaced && (failure || !canceled)) out.push({ text: prefix + raw.join(' '), git: true, id: failure ? 'repair' : mutating ? 'wrapup' : null });
+  if (!replaced && (failure || !canceled)) {
+    let text = prefix + words[at].raw;
+    for (let j = at + 1; j < i && j < words.length; j++) text += ' ' + words[j].raw;
+    if (cut?.left) text += ' ' + (cut.rawLeft || cut.left);
+    out.push({ text, git: true, id: failure ? 'repair' : mutating ? 'wrapup' : null });
+  }
   if (cut?.tail) {
     const idx = --cut.next; words[idx] = word(cut.tail);
     if (words._rejectEnd) for (const arr of words._rejectEnd.values()) arr[idx] = idx;
@@ -1585,6 +1733,7 @@ function parseGroup({ words, text, question, boundary, src }, out) {
   }
   for (let i = start; i < words.length; i++) {
     if (words[i].quoted || !/^git$/i.test(words[i].raw)) continue;
+    if (i === start) { start = gitCommand(words, i, '', out, src); i = start - 1; continue; }
     const from = Math.max(start, i - 8), before = prose(words.slice(from, i)), split = BEFORE_GIT.exec(before);
     if (!split && from > start) continue;
     const lead = split ? before.slice(split.index + split[0].length) : before;
