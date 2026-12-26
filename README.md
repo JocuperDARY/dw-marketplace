@@ -53,7 +53,7 @@ node /path/to/gpt-bridge/index.js --mcp-config --client vscode --default-cwd /pa
 node /path/to/gpt-bridge/index.js --print-mcp-config --client codex
 ```
 
-支持生成 `generic`、`claude`、`codex`、`cursor`、`vscode`、`windsurf`、`gemini` 与 `antigravity` 八种客户端配置。调用前先运行 `gpt_doctor` 核对实时能力；单工作树仅允许一名 `mode: "rw"` 写者，并发只读审查使用 `mode: "ro"`。详细参数与非 MCP 调用方式见 [plugins/gpt-bridge/README.md](./plugins/gpt-bridge/README.md) 与 [plugins/deepseek-harness-bridge/README.md](./plugins/deepseek-harness-bridge/README.md)。
+支持输出 `generic`、`claude`、`codex`、`cursor`、`vscode`、`windsurf`、`gemini` 与 `antigravity` 八种客户端配置；将生成项合并到客户端配置并重启 MCP 服务后，先运行 `gpt_doctor` 核对实时能力。单工作树仅允许一名 `mode: "rw"` 写者，并发只读审查使用 `mode: "ro"`；详细参数与非 MCP 调用方式见 [plugins/gpt-bridge/README.md](./plugins/gpt-bridge/README.md) 与 [plugins/deepseek-harness-bridge/README.md](./plugins/deepseek-harness-bridge/README.md)。
 
 ## 验证与证据边界
 
@@ -61,13 +61,13 @@ node /path/to/gpt-bridge/index.js --print-mcp-config --client codex
 npm --prefix plugins/development-workflow run check:skills
 node plugins/development-workflow/skills/dw-tooling/scripts/check-delivery.js --strict-warn README.md
 npm --prefix plugins/development-workflow run test:hooks:fast
-npm --prefix plugins/development-workflow test
-npm --prefix plugins/gpt-bridge test
-npm --prefix plugins/deepseek-harness-bridge test
+npm --prefix plugins/development-workflow test   # Windows 完整套件；非 Windows 主机按平台套件与显式 POSIX 后端分开执行
+npm --prefix plugins/gpt-bridge ci && npm --prefix plugins/gpt-bridge test
+npm --prefix plugins/deepseek-harness-bridge ci && npm --prefix plugins/deepseek-harness-bridge test && npm --prefix plugins/deepseek-harness-bridge run test:package   # 需 Node.js 24.18+
 ```
 
 - **恢复依据（铁律 B6）**：可逆源码修改通过 Git 历史与 diff 追踪；无法从历史或现有副本恢复的独有未提交内容先在 `artifacts/archive/backups/<backup_run_id>/` 保存字节快照与 `SHA256SUMS`，再按影响面完成复核。
-- **平台命令边界**：`TaskResourceManager` 与面向生产调用的 Windows 命令适配器提供真实启动、观察、停止和释放；更新检查工具的 Windows Job Object 后端仅约束自己启动的命令及 Job 内后代，显式选择的 POSIX 进程组后端不覆盖另起会话、另起进程组或外部服务衍生的后代，无法确认回收时保留 `unknown`。
+- **平台命令边界**：`TaskResourceManager` 与面向生产调用的 Windows 命令适配器通过 Job Object 提供真实启动、观察、停止及 Job 内后代回收（缺少所需沙箱、辅助程序或授权时标为 `NOT_RUN` 或 `HOLD`）；POSIX 进程组后端需显式传入选项与 Python 解释器（未启用时外部命令保持 `HOLD`），且不覆盖另起会话、另起进程组或外部服务衍生的后代，无法确认回收时保留 `unknown`。
 - **证据状态语义**：`IMPLEMENTED`、`PASS_STATIC`、`PASS_FOCUSED`、`VERIFIED`、`VERIFIED_DEGRADED`、`UNVERIFIED`、`NOT_RUN`、`FAIL` 与 `HOLD` 严格区分代码写入、静态检查、焦点测试、运行时读回与未运行/暂缓状态，离线合成夹具与静态检查不代替真实宿主加载与付费模型实测。
 
 ## 许可

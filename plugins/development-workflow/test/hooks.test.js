@@ -1244,7 +1244,7 @@ test('development-workflow manifests and README agree on version and skill count
   assert.match(readme, new RegExp(`development-workflow.*${packageJson.version}`));
   assert(readme.includes(skillDescription));
   assert(fs.existsSync(path.join(repoRoot, 'CHANGELOG.md')), 'expected root CHANGELOG.md');
-  assert(readme.includes('(./CHANGELOG.md)'), 'README.md must link to ./CHANGELOG.md');
+  assert.match(readme, /\[[^\]\r\n]*\S[^\]\r\n]*\]\(\.\/CHANGELOG\.md\)/, 'README.md must link to ./CHANGELOG.md with a non-empty label');
   assert(Buffer.byteLength(readme, 'utf8') <= 12288, 'root README.md must stay <= 12288 UTF-8 bytes');
   const readmeDelivery = require('../skills/dw-tooling/scripts/check-delivery.js').checkDeliveryText(readme, {
     file: path.join(repoRoot, 'README.md'),
