@@ -41,11 +41,23 @@ function stripSpans(text) {
   }).join('');
 }
 
-function deliveryProse(text) {
-  let canIndent = true, inList = false;
+function listContext(line, inList, quote) {
+  const body = line.replace(/^(?: {0,3}>[ \t]?)+/, '');
+  // An indented quote can interrupt an outer list without ending it.
+  if (body !== line) quote.outer ??= inList && /^\s/.test(line);
+  else if (quote.outer !== undefined) {
+    inList = quote.outer;
+    quote.outer = undefined;
+  }
+  if (/^\s*(?:[-*+]|\d+[.)])\s/.test(body)) return true;
+  return /^\S/.test(body) ? false : inList;
+}
+
+function deliveryProse(text, options = {}) {
+  let canIndent = true, inList = Boolean(options.inList);
+  const quote = {};
   const prose = scanMarkdown(text).prose.split('\n').map(line => {
-    if (/^\s*(?:[-*+]|\d+[.)])\s/.test(line)) inList = true;
-    else if (/^\S/.test(line)) inList = false;
+    inList = listContext(line, inList, quote);
     if (canIndent && !inList && /^(?: {4}| {0,3}\t)/.test(line)) return '';
     canIndent = !line.trim();
     return line;
@@ -132,7 +144,7 @@ function checkDeliveryText(content, options = {}) {
     fail('binary-or-encoding', 'Expected UTF-8 text.');
     return report(errors, warnings, [file], options);
   }
-  const prose = deliveryProse(content);
+  const prose = deliveryProse(content, options);
   const visible = prose.replace(/file:\/\/(?:localhost)?\/[^\s<>"，。；)]+/gi, ' ');
   if (hasMath(visible)) fail('math', 'Escape paired dollar signs or use inline code.');
   if (/\[(?:TBD|TODO|FIXME)\]/i.test(prose)) fail('placeholder', 'Resolve the placeholder.');
@@ -334,4 +346,4 @@ function main(argv) {
 }
 
 if (require.main === module) main(process.argv.slice(2));
-module.exports = { main, scanMarkdown, checkDeliveryText, checkHandoffDir, runCheckDelivery };
+module.exports = { main, scanMarkdown, listContext, checkDeliveryText, checkHandoffDir, runCheckDelivery };

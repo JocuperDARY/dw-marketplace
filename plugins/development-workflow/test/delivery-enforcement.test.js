@@ -53,7 +53,7 @@ test('prose filters keep visible text and distinguish paired math, prices, escap
     '~~~js\n$y$ [TODO]\n~~~', '  ```\n——\n  ```', '    [FIXME]', '   \t门禁', '`$x$` ``a ` [TODO]``',
     '\uFEFF~~~md\n[TODO]\n~~~', '- ~~~md\n  [TODO]\n  ~~~', '10. ```\n    [TODO]\n    ```',
     '> ~~~bash\n> [TODO] ——\n> ~~~', 'https://api.example.com/' + 'users/42',
-    'Notes\n\n    [FIXME]', 'GET /api/' + 'users/42', '[guide](docs/' + 'users/guide.md)',
+    '> - item\n\n    [TODO]', 'Notes\n\n    [FIXME]', 'GET /api/' + 'users/42', '[guide](docs/' + 'users/guide.md)',
     '$5', '$10', '$15', '$5M', '$10.50', '预算$5至$10', 'Compare ($5) vs ($10)', '|$5|$15|', '$5-$10',
     '``outer ` [TODO] ` end``', '`one\n[TODO]`', '    code\n    [TODO]', '| :--- | ---: |',
     '\\$x\\$ $5 to $10 $dw-diagnosis $dw-writing', '微积分 定积分 PROPRIETARY_CREDITS=0',
@@ -77,7 +77,7 @@ test('prose filters keep visible text and distinguish paired math, prices, escap
     assert(checkDeliveryText(uri).errors.some(item => item.rule === 'home-path'), uri);
   }
   for (const text of ['- a `\n- [TODO] `', '> - a `\n> - [TODO] `', '> ~~~md\n> code\n\n[TODO]',
-    '- Example\n  ~~~md\n  code\n- [TODO]',
+    '- item\n\n  > note\n\n    [TODO]', '- Example\n  ~~~md\n  code\n- [TODO]',
     '- ~~~\n  code\n  ~~~\n[TODO]', '- ~~~md\n  code\n- [TODO]', '- ~~~md\n  code\n\n[TODO]']) {
     assert(checkDeliveryText(text).errors.some(item => item.rule === 'placeholder'), text);
   }
@@ -481,6 +481,13 @@ test('each edit uses the original Markdown fence at its match or start line', ({
   assert.equal(hook('PreToolUse', { toolName: 'edit_file', toolInput: {
     Path: file, Target: 'repeat', Replacement: '[TODO]',
   } }).decision, 'deny');
+  for (const [source, Target, Replacement] of [
+    ['    repeat\n\n1. Notes\n\n    repeat', '    repeat', '    [TODO]'],
+    ['- item\n\n  > note\n  > old', '  > old', '  > updated\n\n    [TODO]'],
+  ]) {
+    write(file, source);
+    assert.match(hook('PreToolUse', { toolName: 'edit_file', toolInput: { Path: file, Target, Replacement } }).reason, /placeholder/);
+  }
   write(file, '~~~\nrepeat\n~~~\n```\nrepeat\n```');
   for (const toolName of ['Edit', 'edit_file']) {
     for (const new_string of ['[TODO]', '```\n[TODO]\n```']) {
@@ -509,7 +516,9 @@ test('multiline edits and patch additions inspect prose that exits a list or quo
   const pre = (host, tool_name, tool_input) => run(gate, ['--host=' + host], {
     cwd, hook_event_name: 'PreToolUse', tool_name, tool_input,
   });
-  for (const [opener, indent, tail, deny] of [
+  for (const [opener, indent, tail, deny, fence = '~~~md'] of [
+    ['1. Notes\n    ', '    ', '    ~~~\n\n    Summary [TODO]', true, '~~~'],
+    ['1. Notes\n    ', '    ', '    ~~~\n\nParagraph\n\n    code [TODO]', false, '~~~'],
     ['- ', '  ', '  [TODO]\n  ~~~', false],
     ['- ', '  ', '- [TODO]', true],
     ['- ', '  ', '\n[TODO]', true],
@@ -517,7 +526,7 @@ test('multiline edits and patch additions inspect prose that exits a list or quo
     ['> > ', '> > ', '> [TODO]', true],
   ]) {
     const edit = { old_string: 'code\n' + indent + '~~~', new_string: 'ok\n' + tail };
-    write(file, opener + '~~~md\n' + indent + edit.old_string);
+    write(file, opener + fence + '\n' + indent + edit.old_string);
     const command = ['*** Begin Patch', '*** Update File: README.md', '@@',
       '-' + indent + 'code', '-' + indent + '~~~', '+' + indent + 'ok',
       ...tail.split('\n').map(line => '+' + line), '*** End Patch'].join('\n');
@@ -914,7 +923,8 @@ test('fresh rollback preserves the installed replacement directory after staging
       throw new Error('manifest failure');
     };
     assert.throws(() => install.run(options, env), error =>
-      error.message === 'manifest failure' && error.details.rollbackComplete && error.details.archive === null);
+      error.message === 'manifest failure' && error.details.rollbackComplete && error.details.archive === null
+      && error.details.rolledBack === path.dirname(saved));
   } finally { fs.renameSync = rename; }
   assert(!fs.existsSync(live));
   assert.equal(fs.statSync(saved, { bigint: true }).ino, inode);
