@@ -104,18 +104,20 @@ function lfBytes(content) {
 
 function scanMarkdown(content) {
   let fence = '';
-  let openingLine = 0;
+  let openingLine = 0, fenceDepth = 0;
   let anonymousStart = -1;
   const prose = [];
   const lines = content.split(/\r\n?|\n/);
   for (const [index, line] of lines.entries()) {
-    const marker = /^(?: {0,3}>[ \t]?)* {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    const marker = /^((?: {0,3}>[ \t]?)*) {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    const depth = marker && marker[1].split('>').length - 1;
     if (fence) {
-      if (marker && marker[1].startsWith(fence) && /^[ \t]*$/.test(marker[2])) fence = '';
-    } else if (marker && (marker[1][0] === '~' || !marker[2].includes('`'))) {
-      fence = marker[1];
+      if (depth === fenceDepth && marker[2].startsWith(fence) && /^[ \t]*$/.test(marker[3])) fence = '';
+    } else if (marker && (marker[2][0] === '~' || !marker[3].includes('`'))) {
+      fence = marker[2];
+      fenceDepth = depth;
       openingLine = index + 1;
-      anonymousStart = marker[2].trim() ? -1 : index;
+      anonymousStart = marker[3].trim() ? -1 : index;
     } else {
       prose.push(line);
     }
@@ -124,7 +126,7 @@ function scanMarkdown(content) {
   return {
     prose: text,
     linkProse: fence && anonymousStart !== -1 ? prose.concat(lines.slice(anonymousStart + 1)).join('\n') : text,
-    fence,
+    fence: fence && '> '.repeat(fenceDepth) + fence,
     unclosedLine: fence ? openingLine : 0,
   };
 }
@@ -339,8 +341,8 @@ function checkSkillStructure({ pluginRoot = DEFAULT_ROOT, routes = ROUTES, skill
     }
 
     const matchers = {
-      PreToolUse: '^(?:write_file|edit_file|exit_plan_mode|Write|Edit|MultiEdit|ExitPlanMode|apply_patch)$',
-      PostToolUse: '^(?:read_file|Read|write_file|edit_file|Write|Edit|MultiEdit|apply_patch)$',
+      PreToolUse: '^(?:write_file|edit_file|replace_file_content|multi_replace_file_content|exit_plan_mode|Write|Edit|MultiEdit|ExitPlanMode|apply_patch)$',
+      PostToolUse: '^(?:read_file|view_file|Read|write_file|edit_file|replace_file_content|multi_replace_file_content|Write|Edit|MultiEdit|apply_patch)$',
     };
     const native = json('hooks.json');
     try { inspectNativeHooksManifest(native); }
@@ -353,6 +355,9 @@ function checkSkillStructure({ pluginRoot = DEFAULT_ROOT, routes = ROUTES, skill
       ['dw-delivery-stop', 'Stop', 'hooks/delivery-gate.js', 'node ./hooks/delivery-gate.js --host=antigravity --event=Stop', 10],
     ];
     if (Object.keys(native || {}).length !== expected.length) add('ANTIGRAVITY_HOOK_INVALID', 'hooks.json', 'Expected five named groups');
+    if (Object.keys(hooks?.hooks || {}).length !== expected.length) {
+      add('STANDARD_HOOK_INVALID', 'hooks/hooks.json', 'Expected five hook events');
+    }
     for (const [name, event, script, command, timeout] of expected) {
       const standardEvent = event === 'PreInvocation' ? 'UserPromptSubmit' : event;
       const groups = hooks?.hooks?.[standardEvent];
@@ -363,12 +368,14 @@ function checkSkillStructure({ pluginRoot = DEFAULT_ROOT, routes = ROUTES, skill
         + (script === 'hooks/delivery-gate.js' ? ' --event=' + event : '');
       if (!Array.isArray(groups) || groups.length !== 1 || registration?.matcher !== (matchers[event] || '')
         || !Array.isArray(handlersList) || handlersList.length !== 1 || standard?.type !== 'command'
+        || Object.keys(registration).length !== 2 || Object.keys(standard).length !== 3
         || standard.command !== expectedCommand || standard.timeout !== timeout) {
         add('STANDARD_HOOK_INVALID', 'hooks/hooks.json', 'Invalid handler or matcher for ' + standardEvent);
       }
       const group = native?.[name];
       const groupKeys = Object.keys(group || {}).filter(key => key !== 'enabled');
-      const enabledOk = !Object.hasOwn(group || {}, 'enabled') || typeof group.enabled === 'boolean';
+      const enabledOk = !Object.hasOwn(group || {}, 'enabled') || group.enabled === true
+        || (group.enabled === false && !name.startsWith('dw-delivery-'));
       const handlers = group?.[event];
       const grouped = event === 'PreToolUse' || event === 'PostToolUse';
       const entry = handlers?.[0];

@@ -57,10 +57,10 @@ function hosts(put) {
   const hooks = {
     'dw-session-start': { SessionStart: [{ type: 'command', command: 'node ./hooks/session-start.js --host=antigravity', timeout: 10 }] },
     'dw-skill-router': { PreInvocation: [{ type: 'command', command: 'node ./hooks/skill-router.js --host=antigravity', timeout: 5 }] },
-    'dw-delivery-pre-tool': { PreToolUse: [{ matcher: '^(?:write_file|edit_file|exit_plan_mode|Write|Edit|MultiEdit|ExitPlanMode|apply_patch)$', hooks: [
+    'dw-delivery-pre-tool': { PreToolUse: [{ matcher: '^(?:write_file|edit_file|replace_file_content|multi_replace_file_content|exit_plan_mode|Write|Edit|MultiEdit|ExitPlanMode|apply_patch)$', hooks: [
       { type: 'command', command: 'node ./hooks/delivery-gate.js --host=antigravity --event=PreToolUse', timeout: 5 },
     ] }] },
-    'dw-delivery-post-tool': { PostToolUse: [{ matcher: '^(?:read_file|Read|write_file|edit_file|Write|Edit|MultiEdit|apply_patch)$', hooks: [
+    'dw-delivery-post-tool': { PostToolUse: [{ matcher: '^(?:read_file|view_file|Read|write_file|edit_file|replace_file_content|multi_replace_file_content|Write|Edit|MultiEdit|apply_patch)$', hooks: [
       { type: 'command', command: 'node ./hooks/delivery-gate.js --host=antigravity --event=PostToolUse', timeout: 5 },
     ] }] },
     'dw-delivery-stop': { Stop: [
@@ -94,7 +94,9 @@ function hosts(put) {
 const cases = [
   ['five hook groups and LF skill digests are checked independently', ({ put, options }) => {
     const { hooks, standard } = hosts(put);
-    for (const broken of [{}, { ...standard, Stop: [] }, { ...standard, SessionStart: [null] },
+    for (const broken of [{}, { ...standard, Extra: [] },
+      { ...standard, Stop: [{ ...standard.Stop[0], hooks: [{ ...standard.Stop[0].hooks[0], extra: true }] }] },
+      { ...standard, Stop: [] }, { ...standard, SessionStart: [null] },
       { ...standard, UserPromptSubmit: [{ matcher: '', hooks: [] }] },
       { ...standard, PreToolUse: [{ ...standard.PreToolUse[0], matcher: '.*' }] },
       { ...standard, PostToolUse: [{ ...standard.PostToolUse[0], hooks: [{ type: 'command', command: '' }] }] }]) {
@@ -104,6 +106,10 @@ const cases = [
     put('hooks/hooks.json', { hooks: standard });
     for (const key of Object.keys(hooks)) {
       const partial = { ...hooks };
+      if (key.startsWith('dw-delivery-')) {
+        put('hooks.json', { ...hooks, [key]: { ...hooks[key], enabled: false } });
+        assert(checkSkillStructure(options).issues.some(i => i.code === 'ANTIGRAVITY_HOOK_INVALID'));
+      }
       delete partial[key];
       put('hooks.json', partial);
       assert(checkSkillStructure(options).issues.some(i => i.code === 'ANTIGRAVITY_HOOK_INVALID'));
@@ -325,6 +331,7 @@ const cases = [
     assert.deepStrictEqual(targets('    ```', outside, '    ```'), ['../../outside.md']);
     assert.deepStrictEqual(targets('   ~~~~md', '~~~', '````', '~~~~ text', outside, '   ~~~~~ \t'), []);
     assert.deepStrictEqual(targets('```md', outside), []);
+    assert.deepStrictEqual(targets('```md', '> ```', outside, '```'), []);
     assert.deepStrictEqual(targets('````', '```', outside, '````'), []);
   }],
   ['rejects malformed flat YAML with a one-based source line', () => {

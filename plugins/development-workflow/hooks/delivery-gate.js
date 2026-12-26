@@ -13,7 +13,7 @@ const writes = new Set(['write_file', 'edit_file', 'write', 'edit', 'multiedit',
 const reads = new Set(['read_file', 'read', 'view_file']);
 const emptyState = () => ({
   schemaVersion: 1, compacted: false, loadedSkills: [], warnedKeys: {},
-  handoffTouched: false, lastTurnToken: '', stopErrorStrikes: 0, stopWarned: false,
+  handoffTouched: false, handoffTouchedTurn: null, lastTurnToken: '', stopErrorStrikes: 0, stopWarned: false,
 });
 
 function checks() {
@@ -88,9 +88,12 @@ function removeStaleLock(lock) {
 
 // Serialize short read/modify/write operations across hook processes. Leave an identical reset untouched.
 function updateState(payload, env, action) {
-  let file;
-  try { file = statePath(payload, env); }
-  catch { return action(emptyState(), false); }
+  try { return withState(payload, env, action); }
+  catch { return action(emptyState(), false); } // Preserve stateless checks if locking or saving fails.
+}
+
+function withState(payload, env, action) {
+  const file = statePath(payload, env);
   if (!file) return action(emptyState(), false);
   const dir = path.dirname(file);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -153,6 +156,16 @@ function workspace(payload, env) {
   return { cwd, root: findProjectRoot(cwd, { home: resolveHome(env) }) };
 }
 
+function allowedFileRoots(payload, env) {
+  const { root, cwd } = workspace(payload, env);
+  return [root, cwd, absolute(payload.artifactDirectoryPath)].filter(Boolean);
+}
+
+function turnKey(payload) {
+  return payload.turn_id || payload.turnId || (typeof payload.lastUserInput === 'string' && payload.lastUserInput
+    ? crypto.createHash('sha256').update(payload.lastUserInput).digest('hex') : null);
+}
+
 function classify(file, payload, env) {
   const { cwd, root } = workspace(payload, env);
   const target = absolute(file, cwd);
@@ -167,26 +180,29 @@ function classify(file, payload, env) {
   const rootDoc = !nested && sameDir ? path.basename(target).toLowerCase() : relative;
   const release = /^(?:changelog|release[^/]*)\.md$/.test(rootDoc);
   const artifact = absolute(payload.artifactDirectoryPath);
-  const markdown = key.endsWith('.md') && (handoff || release || rootDoc === 'readme.md'
-    || (artifact && isWithin(artifact, target) && !isWithin(path.join(artifact, 'scratch'), target)));
-  return { key, handoff, release, markdown, path: target };
+  const repoDoc = handoff || release || rootDoc === 'readme.md';
+  const local = !repoDoc && artifact && isWithin(artifact, target) && !isWithin(path.join(artifact, 'scratch'), target);
+  const markdown = key.endsWith('.md') && (repoDoc || local);
+  return { key, handoff, release, markdown, local, path: target };
+}
+
+function readSource(file) {
+  try {
+    guard(file);
+    if (fs.lstatSync(file).isFile()) return fs.readFileSync(file, 'utf8').replace(/\r\n?/g, '\n');
+  } catch { /* Check the unwrapped replacement when context is unavailable. */ }
+  return '';
 }
 
 function candidate(args, file, editing) {
   const parts = [args, args.Edits, args.edits, args.ReplacementChunks].flat().filter(Boolean);
   const snippets = [];
-  let source = '';
-  if (editing) {
-    try {
-      guard(file);
-      if (fs.lstatSync(file).isFile()) source = fs.readFileSync(file, 'utf8').replace(/\r\n?/g, '\n');
-    } catch { /* Check the unwrapped replacement when context is unavailable. */ }
-  }
+  let source = editing ? readSource(file) : '';
   for (const part of parts) {
     const text = part.Replacement ?? part.ReplacementContent ?? part.new_string
       ?? part.CodeContent ?? part.Content ?? part.content;
     if (typeof text !== 'string') continue;
-    const old = part.old_string ?? part.TargetContent ?? part.OldString ?? part.OldText ?? part.Match
+    const old = part.old_string ?? part.Target ?? part.target ?? part.TargetContent ?? part.OldString ?? part.OldText ?? part.Match
       ?? part.OldContent ?? part.Search ?? part.Old;
     const match = typeof old === 'string' && old.replace(/\r\n?/g, '\n');
     const line = part.StartLine ?? part.start_line;
@@ -219,22 +235,59 @@ function candidate(args, file, editing) {
 function patchFiles(args) {
   const patch = typeof args === 'string' ? args : args.patch ?? args.input ?? args.command;
   if (typeof patch !== 'string') return [];
-  // Only file headers and additions inside the patch matter, including in a shell heredoc.
+  // Keep hunk context for locating edits, but only check added text.
   const files = [];
   const lines = patch.split(/\r?\n/);
   const start = lines.indexOf('*** Begin Patch');
   let additions;
   for (const line of lines.slice(start + 1)) {
     if (line === '*** End Patch') break;
-    const header = /^\*\*\* (Add File|Update File|Move to):\s*(.+)$/.exec(line);
-    if (header) {
+    const header = /^\*\*\* (Add File|Update File|Delete File|Move to):\s*(.+)$/.exec(line);
+    if (header?.[1] === 'Delete File') {
+      files.push({ file: header[2].trim(), additions: [], deleted: true });
+      additions = null;
+    } else if (header) {
       if (!additions || header[1] !== 'Move to') additions = [[]];
-      files.push({ file: header[2].trim(), additions });
+      const source = header[1] === 'Move to' ? files.at(-1)?.file : null;
+      files.push({ file: header[2].trim(), additions, source });
     } else if (line.startsWith('*** ')) additions = null;
-    else if (line.startsWith('@@') && additions?.at(-1).length) additions.push([]);
-    else if (line.startsWith('+') && additions) additions.at(-1).push(line.slice(1));
+    else if (additions && line.startsWith('@@')) {
+      if (additions.at(-1).length) additions.push([]);
+      additions.at(-1).push(line);
+    } else if (additions && /^[ +-]/.test(line)) additions.at(-1).push(line);
   }
   return files;
+}
+
+function patchSnippets({ path: file, additions, source: original }) {
+  const source = '\n' + readSource(original || file) + '\n';
+  const snippets = [];
+  let cursor = 0, prefix = '';
+  for (const hunk of additions) {
+    const old = hunk.filter(line => /^[ -]/.test(line)).map(line => line.slice(1));
+    const anchor = hunk[0]?.startsWith('@@') && hunk[0].slice(2).trim();
+    const at = anchor ? source.indexOf('\n' + anchor + '\n', cursor) : -1;
+    const start = at < 0 ? cursor : at + anchor.length + 1;
+    const context = old.join('\n');
+    const offset = old.length ? source.indexOf('\n' + context + '\n', start) : at < 0 ? -1 : start;
+    let before = offset < 0 ? '' : prefix + source.slice(cursor + 1, offset + 1);
+    for (let i = 0; i < hunk.length;) {
+      const line = hunk[i++];
+      if (line.startsWith(' ')) before += line.slice(1) + '\n';
+      if (!line.startsWith('+')) continue;
+      const added = [line.slice(1)];
+      while (hunk[i]?.startsWith('+')) added.push(hunk[i++].slice(1));
+      const fence = checks().scanMarkdown(before).fence;
+      const text = added.join('\n');
+      snippets.push(fence ? [fence, text, fence].join('\n') : text);
+      before += text + '\n';
+    }
+    if (offset >= 0) {
+      prefix = before;
+      cursor = offset + context.length + (old.length ? 1 : 0);
+    }
+  }
+  return snippets;
 }
 
 function explain(issues) {
@@ -243,7 +296,9 @@ function explain(issues) {
 
 function checkTool(event, payload, env, host) {
   const post = event === 'PostToolUse';
-  if (post && (payload.error || payload.tool_response?.is_error === true || payload.tool_result?.isError === true)) return;
+  if (post && (payload.error || [payload.tool_response, payload.tool_result].some(result =>
+    result?.is_error === true || result?.isError === true || result?.error
+    || (typeof result?.exit_code === 'number' && result.exit_code !== 0)))) return;
   const name = String(payload.toolCall?.name || payload.toolName || payload.tool_name || '').toLowerCase();
   let args = payload.toolCall?.args ?? payload.toolInput ?? payload.tool_input ?? payload.toolArgs ?? payload.toolArguments ?? payload.args ?? {};
   const patch = name === 'apply_patch';
@@ -271,12 +326,14 @@ function checkTool(event, payload, env, host) {
   }
   if (!writes.has(name)) return;
   const targets = (patch ? patchFiles(args) : [{ file }])
-    .map(item => ({ ...classify(item.file, payload, env), additions: item.additions }))
-    .filter(target => post ? target.handoff : target.markdown);
+    .map(item => ({ ...classify(item.file, payload, env), additions: item.additions,
+      source: item.source && absolute(item.source, workspace(payload, env).cwd) }))
+    .filter(target => post ? target.handoff : target.markdown && target.additions?.length !== 0);
   if (!targets.length) return;
   if (post) {
     updateState(payload, env, state => {
       state.handoffTouched = true;
+      state.handoffTouchedTurn = turnKey(payload);
       state.lastTurnToken = crypto.randomUUID();
     });
     return;
@@ -284,12 +341,20 @@ function checkTool(event, payload, env, host) {
 
   const errors = [], warnings = [];
   for (const target of targets) {
-    const snippets = patch ? target.additions.map(hunk => hunk.join('\n'))
+    const snippets = patch ? patchSnippets(target)
       : candidate(args, target.path, name !== 'write' && name !== 'write_file');
+    const options = {};
+    if (target.local) {
+      try {
+        guard(target.path);
+        options.allowedFileRoots = allowedFileRoots(payload, env);
+        options.allowEmbeddedInAllowedRoots = true;
+      } catch { /* Linked destinations keep the strict checks. */ }
+    }
     for (const snippet of snippets) {
-      const result = checks().checkDeliveryText(snippet, { file: target.key });
+      const result = checks().checkDeliveryText(snippet, options);
       errors.push(...result.errors);
-      warnings.push(...result.warnings);
+      warnings.push(...result.warnings.map(issue => ({ ...issue, file: target.key })));
     }
   }
   return updateState(payload, env, (state, persistent) => {
@@ -337,41 +402,53 @@ function readReply(payload) {
       let entry;
       try { entry = JSON.parse(tail[i]); } catch { continue; }
       const type = entry?.type ?? entry?.stepType ?? entry?.step_type;
-      if (type === 'USER_INPUT') break;
+      if (type === 'USER_INPUT') return null;
       if (type !== 'PLANNER_RESPONSE') continue;
       const calls = entry.tool_calls ?? entry.toolCalls;
       if (calls !== undefined && (!Array.isArray(calls) || calls.length)) continue;
-      if (typeof entry.content === 'string' && entry.content.trim()) return entry.content;
+      return typeof entry.content === 'string' && entry.content.trim() ? entry.content : null;
     }
   }
   return null;
 }
 
-function checkStop(payload, env, native) {
+function checkStop(payload, env, native, retry = true) {
   const continuing = payload.continuationActive === true || payload.stop_hook_active === true
     || (Number.isSafeInteger(payload.executionNum) && payload.executionNum > 0);
   const cancelled = payload.terminationReason && payload.terminationReason !== 'NO_TOOL_CALL';
-  const reply = !cancelled && readReply(payload);
+  if (cancelled) return {};
+  const reply = readReply(payload);
   const { checkDeliveryText, checkHandoffDir } = checks();
-  const { errors, warnings } = checkDeliveryText(reply || '');
+  const result = checkDeliveryText(reply || '', { allowedFileRoots: allowedFileRoots(payload, env) });
+  const turn = turnKey(payload);
+  const dir = path.join(workspace(payload, env).root, 'docs/handoff');
   // Never hold the session lock across directory traversal and hashing.
-  const observed = !cancelled && updateState(payload, env, state =>
-    ({ touched: state.handoffTouched, token: state.lastTurnToken }));
-  const touched = observed && observed.touched;
-  const handoff = touched && checkHandoffDir(path.join(workspace(payload, env).root, 'docs/handoff'));
-  return updateState(payload, env, (state, persistent) => {
+  const observed = updateState(payload, env, state => ({
+    touched: state.handoffTouched && (!turn || !state.handoffTouchedTurn || turn === state.handoffTouchedTurn),
+    token: state.lastTurnToken,
+  }));
+  const handoff = observed.touched && checkHandoffDir(dir);
+  const decision = updateState(payload, env, (state, persistent) => {
+    const errors = [...result.errors], warnings = [...result.warnings];
+    if (persistent && state.lastTurnToken !== observed.token) {
+      if (retry) return null;
+      errors.push({ rule: 'handoff', message: 'Handoff changed during verification. Check it again.' });
+    }
     function finish() {
-      if (cancelled || state.lastTurnToken === observed.token) state.handoffTouched = false;
+      if (observed.touched && state.lastTurnToken === observed.token) {
+        state.handoffTouched = false;
+        state.handoffTouchedTurn = null;
+      }
       return {};
     }
     if (!continuing) {
       state.stopErrorStrikes = 0;
       state.stopWarned = false;
     }
-    if (cancelled || !persistent) return finish();
-    const fresh = handoff && state.handoffTouched
-      ? handoff.warnings.filter(issue => !state.warnedKeys[warningKey(issue)]) : [];
-    if (handoff && state.handoffTouched) errors.push(...handoff.errors);
+    if (!persistent && continuing) return {};
+    const fresh = handoff ? handoff.warnings.map(issue => ({ ...issue, file: path.join(dir, issue.file) }))
+      .filter(issue => !state.warnedKeys[warningKey(issue)]) : [];
+    if (handoff) errors.push(...handoff.errors);
     if (errors.length) {
       if (state.stopErrorStrikes >= 2) return finish();
       state.stopErrorStrikes++;
@@ -383,6 +460,7 @@ function checkStop(payload, env, native) {
     }
     return { decision: native ? 'continue' : 'block', reason: explain(errors.length ? errors : warnings) };
   });
+  return decision ?? checkStop(payload, env, native, false);
 }
 
 function handleDelivery(payload, env = process.env, argv = process.argv) {

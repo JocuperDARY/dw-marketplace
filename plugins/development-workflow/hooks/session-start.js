@@ -194,7 +194,9 @@ function companionDrift(pluginRoot, home) {
     : 'skills/dw-tooling/scripts/install-antigravity-plugin.js';
   return 'Companion skills drift: ' + drift.join(', ') + ' — run node ' + installer
     + ' --skills-mode companion --sync-companion-skills --execute'
-    + (companion ? ' --source-root <bundled-plugin-root>' : '');
+    + (companion ? ' --source-root <bundled-plugin-root>' : '')
+    + (companion && path.relative(path.join(home, '.gemini/config/plugins/development-workflow'), pluginRoot)
+      ? ' --target ' + (/[$`"%!]/.test(pluginRoot) ? '.' : '"' + pluginRoot + '"') : '');
 }
 
 function buildSessionContext(options) {
@@ -329,7 +331,6 @@ function renderSessionOutput({ home, projectDir, pluginRoot, host, gitTimeoutMs,
       '<dw-session>',
       `Project root: ${projectDir ? sanitizeInline(normalizePath(projectDir)) : 'none (no active workspace)'}`,
       `DW session initialization degraded: ${sanitizeInline(error.message)}`,
-      'No files were modified by this hook.',
       ...antiDriftLines(source),
       '</dw-session>',
     ].join('\n');

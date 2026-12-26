@@ -495,10 +495,10 @@ test('native manifests, named hooks and all progressive rules agree with package
   assert.deepStrictEqual(get('hooks.json'), {
     'dw-session-start': { SessionStart: [{ type: 'command', command: 'node ./hooks/session-start.js --host=antigravity', timeout: 10 }] },
     'dw-skill-router': { PreInvocation: [{ type: 'command', command: 'node ./hooks/skill-router.js --host=antigravity', timeout: 5 }] },
-    'dw-delivery-pre-tool': { PreToolUse: [{ matcher: '^(?:write_file|edit_file|exit_plan_mode|Write|Edit|MultiEdit|ExitPlanMode|apply_patch)$', hooks: [
+    'dw-delivery-pre-tool': { PreToolUse: [{ matcher: '^(?:write_file|edit_file|replace_file_content|multi_replace_file_content|exit_plan_mode|Write|Edit|MultiEdit|ExitPlanMode|apply_patch)$', hooks: [
       { type: 'command', command: 'node ./hooks/delivery-gate.js --host=antigravity --event=PreToolUse', timeout: 5 },
     ] }] },
-    'dw-delivery-post-tool': { PostToolUse: [{ matcher: '^(?:read_file|Read|write_file|edit_file|Write|Edit|MultiEdit|apply_patch)$', hooks: [
+    'dw-delivery-post-tool': { PostToolUse: [{ matcher: '^(?:read_file|view_file|Read|write_file|edit_file|replace_file_content|multi_replace_file_content|Write|Edit|MultiEdit|apply_patch)$', hooks: [
       { type: 'command', command: 'node ./hooks/delivery-gate.js --host=antigravity --event=PostToolUse', timeout: 5 },
     ] }] },
     'dw-delivery-stop': { Stop: [

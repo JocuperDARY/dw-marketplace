@@ -251,8 +251,8 @@ test('manifest registers session, routing and three delivery events', () => {
     },
     ...['PreToolUse', 'PostToolUse', 'Stop'].map(event => ({
       event, matcher: {
-        PreToolUse: '^(?:write_file|edit_file|exit_plan_mode|Write|Edit|MultiEdit|ExitPlanMode|apply_patch)$',
-        PostToolUse: '^(?:read_file|Read|write_file|edit_file|Write|Edit|MultiEdit|apply_patch)$',
+        PreToolUse: '^(?:write_file|edit_file|replace_file_content|multi_replace_file_content|exit_plan_mode|Write|Edit|MultiEdit|ExitPlanMode|apply_patch)$',
+        PostToolUse: '^(?:read_file|view_file|Read|write_file|edit_file|replace_file_content|multi_replace_file_content|Write|Edit|MultiEdit|apply_patch)$',
         Stop: '',
       }[event],
       command: 'node "${CLAUDE_PLUGIN_ROOT}/hooks/delivery-gate.js" --event=' + event,

@@ -33,7 +33,7 @@ function fixture(home) {
     GIT_CEILING_DIRECTORIES: home, CLAUDE_PROJECT_DIR: cwd, CLAUDE_PLUGIN_ROOT: plugin, PLUGIN_ROOT: plugin };
   function run(script, args, input = '', expected = 0) {
     const result = spawnSync(process.execPath, [path.resolve(plugin, script), ...args], {
-      input: typeof input === 'string' ? input : JSON.stringify(input),
+      input: typeof input === 'string' || Buffer.isBuffer(input) ? input : JSON.stringify(input),
       cwd, env, encoding: 'utf8', windowsHide: true, timeout: 30000,
     });
     assert.ifError(result.error);
@@ -52,6 +52,7 @@ test('prose filters keep visible text and distinguish paired math, prices, escap
   const clean = [
     '~~~js\n$y$ [TODO]\n~~~', '  ```\n——\n  ```', '    [FIXME]', '   \t门禁', '`$x$` ``a ` [TODO]``',
     '> ~~~bash\n> [TODO] ——\n> ~~~', 'https://api.example.com/' + 'users/42',
+    'Notes\n\n    [FIXME]', 'GET /api/' + 'users/42', '[guide](docs/' + 'users/guide.md)',
     '$5', '$10', '$15', '$5M', '$10.50', '预算$5至$10', 'Compare ($5) vs ($10)', '|$5|$15|', '$5-$10',
     '``outer ` [TODO] ` end``', '`one\n[TODO]`', '    code\n    [TODO]', '| :--- | ---: |',
     '\\$x\\$ $5 to $10 $dw-diagnosis $dw-writing', '微积分 定积分 PROPRIETARY_CREDITS=0',
@@ -62,12 +63,15 @@ test('prose filters keep visible text and distinguish paired math, prices, escap
   for (const text of clean) {
     assert.equal(checkDeliveryText(text, { strictWarn: true }).ok, true, text);
   }
-  for (const uri of ['[open](file:///' + 'Users/synthetic-id/a.md)', 'file:///' + 'home/synthetic-id/a', 'file:///C:/' + 'Users/synthetic-id/x']) {
+  for (const uri of ['[open](file:///' + 'Users/synthetic-id/a.md)', 'file:///' + 'home/synthetic-id/a',
+    ...['alice.smith', 'alice-smith', 'alice_smith'].map(id => ['', 'Users', id, 'report.md'].join('/')),
+    ...['file:///C:/', 'https://example.com/?source=file:///C:/', 'https://example.com/?source=C:/',
+      'https://example.com/?source=C:\\'].map(prefix => prefix + 'Users/synthetic-id/x')]) {
     assert(checkDeliveryText(uri).errors.some(item => item.rule === 'home-path'), uri);
   }
   for (const text of ['$T_ttl$', '$x + y$', '$$R/N$$', '$x$ms', '$$x\ny$$', '`x` $x$', '[TBD]', '[TODO]', '[FIXME]', '——',
     '$1 + 2$', '$2x$', '$2 < 3$', '$2 \\times 3$', '`open\n\n[TODO]`', 'a ```x``\n\n[TODO]',
-    'parent\n    [TODO]', ...['-', '+', '*', '1.', '2)'].map(marker => '    ' + marker + ' [TODO]'),
+    'parent\n    [TODO]', '1. Notes\n\n    [FIXME]', ...['-', '+', '*', '1.', '2)'].map(marker => '    ' + marker + ' [TODO]'),
     '“[FIXME]”', '[outside ——](file:///a)', 'sample' + '@' + 'synthetic.invalid',
     ['', 'Users', 'synthetic-id'].join('/'), ['', 'home', 'synthetic-id', 'x'].join('/'), ['C:', 'Users', 'synthetic-id', 'f'].join('\\'), 'conversation' + '://sample',
     'PROPRIETARY_CREDITS', 'PROPRIETARY_CREDITS=0.5', 'AI credits', 'compute credits', 'platform credits',
@@ -101,7 +105,7 @@ test('CLI validates options, strict warnings, status counts, literal qualifiers 
   assert.deepEqual(Object.keys(check(['--stdin'], '全绿')).sort(), ['checked', 'errors', 'ok', 'warnings']);
   assert.equal(check(['--stdin', '--strict-warn'], '全绿', 1).ok, false);
   assert.equal(check(['--stdin'], '[TODO]', 1).ok, false);
-  for (const args of [[], ['none.md'], ['--bad'], ['--handoff-dir'], ['--require-qualifiers', '']]) {
+  for (const args of [[], ['--stdin', '--stdin'], ['none.md'], ['--bad'], ['--handoff-dir'], ['--require-qualifiers', '']]) {
     assert.equal(check(args, '', 2).ok, false);
   }
   const args = ['--stdin', '--require-wrapup-checks', '--require-qualifiers', 'UNVERIFIED,# SKIP,HOLD'];
@@ -112,7 +116,9 @@ test('CLI validates options, strict warnings, status counts, literal qualifiers 
   const repeated = ['--stdin', '--require-qualifiers', 'HOLD', '--require-qualifiers', 'PASS'];
   assert.equal(check(repeated, 'THRESHOLD HOLD_ACTIVE PASS', 1).errors[0].rule, 'qualifier');
   assert.equal(check(repeated, 'HOLD PASS').ok, true);
-  for (const data of [Buffer.from([255, 254, 65, 0]), Buffer.from([254, 255, 0, 66]), Buffer.from('a\0b')]) {
+  const invalid = Buffer.from([0xc3, 0x28]);
+  assert.equal(check(['--stdin'], invalid, 1).errors[0].rule, 'binary-or-encoding');
+  for (const data of [invalid, Buffer.from([255, 254, 65, 0]), Buffer.from([254, 255, 0, 66]), Buffer.from('a\0b')]) {
     write(path.join(cwd, 'binary.md'), data);
     assert.equal(check(['binary.md'], '', 1).errors[0].rule, 'binary-or-encoding');
   }
@@ -120,7 +126,9 @@ test('CLI validates options, strict warnings, status counts, literal qualifiers 
   assert(!JSON.stringify(missing).includes('synthetic-id'));
   write(path.join(cwd, 'a.md'), 'clean');
   write(path.join(cwd, 'b.md'), '——');
-  assert.equal(check(['a.md', 'b.md'], '', 1).ok, false);
+  const report = check(['a.md', path.join(cwd, 'b.md')], '', 1);
+  assert.deepEqual(report.checked, ['a.md', 'b.md']);
+  assert.equal(report.errors[0].file, 'b.md');
 });
 
 test('handoff checks cover hashes, snapshots, traversal, links and nested prose without rewriting files', ({ cwd, run }) => {
@@ -148,17 +156,23 @@ test('handoff checks cover hashes, snapshots, traversal, links and nested prose 
     assert(!check(), line);
   }
   write(sums, record + sha('[TODO]') + ' *snapshots/raw.md\n');
-  assert.equal(run(cli, ['--json', '--handoff-dir', dir]).ok, true);
+  const result = run(cli, ['--json', '--handoff-dir', dir]);
+  assert(result.ok);
+  assert.deepEqual(result.checked, ['SHA256SUMS', 'notes/a.md']);
   const other = path.join(cwd, 'other');
   write(path.join(other, 'notes.md'), 'ok');
   write(path.join(other, 'SHA256SUMS'), sha('ok') + '  notes.md\n');
   const both = run(cli, ['--json', '--handoff-dir', dir, '--handoff-dir', other,
     '--require-qualifiers', 'HOLD', '--stdin'], 'HOLD', 1);
   assert.equal(both.errors.filter(e => e.rule === 'qualifier').length, 2);
-  if (['win32', 'darwin'].includes(process.platform)) {
-    const lower = path.join(other, 'sha256sums');
-    fs.renameSync(path.join(other, 'SHA256SUMS'), lower);
-    assert(checkHandoffDir(other).ok);
+  const upper = path.join(other, 'SHA256SUMS');
+  const lower = path.join(other, 'sha256sums');
+  fs.renameSync(upper, lower);
+  assert.equal(checkHandoffDir(other).ok, fs.existsSync(upper));
+  if (!fs.existsSync(path.join(snap, 'RAW.md'))) {
+    write(path.join(snap, 'RAW.md'), '[TODO]');
+    assert(checkHandoffDir(dir).errors.some(e => e.rule === 'snapshot' && e.file === 'snapshots/RAW.md'));
+    fs.unlinkSync(path.join(snap, 'RAW.md'));
   }
   write(path.join(dir, 'notes/unlisted.md'), '[FIXME]');
   assert(!check());
@@ -182,7 +196,7 @@ test('compaction is deterministic, limited to turn starts and unlocked by observ
   post('dw-writing');
   route({ lastUserInput: '<CONTEXT_SUMMARY>old</CONTEXT_SUMMARY>' });
   assert.deepEqual(read(state), { schemaVersion: 1, compacted: true, loadedSkills: [], warnedKeys: {},
-    handoffTouched: false, lastTurnToken: '', stopErrorStrikes: 0, stopWarned: false });
+    handoffTouched: false, handoffTouchedTurn: null, lastTurnToken: '', stopErrorStrikes: 0, stopWarned: false });
   fs.utimesSync(state, 1000, 1000);
   const before = fs.statSync(state).mtimeMs;
   run('hooks/session-start.js', ['--host=antigravity'], { ...native, source: 'compact' });
@@ -235,6 +249,30 @@ test('native pre-tool checks only deliverables, deduplicates warnings and plan o
   assert(read(path.join(tcArt, 'scratch/.dw-turn-state.json')).loadedSkills.includes('dw-writing'));
 });
 
+test('only Stop links and local artifact prose may reference active roots', ({ home, hook, pre, artifact, run }) => {
+  const { pathToFileURL } = require('node:url');
+  const cwd = path.join(home, 'Users', 'synthetic-id', 'project');
+  fs.mkdirSync(cwd, { recursive: true });
+  const doc = path.join(artifact, 'plan.md');
+  const local = path.join(cwd, 'notes.md');
+  const url = pathToFileURL(local).href;
+  const stop = text => hook('Stop', { cwd, last_assistant_message: text });
+  const save = Content => hook('PreToolUse', { cwd, toolName: 'write_file', toolInput: { Path: doc, Content } });
+  assert.deepEqual(stop('[notes](' + url + ')'), {});
+  assert.deepEqual(save(local + '\n' + url + '\n' + pathToFileURL(doc).href), {});
+  for (const file of ['README.md', 'CHANGELOG.md', 'RELEASE-1.md', 'docs/handoff/a.md']) {
+    assert.match(pre(file, url).reason, /home-path/);
+  }
+  assert.equal(run(cli, ['--stdin', '--json'], url, 1).errors[0].rule, 'home-path');
+  const foreign = 'file:///' + 'Users/other-person/secret';
+  link(artifact, path.join(cwd, 'linked'));
+  for (const text of [foreign, 'https://example.com/?source=' + foreign, url + '/../../secret',
+    url.replace('project/', 'project-other/'), pathToFileURL(path.join(cwd, 'linked/x')).href]) {
+    assert.match(stop(text).reason, /home-path/);
+    assert.match(save(text).reason, /home-path/);
+  }
+});
+
 test('standard hook wire output, temporary sessions, continuations and summary reset', ({ cwd, home, run }) => {
   for (const host of ['claude', 'codex']) {
     const send = (event, fields) => run(gate, ['--host=' + host], { cwd, session_id: host, hook_event_name: event, ...fields });
@@ -261,7 +299,13 @@ test('standard hook wire output, temporary sessions, continuations and summary r
       send('PostToolUse', edit);
       assert(read(state).handoffTouched);
       send('Stop', { terminationReason: 'CANCELLED' });
-      assert(!read(state).handoffTouched);
+      assert(read(state).handoffTouched);
+    } else {
+      const command = '*** Begin Patch\n*** Delete File: docs/handoff/a.md\n*** End Patch';
+      send('PostToolUse', { tool_name: 'apply_patch', tool_input: { command }, turn_id: 'turn-a' });
+      assert(read(state).handoffTouched);
+      assert.equal(read(state).handoffTouchedTurn, 'turn-a');
+      assert.match(stop('clean').reason, /handoff/);
     }
     assert.deepEqual(write('clean'), {});
     assert.equal(write('——').hookSpecificOutput.permissionDecision, 'deny');
@@ -287,18 +331,21 @@ test('patches inspect additions per destination and track only successful handof
   const hunks = clean.replace('+ok', '+~~~\n@@ visible\n+[TODO]');
   assert.match(send('PreToolUse', hunks).reason, /placeholder/);
   const bad = clean.replace('*** End Patch', '*** Update File: source.txt\n*** Move to: docs/handoff/n.md\n@@\n+[TODO]\n*** End Patch');
-  for (const input of [bad, { patch: bad }, { input: bad }, { command: "apply_patch <<'PATCH'\n" + bad + '\nPATCH' }]) {
+  for (const input of [bad, { command: bad }, { patch: bad }, { input: bad }, { command: "apply_patch <<'PATCH'\n" + bad + '\nPATCH' }]) {
     assert.match(send('PreToolUse', input).reason, /placeholder/);
   }
   assert.deepEqual(hook('PreToolUse', { toolName: 'Bash', toolInput: { command: 'rm -rf /' } }), {});
   const good = bad.replace('@@\n+[TODO]', '@@\n+done');
-  for (const failure of [{ error: 'cancelled' }, { tool_response: { is_error: true } }, { tool_result: { isError: true } }]) {
+  for (const failure of [{ error: 'cancelled' }, { tool_response: { is_error: true } }, { tool_result: { isError: true } },
+    { tool_response: { isError: true } }, { tool_response: { error: 'failed' } },
+    { tool_response: { exit_code: 1 } }, { tool_result: { exit_code: -1 } }]) {
     send('PostToolUse', good, failure);
     hook('PostToolUse', { ...failure, toolName: 'read_file', toolInput: { Path: 'dw-writing/SKILL.md' } });
     assert(!read(state).handoffTouched);
     assert.deepEqual(read(state).loadedSkills, []);
   }
-  send('PostToolUse', good);
+  send('PostToolUse', good, { lastUserInput: 'sample', tool_response: { exit_code: 0 } });
+  assert.equal(read(state).handoffTouchedTurn, sha('sample'));
   assert(read(state).handoffTouched);
   const stop = executionNum => hook('Stop', { cwd, executionNum, last_assistant_message: 'done' });
   for (const i of [0, 1]) assert.equal(stop(i).decision, 'continue');
@@ -313,10 +360,21 @@ test('each edit uses the original Markdown fence at its match or start line', ({
   for (const [toolName, args] of [
     ['Edit', { old_string: 'sample', new_string: '[TODO]' }],
     ['MultiEdit', { edits: [{ old_string: 'sample', new_string: '——' }] }],
-    ['edit_file', { Edits: [{ StartLine: 2, Replacement: '[TODO]' }] }],
+    ['edit_file', { Path: file, Target: 'sample', Replacement: '[TODO]' }],
+    ['edit_file', { Path: file, Edits: [{ Target: 'sample', Replacement: '[TODO]' }] }],
     ['replace_file_content', { TargetContent: 'sample', ReplacementContent: '——' }],
     ['multi_replace_file_content', { ReplacementChunks: [{ StartLine: 2, ReplacementContent: '——' }] }],
-  ]) assert.deepEqual(hook('PreToolUse', { toolName, toolInput: { TargetFile: file, ...args } }), {});
+  ]) assert.deepEqual(hook('PreToolUse', { toolName, toolInput: args.Path ? args : { TargetFile: file, ...args } }), {});
+  const patch = hunk => hook('PreToolUse', { tool_name: 'apply_patch', tool_input: {
+    command: '*** Begin Patch\n*** Update File: README.md\n@@\n' + hunk + '\n*** End Patch',
+  } });
+  assert.deepEqual(patch('-> sample\n+> [TODO]'), {});
+  assert.deepEqual(patch(' > sample\n+> [TODO]\n > ~~~'), {});
+  assert.match(patch(' > ~~~\n-visible\n+[TODO]').reason, /placeholder/);
+  assert.match(patch('-> ~~~js\n@@\n-> sample\n+[TODO]\n@@\n-> ~~~').reason, /placeholder/);
+  const command = '*** Begin Patch\n*** Update File: source.md\n*** Move to: README.md\n@@\n-sample\n+[TODO]\n*** End Patch';
+  write(path.join(cwd, 'source.md'), '~~~\nsample\n~~~');
+  assert.deepEqual(hook('PreToolUse', { tool_name: 'apply_patch', tool_input: { command } }), {});
   const edits = [{ old_string: 'sample', new_string: '——' }, { old_string: 'visible', new_string: '[TODO]' }];
   assert.match(hook('PreToolUse', { toolName: 'MultiEdit', toolInput: { file_path: file, edits } }).reason, /placeholder/);
   write(file, '~~~\nrepeat\n~~~\nrepeat');
@@ -325,7 +383,7 @@ test('each edit uses the original Markdown fence at its match or start line', ({
   } }).decision, 'deny');
 });
 
-test('Stop consumes each handoff warning once and clears completed or cancelled turns', ({ cwd, hook, pre, state }) => {
+test('Stop consumes each handoff warning once and only clears normally completed turns', ({ cwd, hook, pre, state }) => {
   const file = 'docs/handoff/notes.md';
   const stop = fields => hook('Stop', { last_assistant_message: 'ok', ...fields });
   const save = text => {
@@ -344,9 +402,11 @@ test('Stop consumes each handoff warning once and clears completed or cancelled 
   assert(!read(state).handoffTouched);
   assert.deepEqual(pre(file, '门禁'), {});
   save('[TODO]');
-  assert.deepEqual(stop({ terminationReason: 'CANCELLED' }), {});
-  assert(!read(state).handoffTouched);
-  assert.deepEqual(stop(), {});
+  for (const terminationReason of ['CANCELLED', 'ERROR']) {
+    assert.deepEqual(stop({ terminationReason }), {});
+    assert(read(state).handoffTouched);
+  }
+  assert.equal(stop().decision, 'continue');
 });
 
 test('Stop releases the lock for checks and preserves a handoff written during the scan', ({ home, native, cwd, state }) => {
@@ -359,19 +419,24 @@ test('Stop releases the lock for checks and preserves a handoff written during t
   write(path.join(dir, 'SHA256SUMS'), sha('ok') + '  a.md\n');
   post();
   const list = fs.readdirSync;
-  let locked;
+  let locked, scans = 0;
   try {
     fs.readdirSync = (folder, ...args) => {
-      if (folder === dir && locked === undefined) {
+      if (folder === dir && ++scans === 1) {
         locked = fs.existsSync(state + '.lock');
-        if (!locked) post();
+        if (!locked) {
+          write(path.join(dir, 'a.md'), 'changed');
+          post();
+        }
       }
       return list(folder, ...args);
     };
-    assert.deepEqual(send({ hookEventName: 'Stop', last_assistant_message: 'ok' }), {});
+    assert.match(send({ hookEventName: 'Stop', last_assistant_message: 'ok' }).reason, /checksum/);
   } finally { fs.readdirSync = list; }
   assert.equal(locked, false);
+  assert.equal(scans, 2);
   assert(read(state).handoffTouched);
+  write(path.join(dir, 'a.md'), 'ok');
   assert.deepEqual(send({ hookEventName: 'Stop', last_assistant_message: 'ok' }), {});
   assert(!read(state).handoffTouched);
 });
@@ -389,6 +454,26 @@ test('invalid state resets and stale lock recovery keeps delivery checks active'
   fs.utimesSync(state + '.lock', 1, 1);
   assert.equal(pre('README.md', '[TODO]').decision, 'deny');
   assert(!fs.existsSync(state + '.lock'));
+  write(state + '.lock', 'busy');
+  assert.match(pre('README.md', '[TODO]').reason, /placeholder/);
+});
+
+test('failed state replacement preserves errors without repeating warnings or Stop indefinitely', ({ native, home, state }) => {
+  const { handleDelivery } = require('../hooks/delivery-gate');
+  const send = fields => handleDelivery({ ...native, ...fields }, { HOME: home, USERPROFILE: home }, ['--host=antigravity']);
+  const pre = Content => send({ hookEventName: 'PreToolUse', toolName: 'write_file', toolInput: { Path: 'README.md', Content } });
+  const stop = executionNum => send({ hookEventName: 'Stop', last_assistant_message: '[TODO]', executionNum });
+  const rename = fs.renameSync;
+  try {
+    fs.renameSync = (from, to) => {
+      if (to === state) throw new Error('state unavailable');
+      return rename(from, to);
+    };
+    assert.match(pre('[TODO]').reason, /placeholder/);
+    assert.deepEqual(pre('全绿'), {});
+    assert.equal(stop(0).decision, 'continue');
+    assert.deepEqual(stop(1), {});
+  } finally { fs.renameSync = rename; }
 });
 
 test('native Stop prefers a bounded full transcript tail, handles missing data and caps feedback', ({ hook, artifact, state, cwd }) => {
@@ -415,6 +500,10 @@ test('native Stop prefers a bounded full transcript tail, handles missing data a
   for (const text of ['', 'malformed', entry('ok', [{}])]) {
     write(full, text);
     assert.equal(stop().decision, 'continue');
+  }
+  for (const boundary of [entry(), entry(''), entry('  '), JSON.stringify({ type: 'USER_INPUT' })]) {
+    write(full, entry('[TODO]') + boundary);
+    assert.deepEqual(stop(), {});
   }
   write(full, entry('[TODO]') + 'malformed\n');
   write(transcriptPath, entry('ok'));
@@ -486,6 +575,10 @@ test('companion preview, archive verification, synchronized skills, installed ho
   const context = host => buildSessionContext({ host, home, pluginRoot: target }).context;
   fs.unlinkSync(custom);
   assert.match(context('antigravity'), /drift: dw-writing .*lib\/dw-tooling\/scripts\/install-antigravity-plugin\.js --skills-mode companion --sync-companion-skills --execute/);
+  const customTarget = path.join(home, 'custom plugin');
+  fs.cpSync(target, customTarget, { recursive: true });
+  const repair = buildSessionContext({ host: 'antigravity', home, pluginRoot: customTarget }).context;
+  assert(repair.includes('--target "' + customTarget + '"'));
   for (const host of ['claude', 'codex']) assert(!context(host).includes('Companion skills drift'));
   fs.copyFileSync(path.join(plugin, 'skills/dw-writing/SKILL.md'), custom);
   assert.equal(fs.readFileSync(path.join(loose, 'unrelated/keep'), 'utf8'), 'keep');
@@ -497,6 +590,13 @@ test('companion preview, archive verification, synchronized skills, installed ho
   assert(!session().includes('Companion skills drift'));
   assert.deepEqual(run(installer, args).driftedLooseSkills, []);
   write(custom, fs.readFileSync(custom, 'utf8').replace(/\r\n/g, '\n'));
+  for (const name of ['dw-collaboration/scripts/process-supervisor/DwProcessSupervisor.cs',
+    'dw-collaboration/scripts/process-supervisor/.npmignore', 'dw-planning/scripts/.gitattributes']) {
+    const file = path.join(loose, name);
+    if (name.endsWith('.npmignore') && !fs.existsSync(file)) continue; // Omitted from npm archives.
+    const text = fs.readFileSync(file, 'utf8');
+    write(file, text.replace(/\r?\n/g, text.includes('\r\n') ? '\n' : '\r\n'));
+  }
   assert.deepEqual(run(installer, args).driftedLooseSkills, []);
   fs.copyFileSync(path.join(plugin, 'skills/dw-writing/SKILL.md'), custom);
   write(path.join(loose, 'dw-writing/__pycache__/a.pyc'), 'x');
@@ -507,6 +607,53 @@ test('companion preview, archive verification, synchronized skills, installed ho
   link(path.join(loose, 'unrelated'), path.join(loose, 'dw-writing/alias'));
   run(installer, [...args, flag, '--execute'], '', 1);
   assert.equal(fs.readFileSync(path.join(loose, 'unrelated/keep'), 'utf8'), 'keep');
+});
+
+test('companion sync quarantines a late EOL edit of the outgoing skill', ({ home }) => {
+  const install = require('../skills/dw-tooling/scripts/install-antigravity-plugin');
+  const env = { ...process.env, HOME: home, USERPROFILE: home };
+  const dir = path.join(home, '.gemini/config/skills/dw-writing');
+  write(path.join(dir, 'SKILL.md'), 'original\n');
+  const options = install.parse(['--skills-mode', 'companion', '--sync-companion-skills', '--execute'], env);
+  const rename = fs.renameSync;
+  try {
+    fs.renameSync = (from, to) => {
+      rename(from, to);
+      if (from === dir) write(path.join(to, 'SKILL.md'), 'original\r\n');
+    };
+    const plan = install.run(options, env);
+    const saved = path.join(plan.archive + '-quarantine', 'dw-writing');
+    assert.equal(plan.rollbackComplete, false);
+    assert(plan.quarantined.includes(saved));
+    assert(plan.rollbackErrors.some(message => message.includes(saved)));
+    assert.equal(fs.readFileSync(path.join(saved, 'SKILL.md'), 'utf8'), 'original\r\n');
+    assert.equal(fs.readFileSync(path.join(plan.archive, 'dw-writing/SKILL.md'), 'utf8'), 'original\n');
+  } finally { fs.renameSync = rename; }
+});
+
+test('installer cleans only owned ancestors and partially written workspace manifests', ({ home, cwd }) => {
+  const install = require('../skills/dw-tooling/scripts/install-antigravity-plugin');
+  const env = { ...process.env, HOME: home, USERPROFILE: home };
+  const parent = path.join(home, 'nested');
+  const options = install.parse(['--target', path.join(parent, 'plugins/dw'), '--workspace', cwd, '--execute'], env);
+  const mkdir = fs.mkdirSync, writeFile = fs.writeFileSync;
+  try {
+    fs.mkdirSync = (dir, ...args) => {
+      if (dir === path.dirname(options.target)) throw new Error('mkdir interrupted');
+      return mkdir(dir, ...args);
+    };
+    assert.throws(() => install.run(options, env), /mkdir interrupted/);
+    assert(!fs.existsSync(parent));
+    fs.mkdirSync = mkdir;
+    fs.writeFileSync = (file, ...args) => {
+      if (typeof file !== 'number') return writeFile(file, ...args);
+      writeFile(file, 'partial');
+      throw new Error('write interrupted');
+    };
+    assert.throws(() => install.run(options, env), /write interrupted/);
+    assert(!fs.existsSync(path.join(cwd, '.agents')));
+    assert(!fs.existsSync(parent));
+  } finally { fs.mkdirSync = mkdir; fs.writeFileSync = writeFile; }
 });
 
 test('companion sync restores prior skills if the final workspace update fails', ({ home, cwd }) => {
@@ -588,7 +735,7 @@ test('fresh sync avoids an empty archive and reports post-commit cleanup failure
 });
 
 for (const { name, fn } of tests) {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dw-d-'));
+  const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'dw-d-'));
   try {
     fn(fixture(home));
     console.log('PASS ' + name);

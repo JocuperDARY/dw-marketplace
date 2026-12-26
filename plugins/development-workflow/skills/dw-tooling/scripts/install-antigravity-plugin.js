@@ -479,7 +479,8 @@ function dedupeLooseSkills({ skills, target, archive }) {
 // retain the original byte digests, including edits that change only EOL.
 function comparisonRows(root, rows) {
   return rows?.map(row => {
-    if (row.directory || !/\.(?:md|js|json|txt|ps1|py|sh)$/i.test(row.path)) return row;
+    if (row.directory || !/\.(?:md|js|json|txt|ps1|py|sh|cs)$/i.test(row.path)
+      && !/^(?:\.gitattributes|\.npmignore)$/i.test(path.basename(row.path))) return row;
     const text = fs.readFileSync(path.join(root, row.path), 'utf8').replace(/\r\n?/g, '\n');
     return { path: row.path, sha256: crypto.createHash('sha256').update(text).digest('hex') };
   });
@@ -528,13 +529,31 @@ function syncCompanions(changes, staging, archive, swaps) {
     if (rows !== null) {
       renameSyncWithRetry(dir, swap.old);
       swap.moved = true;
+      // Defer the raw byte check until just before cleanup, after all swaps and manifest writes.
+      swap.originalIntact = () => {
+        guard(swap.old);
+        return same(snapshot(swap.old), rows);
+      };
+      swap.restoreArchived = () => {
+        fs.mkdirSync(swap.old);
+        copyVerified(path.join(archive, id), swap.old, rows);
+      };
     }
     renameSyncWithRetry(swap.staged, dir);
     swap.installed = true;
   }
 }
 
-function restoreCompanion(swap, quarantine, rollbackErrors) {
+function quarantineEdits(current, id, quarantine, rollbackErrors, quarantined) {
+  guard(quarantine);
+  fs.mkdirSync(quarantine, { recursive: true, mode: 0o700 });
+  const saved = path.join(quarantine, id);
+  renameSyncWithRetry(current, saved);
+  quarantined.push(saved);
+  rollbackErrors.push('quarantined local edits: ' + saved);
+}
+
+function restoreCompanion(swap, quarantine, rollbackErrors, quarantined) {
   guard(swap.dir);
   if (swap.installed) {
     // The staged directory was renamed into place. Its verified raw snapshot
@@ -549,14 +568,16 @@ function restoreCompanion(swap, quarantine, rollbackErrors) {
       current = swap.staged;
     }
     if (current === swap.dir || !unchanged(current)) {
-      guard(quarantine);
-      fs.mkdirSync(quarantine, { recursive: true, mode: 0o700 });
-      const saved = path.join(quarantine, swap.id);
-      renameSyncWithRetry(current, saved);
-      rollbackErrors.push('quarantined local edits: ' + saved);
+      quarantineEdits(current, swap.id, quarantine, rollbackErrors, quarantined);
     }
   }
-  if (swap.moved) renameSyncWithRetry(swap.old, swap.dir);
+  if (swap.moved) {
+    if (!swap.originalIntact()) {
+      quarantineEdits(swap.old, swap.id, quarantine, rollbackErrors, quarantined);
+      swap.restoreArchived();
+    }
+    renameSyncWithRetry(swap.old, swap.dir);
+  }
 }
 
 function run({ target: rawTarget, workspace: rawWorkspace, dryRun, dedupe,
@@ -684,8 +705,10 @@ function run({ target: rawTarget, workspace: rawWorkspace, dryRun, dedupe,
       if (parent === current) break;
       current = parent;
     }
-    fs.mkdirSync(dir, { recursive: true, mode });
-    for (const item of missing) created.add(item);
+    for (const item of missing.reverse()) {
+      fs.mkdirSync(item, { mode });
+      created.add(item);
+    }
   }
   let stage, next;
   const temp = update && update.file + '.' + runId;
@@ -702,7 +725,8 @@ function run({ target: rawTarget, workspace: rawWorkspace, dryRun, dedupe,
   let committed = false;
   let stagedManifest = false;
   let primaryError = null;
-  const rollbackErrors = [], cleanupErrors = [];
+  const quarantine = path.join(skillsArchive, runId + '-quarantine');
+  const rollbackErrors = [], cleanupErrors = [], quarantined = [];
   let rollbackComplete = true;
 
   try {
@@ -724,8 +748,10 @@ function run({ target: rawTarget, workspace: rawWorkspace, dryRun, dedupe,
 
     if (update) {
       ensureDir(path.dirname(update.file));
-      fs.writeFileSync(temp, update.content, { flag: 'wx' });
+      const fd = fs.openSync(temp, 'wx');
       stagedManifest = true;
+      try { fs.writeFileSync(fd, update.content); }
+      finally { fs.closeSync(fd); }
     }
 
     const changed = [...skills.filter(skill => skill.archive), ...changes.filter(item => item.rows !== null)];
@@ -824,7 +850,7 @@ function run({ target: rawTarget, workspace: rawWorkspace, dryRun, dedupe,
     if (!committed) {
       for (const swap of swaps.reverse()) {
         try {
-          restoreCompanion(swap, path.join(skillsArchive, runId + '-quarantine'), rollbackErrors);
+          restoreCompanion(swap, quarantine, rollbackErrors, quarantined);
           if (rollbackErrors.length) rollbackComplete = false;
         } catch (err) {
           rollbackComplete = false;
@@ -857,6 +883,19 @@ function run({ target: rawTarget, workspace: rawWorkspace, dryRun, dedupe,
         catch (err) { cleanupErrors.push('cleanup-backup: ' + err.message); }
       }
     }
+    if (committed && companionStage) {
+      for (const swap of swaps) {
+        if (!swap.moved) continue;
+        try {
+          if (!swap.originalIntact()) quarantineEdits(swap.old, swap.id, quarantine, rollbackErrors, quarantined);
+        } catch (err) {
+          rollbackComplete = false;
+          plan.companionStage = companionStage;
+          rollbackErrors.push('preserve-companion: ' + err.message);
+        }
+      }
+      if (rollbackErrors.length) Object.assign(plan, { rollbackComplete: false, rollbackErrors, quarantined });
+    }
     if (companionStage && rollbackComplete) {
       try { fs.rmSync(companionStage, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
       catch (err) { cleanupErrors.push('cleanup-companion-stage: ' + err.message); }
@@ -888,6 +927,7 @@ function run({ target: rawTarget, workspace: rawWorkspace, dryRun, dedupe,
       installed,
       rollbackComplete,
       rollbackErrors,
+      quarantined,
       cleanupErrors,
       ...(!rollbackComplete && companionStage ? { companionStage } : {}),
       previous: (moved || (backedUpInPlace && !rollbackComplete)) ? old : (plan.previous || null),
