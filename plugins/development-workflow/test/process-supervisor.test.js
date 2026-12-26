@@ -20,6 +20,7 @@ if (process.platform !== 'win32') {
     const fs = require('fs');
     const { spawn } = require('child_process');
     const [mode, marker] = process.argv.slice(2);
+    const writeMarker = (p, v) => { const t = p + '.tmp.' + process.pid; fs.writeFileSync(t, v); fs.renameSync(t, p); };
     const ceiling = setTimeout(() => process.exit(90), 15000); ceiling.unref();
     if (mode === 'echo') {
       process.stdin.pipe(process.stdout);
@@ -27,12 +28,12 @@ if (process.platform !== 'win32') {
       process.stdout.write(JSON.stringify({ args: process.argv.slice(3), cwd: process.cwd(), env: process.env.DW_FIXTURE_VALUE }));
     } else if (mode === 'graceful') {
       process.stdin.resume();
-      process.stdin.on('end', () => { fs.writeFileSync(marker, 'graceful'); process.exit(0); });
+      process.stdin.on('end', () => { writeMarker(marker, 'graceful'); process.exit(0); });
       console.log('ready');
     } else if (mode === 'tree' || mode === 'exit-tree') {
       const child = spawn(process.execPath, [__filename, 'stubborn'], { detached: true, stdio: 'ignore' });
       child.unref();
-      fs.writeFileSync(marker, JSON.stringify({ root: process.pid, child: child.pid }));
+      writeMarker(marker, JSON.stringify({ root: process.pid, child: child.pid }));
       if (mode === 'exit-tree') process.exit(23);
       process.stdin.resume(); setInterval(() => {}, 1000); console.log('ready');
     } else if (mode === 'output') {
@@ -43,8 +44,16 @@ if (process.platform !== 'win32') {
     }
   `);
 
-  after(() => {
-    for (const child of children) child.kill();
+  after(async () => {
+    const remaining = [...children];
+    if (remaining.length) {
+      const closed = remaining.map(child => once(child, 'close'));
+      for (const child of remaining) child.kill();
+      let timer;
+      const timeout = new Promise(resolve => { timer = setTimeout(resolve, 2000); });
+      try { await Promise.race([Promise.all(closed), timeout]); }
+      finally { clearTimeout(timer); }
+    }
     // This root is uniquely allocated by this test, never supplied by the caller.
     fs.rmSync(root, { recursive: true, force: true });
   });

@@ -243,7 +243,14 @@ internal static partial class DwProcessSupervisor
         }
         void Cleanup()
         {
-            Close(ref inWrite); Kill(); long deadline = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 3;
+            Close(ref inWrite);
+            // The root handle can signal before the job accounts for its exit.
+            if (Reason() == "child_exit" && rootExited && !forced)
+            {
+                long settleDeadline = Stopwatch.GetTimestamp() + Stopwatch.Frequency / 4;
+                while (Active(job) != 0 && Stopwatch.GetTimestamp() < settleDeadline) Thread.Sleep(5);
+            }
+            Kill(); long deadline = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 3;
             do { Observe(); if (cleanup == "verified_absent") return; Thread.Sleep(10); } while (Stopwatch.GetTimestamp() < deadline);
             cleanup = "unknown";
         }

@@ -297,7 +297,7 @@ internal static partial class DwProcessSupervisor
             result.reason = reason == "transport_error" ? reason : wait == 0 ? "child_exit" :
                 wait == 1 ? "parent_exit" : wait == 258 ? "timeout_elapsed" : reason;
             input.Cancel();
-            long graceDeadline = clock.ElapsedMilliseconds + options.graceMs;
+            long graceDeadline = clock.ElapsedMilliseconds + (result.reason == "child_exit" ? Math.Max(options.graceMs, 250) : options.graceMs);
             while (Active(job) != 0 && clock.ElapsedMilliseconds < graceDeadline) { input.Cancel(); Thread.Sleep(20); }
             if (Active(job) != 0) { result.forced = true; Require(TerminateJobObject(job, 125)); }
             exitCode = result.reason == "timeout_elapsed" ? 124 : result.reason == "transport_error" ? 74 : 0;

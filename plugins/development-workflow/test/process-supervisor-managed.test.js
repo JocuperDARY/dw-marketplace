@@ -21,6 +21,7 @@ if (process.platform !== 'win32') {
   fs.writeFileSync(fixture, `
     const fs = require('node:fs'), { spawn } = require('node:child_process');
     const [mode, marker] = process.argv.slice(2);
+    const writeMarker = (p, v) => { const t = p + '.tmp.' + process.pid; fs.writeFileSync(t, v); fs.renameSync(t, p); };
     setTimeout(() => process.exit(91), 14000).unref();
     if (mode === 'finite') { process.stdout.write('hello'); process.stderr.write('world'); }
     else if (mode === 'eof') { process.stdin.resume(); process.stdin.on('end', () => { console.log('eof'); setTimeout(() => process.exit(17), 100); }); }
@@ -28,7 +29,7 @@ if (process.platform !== 'win32') {
     else if (mode === 'mixed-output') { process.stdout.write(Buffer.alloc(24000, 120)); process.stderr.write(Buffer.alloc(24000, 121)); setInterval(() => {}, 1000); }
     else if (mode === 'tree' || mode === 'exit-tree') {
       const child = spawn(process.execPath, [__filename, 'idle'], { detached: true, stdio: 'ignore' }); child.unref();
-      fs.writeFileSync(marker, JSON.stringify([process.pid, child.pid]));
+      writeMarker(marker, JSON.stringify([process.pid, child.pid]));
       if (mode === 'exit-tree') process.exit(23); else setInterval(() => {}, 1000);
     } else { setInterval(() => {}, 1000); }
   `);
@@ -84,8 +85,16 @@ if (process.platform !== 'win32') {
     return run;
   }
   async function release(run) { const id = run.command('release'); const response = await run.response(id); assert.equal(response.state.cleanup, 'verified_absent'); assert.equal(await run.closed, 0); }
-  after(() => {
-    for (const child of owned) child.kill();
+  after(async () => {
+    const remaining = [...owned];
+    if (remaining.length) {
+      const closed = remaining.map(child => once(child, 'close'));
+      for (const child of remaining) child.kill();
+      let timer;
+      const timeout = new Promise(resolve => { timer = setTimeout(resolve, 2000); });
+      try { await Promise.race([Promise.all(closed), timeout]); }
+      finally { clearTimeout(timer); }
+    }
     fs.rmSync(root, { recursive: true, force: true });
   });
 
@@ -200,7 +209,7 @@ if (process.platform !== 'win32') {
 
   test('blocked event consumer cannot prevent native deadline and owned-tree cleanup', async () => {
     const marker = path.join(root, 'blocked-tree.json');
-    const code = `const fs=require('fs'),{spawn}=require('child_process');const child=spawn(process.execPath,[${JSON.stringify(fixture)},'idle'],{detached:true,stdio:'ignore'});child.unref();fs.writeFileSync(${JSON.stringify(marker)},JSON.stringify([process.pid,child.pid]));process.stdout.write(Buffer.alloc(262144));setInterval(()=>{},1000);`;
+    const code = `const fs=require('fs'),{spawn}=require('child_process');const child=spawn(process.execPath,[${JSON.stringify(fixture)},'idle'],{detached:true,stdio:'ignore'});child.unref();const m=${JSON.stringify(marker)},t=m+'.tmp.'+process.pid;fs.writeFileSync(t,JSON.stringify([process.pid,child.pid]));fs.renameSync(t,m);process.stdout.write(Buffer.alloc(262144));setInterval(()=>{},1000);`;
     const cli = args('output').map((arg, index, all) => all[index - 1] === '--max-output-bytes' ? '67108864' : all[index - 1] === '--timeout-ms' ? '400' : arg);
     cli.splice(cli.indexOf('--') + 2, 3, '-e', code);
     const began = Date.now(); const child = spawn(executable, cli, { windowsHide: true }); owned.add(child); child.stdin.on('error', () => {});

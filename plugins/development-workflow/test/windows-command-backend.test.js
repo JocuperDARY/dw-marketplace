@@ -87,7 +87,7 @@ if (process.platform === 'win32') {
       process.stdout.write(Buffer.alloc(65536, 120)); process.stderr.write(Buffer.alloc(65536, 121)); setInterval(() => {}, 1000);
     } else if (mode === 'tree' || mode === 'exit-tree') {
       const p = spawn(process.execPath, [__filename, 'stubborn'], { detached: true, stdio: 'ignore' }); p.unref();
-      fs.writeFileSync(marker, JSON.stringify({root: process.pid, child: p.pid}));
+      const t = marker + '.tmp.' + process.pid; fs.writeFileSync(t, JSON.stringify({root: process.pid, child: p.pid})); fs.renameSync(t, marker);
       if (mode === 'exit-tree') process.exit(23); else setInterval(() => {}, 1000);
     } else setInterval(() => {}, 1000);
   `);
