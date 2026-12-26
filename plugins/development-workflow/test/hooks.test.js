@@ -28,6 +28,22 @@ function mkdirp(p) {
   fs.mkdirSync(p, { recursive: true });
 }
 
+function hermeticHomeEnv(home, extra = {}) {
+  const local = path.join(home, 'AppData', 'Local');
+  const roaming = path.join(home, 'AppData', 'Roaming');
+  mkdirp(local);
+  mkdirp(roaming);
+  return {
+    ...process.env,
+    HOME: home,
+    USERPROFILE: home,
+    LOCALAPPDATA: local,
+    APPDATA: roaming,
+    PSModuleAnalysisCachePath: path.join(home, 'ps-module-cache'),
+    ...extra,
+  };
+}
+
 function writeFile(p, content) {
   mkdirp(path.dirname(p));
   fs.writeFileSync(p, content, 'utf8');
@@ -117,12 +133,9 @@ function runCheckUpdatesWithFakeNpm(npmMode, options = {}) {
   if (options.reportDirectory) args.push('-ReportDirectory', options.reportDirectory);
   return childProcess.spawnSync(options.powershell || powershellExecutable(), args, {
     cwd: repoRoot,
-    env: {
-      ...process.env,
-      HOME: home,
-      USERPROFILE: home,
+    env: hermeticHomeEnv(home, {
       PATH: `${bin}${path.delimiter}${process.env.PATH || ''}`,
-    },
+    }),
     encoding: 'utf8',
     timeout: 45000,
     windowsHide: true,
@@ -1083,12 +1096,10 @@ test('check-updates kills the owned process tree after a CLI timeout on Windows'
 
   const powershell = path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   const script = path.join(pluginRoot, 'skills', 'check-updates', 'scripts', 'check-updates.ps1');
-  const env = {
-    ...process.env,
-    HOME: home,
-    USERPROFILE: home,
+  const env = hermeticHomeEnv(home, {
     PATH: `${bin}${path.delimiter}${process.env.PATH || ''}`,
-  };
+  });
+  const hadRepoMicrosoftDir = fs.existsSync(path.join(repoRoot, 'Microsoft'));
   let result;
   let probe;
   try {
@@ -1112,6 +1123,10 @@ test('check-updates kills the owned process tree after a CLI timeout on Windows'
   }
 
   assertOwnedProcessResult(result, probe, marker, true);
+  if (!hadRepoMicrosoftDir) {
+    assert.strictEqual(fs.existsSync(path.join(repoRoot, 'Microsoft')), false,
+      'PowerShell test must not create Microsoft/ cache in repoRoot');
+  }
 });
 
 test('check-updates reclaims a child after its CLI parent exits normally on Windows', () => {
@@ -1133,12 +1148,10 @@ test('check-updates reclaims a child after its CLI parent exits normally on Wind
     `@echo off\r\nstart "" /b powershell.exe -NoProfile -Command "$null='${marker}'; Start-Sleep -Seconds 120"\r\necho codex 1.0.0\r\nexit /b 0\r\n`,
   );
 
-  const env = {
-    ...process.env,
-    HOME: home,
-    USERPROFILE: home,
+  const env = hermeticHomeEnv(home, {
     PATH: `${bin}${path.delimiter}${process.env.PATH || ''}`,
-  };
+  });
+  const hadRepoMicrosoftDir = fs.existsSync(path.join(repoRoot, 'Microsoft'));
   let result;
   let probe;
   try {
@@ -1162,6 +1175,10 @@ test('check-updates reclaims a child after its CLI parent exits normally on Wind
   }
 
   assertOwnedProcessResult(result, probe, marker, false);
+  if (!hadRepoMicrosoftDir) {
+    assert.strictEqual(fs.existsSync(path.join(repoRoot, 'Microsoft')), false,
+      'PowerShell test must not create Microsoft/ cache in repoRoot');
+  }
 });
 
 test('domain reference notes link to existing plugin assets', () => {

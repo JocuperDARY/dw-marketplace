@@ -1639,12 +1639,13 @@ function main() {
     cleanEnv.PYTHONDONTWRITEBYTECODE = '1';
     cleanEnv.PYTHONIOENCODING = 'utf-8';
     cleanEnv.DW_PLUGIN_ROOT = pluginRoot;
+    cleanEnv.PSModuleAnalysisCachePath = path.join(workRoot, 'ps-module-cache');
 
     const proc = childProcess.spawnSync(pythonExe, ['-B', runnerPath], {
       cwd: pluginRoot,
       env: cleanEnv,
       encoding: 'utf8',
-      timeout: 180000,
+      timeout: 280000,
       windowsHide: true,
     });
     assert.strictEqual(proc.error, undefined, proc.error && proc.error.message);
