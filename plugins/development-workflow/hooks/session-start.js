@@ -182,7 +182,7 @@ function companionDrift(pluginRoot, home) {
       assertNoLinkedAncestors(path.parse(file).root, file);
       const stat = fs.lstatSync(file);
       if (!stat.isFile() || stat.size > 36000 ||
-        crypto.createHash('sha256').update(fs.readFileSync(file, 'utf8').replace(/\r\n?/g, '\n')).digest('hex') !== digest) {
+        crypto.createHash('sha256').update(fs.readFileSync(file, 'utf8').replace(/\r\n?/g, '\n')).digest('hex') !== String(digest || '').toLowerCase()) {
         drift.push(id);
       }
     } catch (error) {
@@ -192,11 +192,11 @@ function companionDrift(pluginRoot, home) {
   if (!drift.length) return '';
   const installer = companion ? 'lib/dw-tooling/scripts/install-antigravity-plugin.js'
     : 'skills/dw-tooling/scripts/install-antigravity-plugin.js';
+  const custom = path.relative(path.join(home, '.gemini/config/plugins/development-workflow'), pluginRoot);
   return 'Companion skills drift: ' + drift.join(', ') + ' — run node ' + installer
     + ' --skills-mode companion --sync-companion-skills --execute'
-    + (companion ? ' --source-root <bundled-plugin-root>' : '')
-    + (companion && path.relative(path.join(home, '.gemini/config/plugins/development-workflow'), pluginRoot)
-      ? ' --target ' + (/[$`"%!]/.test(pluginRoot) ? '.' : '"' + pluginRoot + '"') : '');
+    + ' --source-root <bundled-plugin-root>'
+    + (custom ? ' --target ' + (/[$`"%!]/.test(pluginRoot) ? '.' : '"' + pluginRoot + '"') : '');
 }
 
 function buildSessionContext(options) {

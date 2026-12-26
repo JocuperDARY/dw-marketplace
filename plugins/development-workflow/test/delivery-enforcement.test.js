@@ -51,6 +51,7 @@ function fixture(home) {
 test('prose filters keep visible text and distinguish paired math, prices, escapes and skill calls', () => {
   const clean = [
     '~~~js\n$y$ [TODO]\n~~~', '  ```\n——\n  ```', '    [FIXME]', '   \t门禁', '`$x$` ``a ` [TODO]``',
+    '\uFEFF~~~md\n[TODO]\n~~~', '- ~~~md\n  [TODO]\n  ~~~', '10. ```\n    [TODO]\n    ```',
     '> ~~~bash\n> [TODO] ——\n> ~~~', 'https://api.example.com/' + 'users/42',
     'Notes\n\n    [FIXME]', 'GET /api/' + 'users/42', '[guide](docs/' + 'users/guide.md)',
     '$5', '$10', '$15', '$5M', '$10.50', '预算$5至$10', 'Compare ($5) vs ($10)', '|$5|$15|', '$5-$10',
@@ -59,15 +60,26 @@ test('prose filters keep visible text and distinguish paired math, prices, escap
     '@scope/pkg @name development-workflow@dw-marketplace',
     ...['example.com', 'example.org', 'example.net', 'users.noreply.github.com'].map(domain => 'sample@' + domain),
     ...['your-user', 'username', 'user', 'example', 'tester', 'alice', '<id>'].map(id => ['', 'Users', id].join('/')),
+    ['', 'Users', 'alice', 'a.md'].join('/'), ['C:', 'Users', 'user', 'x'].join('\\'),
   ];
   for (const text of clean) {
     assert.equal(checkDeliveryText(text, { strictWarn: true }).ok, true, text);
   }
+  const spaced = ['alice', 'synthetic-id'].join(' ');
   for (const uri of ['[open](file:///' + 'Users/synthetic-id/a.md)', 'file:///' + 'home/synthetic-id/a',
+    'file://localhost/' + 'home/synthetic-id/x', ['C:', 'Users', spaced, 'notes.md'].join('\\'),
+    'file:///C:/' + ['Users', encodeURIComponent(spaced), 'private'].join('/'),
+    ['', 'home', spaced].join('/'), ['', 'Users', spaced, ''].join('/'),
+    '"' + ['', 'home', spaced].join('/') + '"',
     ...['alice.smith', 'alice-smith', 'alice_smith'].map(id => ['', 'Users', id, 'report.md'].join('/')),
     ...['file:///C:/', 'https://example.com/?source=file:///C:/', 'https://example.com/?source=C:/',
       'https://example.com/?source=C:\\'].map(prefix => prefix + 'Users/synthetic-id/x')]) {
     assert(checkDeliveryText(uri).errors.some(item => item.rule === 'home-path'), uri);
+  }
+  for (const text of ['- a `\n- [TODO] `', '> - a `\n> - [TODO] `', '> ~~~md\n> code\n\n[TODO]',
+    '- Example\n  ~~~md\n  code\n- [TODO]',
+    '- ~~~\n  code\n  ~~~\n[TODO]', '- ~~~md\n  code\n- [TODO]', '- ~~~md\n  code\n\n[TODO]']) {
+    assert(checkDeliveryText(text).errors.some(item => item.rule === 'placeholder'), text);
   }
   for (const text of ['$T_ttl$', '$x + y$', '$$R/N$$', '$x$ms', '$$x\ny$$', '`x` $x$', '[TBD]', '[TODO]', '[FIXME]', '——',
     '$1 + 2$', '$2x$', '$2 < 3$', '$2 \\times 3$', '`open\n\n[TODO]`', 'a ```x``\n\n[TODO]',
@@ -201,6 +213,17 @@ test('a root SHA256SUMS can cover both snapshot and backup bundles', ({ cwd }) =
   assert(checkHandoffDir(dir).errors.some(e => e.rule === 'backup' && e.file === backup));
 });
 
+test('a valid snapshot does not excuse an empty sibling manifest', ({ cwd }) => {
+  const dir = path.join(cwd, 'docs/handoff');
+  write(path.join(dir, 'snapshots/v1/a.md'), 'ok');
+  write(path.join(dir, 'snapshots/v1/SHA256SUMS'), sha('ok') + '  a.md\n');
+  const empty = 'snapshots/v2/SHA256SUMS';
+  write(path.join(dir, empty), '');
+  const result = checkHandoffDir(dir);
+  assert.equal(result.ok, false);
+  assert.deepEqual(result.errors.map(e => [e.rule, e.file]), [['checksum-empty', empty]]);
+});
+
 test('bundle manifests seal archived files and sidecars while living Markdown stays visible', ({ cwd }) => {
   const dir = path.join(cwd, 'docs/handoff');
   const snap = path.join(dir, 'snapshots/v1');
@@ -240,7 +263,7 @@ test('compaction is deterministic, limited to turn starts and unlocked by observ
   post('dw-writing');
   route({ lastUserInput: '<CONTEXT_SUMMARY>old</CONTEXT_SUMMARY>' });
   assert.deepEqual(read(state), { schemaVersion: 1, compacted: true, loadedSkills: [], warnedKeys: {},
-    handoffTouched: false, handoffTouchedTurn: null, lastTurnToken: '', stopErrorStrikes: 0, stopWarned: false });
+    handoffTouched: false, handoffTouchedTurns: {}, lastTurnToken: '', stopErrorStrikes: 0, stopWarned: false });
   fs.utimesSync(state, 1000, 1000);
   const before = fs.statSync(state).mtimeMs;
   run('hooks/session-start.js', ['--host=antigravity'], { ...native, source: 'compact' });
@@ -325,7 +348,7 @@ test('standard hook wire output, temporary sessions, continuations and summary r
   for (const host of ['claude', 'codex']) {
     const send = (event, fields) => run(gate, ['--host=' + host], { cwd, session_id: host, hook_event_name: event, ...fields });
     const write = content => send('PreToolUse', host === 'codex'
-      ? { tool_name: 'apply_patch', tool_input: { patch: '*** Begin Patch\n*** Add File: README.md\n+' + content + '\n*** End Patch' } }
+      ? { tool_name: 'apply_patch', tool_input: { command: '*** Begin Patch\n*** Add File: README.md\n+' + content + '\n*** End Patch' } }
       : { tool_name: 'Write', tool_input: { file_path: 'README.md', content } });
     assert.deepEqual(send('PreToolUse', { tool_name: 'Bash', tool_input: { command: 'rm -rf /' } }), {});
     assert.deepEqual(send('PreToolUse', { tool_name: 'Edit', tool_input: '{' }), {});
@@ -351,9 +374,10 @@ test('standard hook wire output, temporary sessions, continuations and summary r
     } else {
       const command = '*** Begin Patch\n*** Delete File: docs/handoff/a.md\n*** End Patch';
       send('PostToolUse', { tool_name: 'apply_patch', tool_input: { command }, turn_id: 'turn-a' });
-      assert(read(state).handoffTouched);
-      assert.equal(read(state).handoffTouchedTurn, 'turn-a');
-      assert.match(stop('clean').reason, /handoff/);
+      assert.equal(read(state).handoffTouched, false);
+      assert.deepEqual(read(state).handoffTouchedTurns, { 'turn-a': true });
+      assert.deepEqual(stop('clean'), {});
+      assert.match(send('Stop', { turn_id: 'turn-a', last_assistant_message: 'clean' }).reason, /handoff/);
     }
     assert.deepEqual(write('clean'), {});
     assert.equal(write('——').hookSpecificOutput.permissionDecision, 'deny');
@@ -369,6 +393,18 @@ test('standard hook wire output, temporary sessions, continuations and summary r
   }
 });
 
+test('interrupted Claude prompts do not block unrelated Stops with the same input', ({ cwd, run }) => {
+  const send = (hook_event_name, fields) => run(gate, ['--host=claude'], {
+    cwd, session_id: 'shared', lastUserInput: 'same', hook_event_name, ...fields,
+  });
+  const file_path = 'docs/handoff/draft.md';
+  write(path.join(cwd, file_path), 'incomplete');
+  send('PostToolUse', { prompt_id: 'a', tool_name: 'Write', tool_input: { file_path } });
+  send('Stop', { prompt_id: 'a', terminationReason: 'CANCELLED' });
+  assert.deepEqual(send('Stop', { prompt_id: 'b', last_assistant_message: 'clean' }), {});
+  assert.match(send('Stop', { promptId: 'a', last_assistant_message: 'clean' }).reason, /handoff/);
+});
+
 test('patches inspect additions per destination and track only successful handoff writes', ({ hook, run, cwd, native, state }) => {
   run('hooks/skill-router.js', ['--host=antigravity'], { ...native, source: 'compact' });
   assert(read(state).compacted);
@@ -382,6 +418,8 @@ test('patches inspect additions per destination and track only successful handof
   for (const input of [bad, { command: bad }, { patch: bad }, { input: bad }, { command: "apply_patch <<'PATCH'\n" + bad + '\nPATCH' }]) {
     assert.match(send('PreToolUse', input).reason, /placeholder/);
   }
+  const moved = '*** Begin Patch\n*** Update File: README.md\n*** Move to: notes.txt\n@@\n+[TODO]\n*** End Patch';
+  assert.deepEqual(send('PreToolUse', { command: moved }), {});
   assert.deepEqual(hook('PreToolUse', { toolName: 'Bash', toolInput: { command: 'rm -rf /' } }), {});
   const good = bad.replace('@@\n+[TODO]', '@@\n+done');
   for (const failure of [{ error: 'cancelled' }, { tool_response: { is_error: true } }, { tool_result: { isError: true } },
@@ -393,13 +431,24 @@ test('patches inspect additions per destination and track only successful handof
     assert.deepEqual(read(state).loadedSkills, []);
   }
   send('PostToolUse', good, { lastUserInput: 'sample', tool_response: { exit_code: 0 } });
-  assert.equal(read(state).handoffTouchedTurn, sha('sample'));
-  assert(read(state).handoffTouched);
-  const stop = executionNum => hook('Stop', { cwd, executionNum, last_assistant_message: 'done' });
+  assert.deepEqual(read(state).handoffTouchedTurns, { [sha('sample')]: true });
+  assert(!read(state).handoffTouched);
+  const stop = executionNum => hook('Stop', { cwd, executionNum, lastUserInput: 'sample', last_assistant_message: 'done' });
   for (const i of [0, 1]) assert.equal(stop(i).decision, 'continue');
   assert.deepEqual(stop(2), {});
-  assert(!read(state).handoffTouched);
+  assert.deepEqual(read(state).handoffTouchedTurns, {});
   assert.deepEqual(stop(0), {});
+});
+
+test('Codex EOF context selects the final occurrence outside the earlier fence', ({ cwd, run }) => {
+  const command = '*** Begin Patch\n*** Update File: README.md\n@@\n old\n+[TODO]\n*** End of File\n*** End Patch';
+  for (const ending of ['', '\n']) {
+    write(path.join(cwd, 'README.md'), '~~~\nold\n~~~\nold' + ending);
+    const out = run(gate, ['--host=codex'], { cwd, hook_event_name: 'PreToolUse',
+      tool_name: 'apply_patch', tool_input: { command } }).hookSpecificOutput;
+    assert.equal(out.permissionDecision, 'deny');
+    assert.match(out.permissionDecisionReason, /placeholder/);
+  }
 });
 
 test('each edit uses the original Markdown fence at its match or start line', ({ cwd, hook }) => {
@@ -432,6 +481,22 @@ test('each edit uses the original Markdown fence at its match or start line', ({
   assert.equal(hook('PreToolUse', { toolName: 'edit_file', toolInput: {
     Path: file, Target: 'repeat', Replacement: '[TODO]',
   } }).decision, 'deny');
+  write(file, '~~~\nrepeat\n~~~\n```\nrepeat\n```');
+  for (const toolName of ['Edit', 'edit_file']) {
+    for (const new_string of ['[TODO]', '```\n[TODO]\n```']) {
+      assert.match(hook('PreToolUse', { toolName, toolInput: {
+        file_path: file, old_string: 'repeat', new_string, replace_all: toolName === 'Edit',
+      } }).reason, /placeholder/);
+    }
+  }
+  write(file, '> ~~~md\n> code\nvisible');
+  assert.match(hook('PreToolUse', { toolName: 'Edit', toolInput: {
+    file_path: file, old_string: 'visible', new_string: '[TODO]',
+  } }).reason, /placeholder/);
+  write(file, '> > ~~~md\n> > sample\n> > ~~~');
+  assert.deepEqual(hook('PreToolUse', { toolName: 'Edit', toolInput: {
+    file_path: file, old_string: 'sample', new_string: '> [TODO]',
+  } }), {});
 });
 
 test('Stop consumes each handoff warning once and only clears normally completed turns', ({ cwd, hook, pre, state }) => {
@@ -492,6 +557,38 @@ test('Stop releases the lock for checks and preserves a handoff written during t
   assert(!read(state).handoffTouched);
 });
 
+test('a delayed post from A during the unlocked B scan leaves both turns pending for retry', ({ hook, native, home, cwd, state }) => {
+  const checks = require('../skills/dw-tooling/scripts/check-delivery');
+  const { handleDelivery } = require('../hooks/delivery-gate');
+  const file = 'docs/handoff/a.md';
+  const post = turn_id => hook('PostToolUse', { turn_id, toolName: 'write_file', toolInput: { Path: file } });
+  const stop = turn_id => hook('Stop', { turn_id, last_assistant_message: 'ok' });
+  write(path.join(cwd, file), 'draft');
+  write(path.join(cwd, 'docs/handoff/SHA256SUMS'), sha('ok') + '  a.md\n');
+  post('b');
+  const scan = checks.checkHandoffDir;
+  let scans = 0, locked;
+  try {
+    checks.checkHandoffDir = dir => {
+      if (++scans === 1) {
+        locked = fs.existsSync(state + '.lock');
+        post('a');
+      }
+      return scan(dir);
+    };
+    assert.match(handleDelivery({ ...native, hookEventName: 'Stop', turn_id: 'b', last_assistant_message: 'ok' },
+      { HOME: home, USERPROFILE: home }, ['--host=antigravity']).reason, /checksum/);
+  } finally { checks.checkHandoffDir = scan; }
+  assert.equal(locked, false);
+  assert.equal(scans, 2);
+  assert.deepEqual(read(state).handoffTouchedTurns, { a: true, b: true });
+  write(path.join(cwd, file), 'ok');
+  assert.deepEqual(stop('b'), {});
+  assert.deepEqual(read(state).handoffTouchedTurns, { a: true });
+  assert.deepEqual(stop('a'), {});
+  assert.deepEqual(read(state).handoffTouchedTurns, {});
+});
+
 test('invalid state resets and stale lock recovery keeps delivery checks active', ({ pre, state }) => {
   pre('README.md', 'ok');
   const malformed = JSON.stringify({ ...read(state), warnedKeys: [] });
@@ -499,6 +596,11 @@ test('invalid state resets and stale lock recovery keeps delivery checks active'
     write(state, invalid);
     assert.equal(pre('README.md', '[TODO]').decision, 'deny');
     assert.deepEqual(read(state).warnedKeys, {});
+  }
+  for (const handoffTouchedTurns of [null, [], { a: false }]) {
+    write(state, JSON.stringify({ ...read(state), handoffTouchedTurns }));
+    assert.equal(pre('README.md', '[TODO]').decision, 'deny');
+    assert.deepEqual(read(state).handoffTouchedTurns, {});
   }
   fs.mkdirSync(state + '.lock');
   write(path.join(state + '.lock', 'next'), 'interrupted');
@@ -602,13 +704,20 @@ test('companion preview, archive verification, synchronized skills, installed ho
   run(installer, [...args, flag, '--dedupe-loose-skills'], '', 1);
   write(custom, 'custom');
   assert.match(session(), /Companion skills drift: dw-writing — run node skills\/dw-tooling\/scripts\/install-antigravity-plugin\.js --skills-mode companion --sync-companion-skills --execute/);
+  const bundledRepair = session();
+  assert(bundledRepair.includes('--source-root'));
+  assert(bundledRepair.includes('--target "' + plugin + '"'));
   write(path.join(loose, 'unrelated/keep'), 'keep');
   const preview = run(installer, [...args, flag]);
   assert(preview.driftedLooseSkills.includes('dw-writing'));
   assert.equal(preview.missingLooseSkills.length, 15);
   assert(!fs.existsSync(target));
   assert(!fs.existsSync(path.join(config, 'skills-archive')));
+  const original = fs.statSync(custom, { bigint: true });
   const result = run(installer, [...args, flag, '--execute']);
+  const replaced = path.join(result.archive, 'replaced', 'dw-writing/SKILL.md');
+  assert.equal(fs.readFileSync(replaced, 'utf8'), 'custom');
+  assert.equal(fs.statSync(replaced, { bigint: true }).ino, original.ino);
   assert.deepEqual(result.driftedLooseSkills, []);
   assert.deepEqual(result.missingLooseSkills, []);
   assert(!fs.existsSync(path.join(target, 'skills')));
@@ -624,6 +733,11 @@ test('companion preview, archive verification, synchronized skills, installed ho
   }
   const { buildSessionContext } = require('../hooks/session-start');
   const context = host => buildSessionContext({ host, home, pluginRoot: target }).context;
+  const manifest = path.join(target, 'hooks/skill-hashes.json');
+  const hashes = read(manifest);
+  hashes.skills['dw-writing'] = hashes.skills['dw-writing'].toUpperCase();
+  write(manifest, JSON.stringify(hashes));
+  assert(!context('antigravity').includes('Companion skills drift'));
   fs.unlinkSync(custom);
   assert.match(context('antigravity'), /drift: dw-writing .*lib\/dw-tooling\/scripts\/install-antigravity-plugin\.js --skills-mode companion --sync-companion-skills --execute/);
   const customTarget = path.join(home, 'custom plugin');
@@ -673,7 +787,7 @@ test('companion sync quarantines a late EOL edit of the outgoing skill', ({ home
       if (from === dir) write(path.join(to, 'SKILL.md'), 'original\r\n');
     };
     const plan = install.run(options, env);
-    const saved = path.join(plan.archive + '-quarantine', 'dw-writing');
+    const saved = path.join(plan.archive + '-quarantine', 'dw-writing-original');
     assert.equal(plan.rollbackComplete, false);
     assert(plan.quarantined.includes(saved));
     assert(plan.rollbackErrors.some(message => message.includes(saved)));
@@ -737,7 +851,8 @@ test('companion sync restores prior skills if the final workspace update fails',
   assert(!fs.existsSync(manifest));
 });
 
-test('rollback quarantines newer edits and restores the archived original', ({ home, cwd }) => {
+for (const both of [false, true]) test('rollback restores the archive and quarantines ' +
+  (both ? 'both edited directories' : 'the edited replacement'), ({ home, cwd }) => {
   const install = require('../skills/dw-tooling/scripts/install-antigravity-plugin');
   const env = { ...process.env, HOME: home, USERPROFILE: home };
   const config = path.join(home, '.gemini/config');
@@ -748,6 +863,11 @@ test('rollback quarantines newer edits and restores the archived original', ({ h
   const rename = fs.renameSync;
   try {
     fs.renameSync = (from, to) => {
+      if (both && from === path.dirname(custom) && path.basename(path.dirname(to)) === 'previous') {
+        rename(from, to);
+        write(path.join(to, 'SKILL.md'), 'late original');
+        return;
+      }
       if (to === path.join(cwd, '.agents/plugins.json')) {
         write(custom, 'newer edit');
         throw new Error('manifest failure');
@@ -757,7 +877,14 @@ test('rollback quarantines newer edits and restores the archived original', ({ h
     assert.throws(() => install.run(options, env), error => {
       assert.equal(error.message, 'manifest failure');
       assert.equal(error.details.rollbackComplete, false);
-      const saved = path.join(error.details.archive + '-quarantine', 'dw-writing');
+      const quarantine = error.details.archive + '-quarantine';
+      const saved = path.join(quarantine, 'dw-writing-replacement');
+      if (both) {
+        const outgoing = path.join(quarantine, 'dw-writing-original');
+        assert(error.details.quarantined.includes(outgoing));
+        assert.equal(fs.readFileSync(path.join(outgoing, 'SKILL.md'), 'utf8'), 'late original');
+      }
+      assert(error.details.quarantined.includes(saved));
       assert(error.details.rollbackErrors.some(message => message.includes(saved)));
       assert.equal(fs.readFileSync(path.join(saved, 'SKILL.md'), 'utf8'), 'newer edit');
       return true;

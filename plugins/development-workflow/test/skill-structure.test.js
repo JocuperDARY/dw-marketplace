@@ -106,10 +106,8 @@ const cases = [
     put('hooks/hooks.json', { hooks: standard });
     for (const key of Object.keys(hooks)) {
       const partial = { ...hooks };
-      if (key.startsWith('dw-delivery-')) {
-        put('hooks.json', { ...hooks, [key]: { ...hooks[key], enabled: false } });
-        assert(checkSkillStructure(options).issues.some(i => i.code === 'ANTIGRAVITY_HOOK_INVALID'));
-      }
+      put('hooks.json', { ...hooks, [key]: { ...hooks[key], enabled: false } });
+      assert(checkSkillStructure(options).issues.some(i => i.code === 'ANTIGRAVITY_HOOK_INVALID'), key);
       delete partial[key];
       put('hooks.json', partial);
       assert(checkSkillStructure(options).issues.some(i => i.code === 'ANTIGRAVITY_HOOK_INVALID'));
@@ -333,6 +331,12 @@ const cases = [
     assert.deepStrictEqual(targets('```md', outside), []);
     assert.deepStrictEqual(targets('```md', '> ```', outside, '```'), []);
     assert.deepStrictEqual(targets('````', '```', outside, '````'), []);
+    assert.deepStrictEqual(targets('- ~~~md', '  ' + outside, '  ~~~'), []);
+    assert.deepStrictEqual(targets('10. ~~~md', '    code', '    ~~~', outside), ['../../outside.md']);
+    assert.deepStrictEqual(targets('- ~~~md', '  code', '- ' + outside), ['../../outside.md']);
+    assert.deepStrictEqual(targets('> ~~~md', '> code', '', outside), ['../../outside.md']);
+    assert.deepStrictEqual(targets('> > ~~~md', '> > code', '> ' + outside), ['../../outside.md']);
+    assert.deepStrictEqual(targets('- Example', '  ~~~md', '  code', '- ' + outside), ['../../outside.md']);
   }],
   ['rejects malformed flat YAML with a one-based source line', () => {
     const invalid = [

@@ -13,15 +13,15 @@ const informal = '台账 全绿 底座 拍板 单兵'.split(' ');
 const exemptDomains = new Set(['example.com', 'example.org', 'example.net', 'users.noreply.github.com']);
 const email = /(?<![\w.+%-])[\w.+%-]+@((?:[a-z0-9-]+\.)+[a-z]{2,})\b/gi;
 const secret = /-----BEGIN (?:[A-Z0-9 -]+ )?PRIVATE KEY-----|\b(?:sk-(?:proj-)?[\w-]{16,}|gh[pousr]_[\w]{16,}|AIza[\w-]{30,}|AKIA[A-Z0-9]{16}|xox[baprs]-[\w-]{10,})/;
-const personalHome = /(?:[a-z]:[\\/]+users|\/(?:users|home))[\\/]+(?!<[^>\n]+>|(?:your-user|username|user|example|tester|alice)(?=[\\/\s,;:)\]'"，。]|\.(?:\s|$)|$))[^\\/\s<>"']+/i;
-const localPath = /(?:file:\/\/\/|[a-z]:[\\/]+users[\\/]+|(?<![\w./\\-])\/(?:users|home)\/)[^\s<>"')\]?#，。；]+/gi;
+const personalHome = /(?:[a-z]:[\\/]+users|\/(?:users|home))[\\/]+(?!<[^>\n]+>|(?:your-user|username|user|example|tester|alice)(?=[\\/,;:)\]'"，。]|\.(?:\s|$)|$))[^\\/\s<>"']+/i;
+const localPath = /(?:file:\/\/(?:localhost)?\/|[a-z]:[\\/]+users[\\/]+|(?<![\w./\\-])\/(?:users|home)\/)(?:[\p{L}\p{N}_.-]+(?: +[\p{L}\p{N}_.-]+)+(?=[\\/)\]"'，。；]|$))?[^\s<>"')\]?#，。；]*/gimu;
 const credits = /\bPROPRIETARY_CREDITS\b(?![ \t]*=[ \t]*0(?!\w|\.\d))|\b(?:AI|compute|platform)[ -]+credits?\b|(?:消耗了?|平台|扣除|购买|充值|剩余|可用|计费|花费|支付|(?<!\d)\d+)\s*积分/i;
 const change = /(?:从|由)\s*[+-]?\d+(?:\.\d+)?\s*%\s*(?:升至|降至|提高到|提升至|降到|增加到|减少到|变为|增至)\s*[+-]?\d+(?:\.\d+)?\s*%|\bfrom\s+[+-]?\d+(?:\.\d+)?\s*%\s+to\s+[+-]?\d+(?:\.\d+)?\s*%/gi;
 
-// Pair equal-width runs within a paragraph. Advance past each whole span,
+// Pair equal-width runs within a paragraph or list item. Advance past each whole span,
 // leaving unmatched delimiters and the surrounding prose visible.
 function stripSpans(text) {
-  return text.split(/(\n\s*\n)/).map(paragraph => {
+  return text.split(/(\n\s*\n|\n(?=(?:[ \t]*>)*[ \t]*(?:[-*+]|\d+[.)])\s))/).map(paragraph => {
     const runs = [...paragraph.matchAll(/`+/g)];
     const last = new Map();
     for (const run of runs) {
@@ -91,7 +91,10 @@ function requireEvidence(content, options, fail) {
 }
 
 function decodeText(content) {
-  if (!Buffer.isBuffer(content)) return content.includes('\0') ? null : content;
+  if (typeof content === 'string') {
+    if (content.includes('\0')) return null;
+    return content.startsWith('\uFEFF') ? content.slice(1) : content;
+  }
   if (content.includes(0)) return null;
   try { return new TextDecoder('utf-8', { fatal: true }).decode(content); }
   catch { return null; }
@@ -130,7 +133,7 @@ function checkDeliveryText(content, options = {}) {
     return report(errors, warnings, [file], options);
   }
   const prose = deliveryProse(content);
-  const visible = prose.replace(/file:\/\/\/[^\s<>"，。；)]+/gi, ' ');
+  const visible = prose.replace(/file:\/\/(?:localhost)?\/[^\s<>"，。；)]+/gi, ' ');
   if (hasMath(visible)) fail('math', 'Escape paired dollar signs or use inline code.');
   if (/\[(?:TBD|TODO|FIXME)\]/i.test(prose)) fail('placeholder', 'Resolve the placeholder.');
   if (prose.includes('——')) fail('em-dash', 'Remove repeated em dashes.');
@@ -209,6 +212,7 @@ function checkHandoffDir(directory, options = {}) {
       fail('binary-or-encoding', 'Expected UTF-8 text.', manifestFile);
       return;
     }
+    let validEntries = 0;
     for (const line of sums.split(/\r?\n/)) {
       if (!line.trim()) continue;
       const m = /^([a-f0-9]{64}) [ *](.+)$/i.exec(line);
@@ -222,11 +226,15 @@ function checkHandoffDir(directory, options = {}) {
         if (!isWithin(baseDir, file) || !fs.lstatSync(file).isFile()) throw new Error('Expected a regular file');
         const digest = crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
         if (digest !== m[1].toLowerCase()) fail('checksum', 'SHA-256 mismatch.', file);
-        else listed.add(key(file));
+        else {
+          listed.add(key(file));
+          validEntries++;
+        }
       } catch {
         fail('checksum-entry', 'Missing, linked or unreadable SHA256SUMS target.', file);
       }
     }
+    if (!validEntries) fail('checksum-empty', 'SHA256SUMS requires a valid entry.', manifestFile);
   }
   try {
     assertNoLinkedAncestors(path.parse(root).root, root);
@@ -258,7 +266,6 @@ function checkHandoffDir(directory, options = {}) {
       }
     }
     if (!manifestKeys.size) throw new Error('Missing SHA256SUMS');
-    if (!listed.size) fail('checksum-empty', 'SHA256SUMS requires a valid entry.', hasRootManifest ? manifest : root);
     walk(root);
     if (options.requireWrapupChecks || options.requireQualifiers) {
       requireEvidence(documents.join('\n'), options, fail);

@@ -568,12 +568,12 @@ function restoreCompanion(swap, quarantine, rollbackErrors, quarantined) {
       current = swap.staged;
     }
     if (current === swap.dir || !unchanged(current)) {
-      quarantineEdits(current, swap.id, quarantine, rollbackErrors, quarantined);
+      quarantineEdits(current, swap.id + '-replacement', quarantine, rollbackErrors, quarantined);
     }
   }
   if (swap.moved) {
     if (!swap.originalIntact()) {
-      quarantineEdits(swap.old, swap.id, quarantine, rollbackErrors, quarantined);
+      quarantineEdits(swap.old, swap.id + '-original', quarantine, rollbackErrors, quarantined);
       swap.restoreArchived();
     }
     renameSyncWithRetry(swap.old, swap.dir);
@@ -887,7 +887,15 @@ function run({ target: rawTarget, workspace: rawWorkspace, dryRun, dedupe,
       for (const swap of swaps) {
         if (!swap.moved) continue;
         try {
-          if (!swap.originalIntact()) quarantineEdits(swap.old, swap.id, quarantine, rollbackErrors, quarantined);
+          if (!swap.originalIntact()) {
+            quarantineEdits(swap.old, swap.id + '-original', quarantine, rollbackErrors, quarantined);
+          } else {
+            // Preserve the directory itself so late writes through open descriptors survive cleanup.
+            const replaced = path.join(plan.archive, 'replaced', swap.id);
+            guard(replaced);
+            fs.mkdirSync(path.dirname(replaced), { recursive: true, mode: 0o700 });
+            renameSyncWithRetry(swap.old, replaced);
+          }
         } catch (err) {
           rollbackComplete = false;
           plan.companionStage = companionStage;

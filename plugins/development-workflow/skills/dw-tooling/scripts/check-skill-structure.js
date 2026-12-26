@@ -104,20 +104,34 @@ function lfBytes(content) {
 
 function scanMarkdown(content) {
   let fence = '';
-  let openingLine = 0, fenceDepth = 0;
+  let openingLine = 0, fenceDepth = 0, listIndent = 0;
   let anonymousStart = -1;
   const prose = [];
   const lines = content.split(/\r\n?|\n/);
   for (const [index, line] of lines.entries()) {
-    const marker = /^((?: {0,3}>[ \t]?)*) {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
-    const depth = marker && marker[1].split('>').length - 1;
+    const quote = /^(?: {0,3}>[ \t]?)*/.exec(line)[0];
+    const depth = quote.split('>').length - 1;
+    const body = line.slice(quote.length);
     if (fence) {
-      if (depth === fenceDepth && marker[2].startsWith(fence) && /^[ \t]*$/.test(marker[3])) fence = '';
-    } else if (marker && (marker[2][0] === '~' || !marker[3].includes('`'))) {
-      fence = marker[2];
+      const close = /^( *)(`{3,}|~{3,})[ \t]*$/.exec(body);
+      if (depth === fenceDepth && close && close[1].length <= listIndent + 3 && close[2].startsWith(fence)) {
+        fence = '';
+        continue;
+      }
+      if (depth >= fenceDepth && (!listIndent || !body.trim() || body.search(/\S/) >= listIndent)) continue;
+      // The quote or list item ended. Inspect this line in its own context.
+      fence = '';
+      fenceDepth = 0;
+    }
+    const item = /^ {0,3}(?:[-*+]|\d+[.)])\s+/.exec(body);
+    if (item) listIndent = item[0].length;
+    else if (body.trim() && body.search(/\S/) < listIndent) listIndent = 0;
+    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(body.slice(listIndent));
+    if (marker && (marker[1][0] === '~' || !marker[2].includes('`'))) {
+      fence = marker[1];
       fenceDepth = depth;
       openingLine = index + 1;
-      anonymousStart = marker[3].trim() ? -1 : index;
+      anonymousStart = marker[2].trim() ? -1 : index;
     } else {
       prose.push(line);
     }
@@ -374,8 +388,7 @@ function checkSkillStructure({ pluginRoot = DEFAULT_ROOT, routes = ROUTES, skill
       }
       const group = native?.[name];
       const groupKeys = Object.keys(group || {}).filter(key => key !== 'enabled');
-      const enabledOk = !Object.hasOwn(group || {}, 'enabled') || group.enabled === true
-        || (group.enabled === false && !name.startsWith('dw-delivery-'));
+      const enabledOk = !Object.hasOwn(group || {}, 'enabled') || group.enabled === true;
       const handlers = group?.[event];
       const grouped = event === 'PreToolUse' || event === 'PostToolUse';
       const entry = handlers?.[0];

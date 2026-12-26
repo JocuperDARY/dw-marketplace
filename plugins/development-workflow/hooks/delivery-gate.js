@@ -13,7 +13,7 @@ const writes = new Set(['write_file', 'edit_file', 'write', 'edit', 'multiedit',
 const reads = new Set(['read_file', 'read', 'view_file']);
 const emptyState = () => ({
   schemaVersion: 1, compacted: false, loadedSkills: [], warnedKeys: {},
-  handoffTouched: false, handoffTouchedTurn: null, lastTurnToken: '', stopErrorStrikes: 0, stopWarned: false,
+  handoffTouched: false, handoffTouchedTurns: Object.create(null), lastTurnToken: '', stopErrorStrikes: 0, stopWarned: false,
 });
 
 function checks() {
@@ -57,7 +57,18 @@ function parseState(original) {
       && typeof state.compacted === 'boolean' && typeof state.handoffTouched === 'boolean'
       && Number.isSafeInteger(state.stopErrorStrikes) && state.stopErrorStrikes >= 0
       && typeof state.lastTurnToken === 'string'
-      && typeof state.stopWarned === 'boolean') return state;
+      && typeof state.stopWarned === 'boolean') {
+      const pending = state.handoffTouchedTurns;
+      state.handoffTouchedTurns = Object.create(null);
+      if (pending && Object.getPrototypeOf(pending) === Object.prototype && Object.values(pending).every(v => v === true)) {
+        Object.assign(state.handoffTouchedTurns, pending);
+      } else if (pending === undefined && state.handoffTouched && state.handoffTouchedTurn) {
+        state.handoffTouchedTurns[state.handoffTouchedTurn] = true;
+        state.handoffTouched = false;
+      }
+      delete state.handoffTouchedTurn;
+      return state;
+    }
   } catch { /* Malformed state is recoverable. */ }
   return emptyState();
 }
@@ -162,8 +173,9 @@ function allowedFileRoots(payload, env) {
 }
 
 function turnKey(payload) {
-  return payload.turn_id || payload.turnId || (typeof payload.lastUserInput === 'string' && payload.lastUserInput
-    ? crypto.createHash('sha256').update(payload.lastUserInput).digest('hex') : null);
+  return payload.turn_id || payload.turnId || payload.prompt_id || payload.promptId
+    || (typeof payload.lastUserInput === 'string' && payload.lastUserInput
+      ? crypto.createHash('sha256').update(payload.lastUserInput).digest('hex') : null);
 }
 
 function classify(file, payload, env) {
@@ -194,6 +206,12 @@ function readSource(file) {
   return '';
 }
 
+function fenceBefore(prefix, line) {
+  // Include this line's indentation and quote depth so an ended container cannot hide prose.
+  const leading = /^(?:[ \t]*>)*[ \t]*/.exec(line)[0];
+  return checks().scanMarkdown(prefix + leading + 'x').fence;
+}
+
 function candidate(args, file, name) {
   const editing = name !== 'write' && name !== 'write_file';
   const parts = [args, args.Edits, args.edits, args.ReplacementChunks].flat().filter(Boolean);
@@ -213,18 +231,28 @@ function candidate(args, file, name) {
       if (line <= lines.length) offset = lines.slice(0, line - 1).join('\n').length + (line > 1 ? 1 : 0);
     }
     const all = Boolean(match && (name === 'edit_file' || part.replace_all || part.AllowMultiple || args.AllowMultiple));
-    let inside = '';
-    if (offset > 0) {
-      const before = pos => checks().scanMarkdown(source.slice(0, source.lastIndexOf('\n', pos - 1) + 1)).fence;
-      inside = before(offset);
-      // A single matching occurrence in prose makes a bulk edit visible.
-      if (all && inside) {
-        for (let i = source.indexOf(match); i >= 0; i = source.indexOf(match, i + match.length)) {
-          if (!before(i)) { inside = ''; break; }
-        }
+    const contexts = new Map();
+    const inspect = pos => {
+      if (pos <= 0) return contexts.set('', text);
+      const start = source.lastIndexOf('\n', pos - 1) + 1;
+      const retained = source.slice(start, match ? pos : undefined);
+      const inside = fenceBefore(source.slice(0, start), match ? retained + text : retained);
+      const quote = inside.startsWith('>') ? /^(?: {0,3}>[ \t]?)+/.exec(retained)?.[0] : '';
+      contexts.set(inside, (quote || '') + text);
+    };
+    inspect(offset);
+    if (all) {
+      const hasFence = /`{3,}|~{3,}/.test(text);
+      for (let i = source.indexOf(match); i >= 0; i = source.indexOf(match, i + match.length)) {
+        if (!hasFence && contexts.has('')) break;
+        if (i !== offset) inspect(i);
+        // Mixed delimiters need a prose check as well as any fence the edit could close.
+        if (contexts.size > 1) contexts.set('', text);
       }
     }
-    snippets.push(inside ? [inside, text, inside].join('\n') : text);
+    for (const [inside, replacement] of contexts) {
+      snippets.push(inside ? [inside, replacement, inside].join('\n') : text);
+    }
     if (all) source = source.replaceAll(match, () => text);
     else if (match && offset >= 0 && source.startsWith(match, offset)) {
       source = source.slice(0, offset) + text + source.slice(offset + match.length);
@@ -250,8 +278,10 @@ function patchFiles(args) {
     } else if (header) {
       if (!additions || header[1] !== 'Move to') additions = [[]];
       const source = header[1] === 'Move to' ? files.at(-1)?.file : null;
+      if (source) files.at(-1).additions = [];
       files.push({ file: header[2].trim(), additions, source });
-    } else if (line.startsWith('*** ')) additions = null;
+    } else if (additions && line === '*** End of File') additions.at(-1).eof = true;
+    else if (line.startsWith('*** ')) additions = null;
     else if (additions && line.startsWith('@@')) {
       if (additions.at(-1).length) additions.push([]);
       additions.at(-1).push(line);
@@ -270,7 +300,14 @@ function patchSnippets({ path: file, additions, source: original }) {
     const at = anchor ? source.indexOf('\n' + anchor + '\n', cursor) : -1;
     const start = at < 0 ? cursor : at + anchor.length + 1;
     const context = old.join('\n');
-    const offset = old.length ? source.indexOf('\n' + context + '\n', start) : at < 0 ? -1 : start;
+    const needle = '\n' + context + '\n';
+    let offset;
+    if (hunk.eof) {
+      offset = old.length ? source.lastIndexOf(needle) : -1;
+      if (offset < start || !/^\n?$/.test(source.slice(offset + needle.length))) offset = -1;
+    } else {
+      offset = old.length ? source.indexOf(needle, start) : at < 0 ? -1 : start;
+    }
     let before = offset < 0 ? '' : prefix + source.slice(cursor + 1, offset + 1);
     for (let i = 0; i < hunk.length;) {
       const line = hunk[i++];
@@ -278,7 +315,7 @@ function patchSnippets({ path: file, additions, source: original }) {
       if (!line.startsWith('+')) continue;
       const added = [line.slice(1)];
       while (hunk[i]?.startsWith('+')) added.push(hunk[i++].slice(1));
-      const fence = checks().scanMarkdown(before).fence;
+      const fence = hunk.eof && offset < 0 ? '' : fenceBefore(before, added[0]);
       const text = added.join('\n');
       snippets.push(fence ? [fence, text, fence].join('\n') : text);
       before += text + '\n';
@@ -333,8 +370,9 @@ function checkTool(event, payload, env, host) {
   if (!targets.length) return;
   if (post) {
     updateState(payload, env, state => {
-      state.handoffTouched = true;
-      state.handoffTouchedTurn = turnKey(payload);
+      const turn = turnKey(payload);
+      if (turn === null) state.handoffTouched = true;
+      else state.handoffTouchedTurns[turn] = true;
       state.lastTurnToken = crypto.randomUUID();
     });
     return;
@@ -425,7 +463,7 @@ function checkStop(payload, env, native, retry = true) {
   const dir = path.join(workspace(payload, env).root, 'docs/handoff');
   // Never hold the session lock across directory traversal and hashing.
   const observed = updateState(payload, env, state => ({
-    touched: state.handoffTouched && (!turn || !state.handoffTouchedTurn || turn === state.handoffTouchedTurn),
+    touched: turn === null ? state.handoffTouched : Boolean(state.handoffTouchedTurns[turn]),
     token: state.lastTurnToken,
   }));
   const handoff = observed.touched && checkHandoffDir(dir);
@@ -437,8 +475,8 @@ function checkStop(payload, env, native, retry = true) {
     }
     function finish() {
       if (observed.touched && state.lastTurnToken === observed.token) {
-        state.handoffTouched = false;
-        state.handoffTouchedTurn = null;
+        if (turn === null) state.handoffTouched = false;
+        else delete state.handoffTouchedTurns[turn];
       }
       return {};
     }
