@@ -49,7 +49,7 @@ const invalidCode = 'SKILL_FRONTMATTER_YAML_INVALID';
 
 function hosts(put) {
   const meta = { name: 'development-workflow', version: '1.0.0', description: 'Fixture' };
-  put('package.json', { ...meta, files: ['skills/', 'hooks/', 'rules/', 'test/', 'plugin.json', '.claude-plugin/', '.codex-plugin/', 'hooks.json'] });
+  put('package.json', { ...meta, files: ['skills/', 'lib/', 'hooks/', 'rules/', 'test/', 'plugin.json', '.claude-plugin/', '.codex-plugin/', 'hooks.json'] });
   put('.claude-plugin/plugin.json', meta);
   put('.codex-plugin/plugin.json', { ...meta, skills: './skills/' });
   const plugin = { ...meta, displayName: 'Development Workflow', suggestedPrompts: ['验证'] };
@@ -57,16 +57,27 @@ function hosts(put) {
   const hooks = {
     'dw-session-start': { SessionStart: [{ type: 'command', command: 'node ./hooks/session-start.js --host=antigravity', timeout: 10 }] },
     'dw-skill-router': { PreInvocation: [{ type: 'command', command: 'node ./hooks/skill-router.js --host=antigravity', timeout: 5 }] },
-    'dw-delivery-pre-tool': { PreToolUse: [{ matcher: '.*', hooks: [
+    'dw-delivery-pre-tool': { PreToolUse: [{ matcher: '^(?:write_file|edit_file|exit_plan_mode|Write|Edit|MultiEdit|ExitPlanMode|apply_patch)$', hooks: [
       { type: 'command', command: 'node ./hooks/delivery-gate.js --host=antigravity --event=PreToolUse', timeout: 5 },
     ] }] },
-    'dw-delivery-post-tool': { PostToolUse: [{ matcher: '.*', hooks: [
+    'dw-delivery-post-tool': { PostToolUse: [{ matcher: '^(?:read_file|Read|write_file|edit_file|Write|Edit|MultiEdit|apply_patch)$', hooks: [
       { type: 'command', command: 'node ./hooks/delivery-gate.js --host=antigravity --event=PostToolUse', timeout: 5 },
     ] }] },
     'dw-delivery-stop': { Stop: [
       { type: 'command', command: 'node ./hooks/delivery-gate.js --host=antigravity --event=Stop', timeout: 10 },
     ] },
   };
+  const standard = {};
+  for (const group of Object.values(hooks)) {
+    const [[event, [entry]]] = Object.entries(group);
+    const handler = entry.hooks?.[0] || entry;
+    const command = handler.command.replace('node ./hooks/', 'node "${CLAUDE_PLUGIN_ROOT}/hooks/')
+      .replace(' --host=antigravity', '"');
+    standard[event === 'PreInvocation' ? 'UserPromptSubmit' : event] = [
+      { matcher: entry.matcher || '', hooks: [{ ...handler, command }] },
+    ];
+  }
+  put('hooks/hooks.json', { hooks: standard });
   put('hooks.json', hooks);
   put('hooks/skill-router.js', '');
   put('hooks/delivery-gate.js', '');
@@ -77,12 +88,20 @@ function hosts(put) {
     ])),
   });
   put(catalogPath, catalog([coverageEntry(), coverageEntry({ path: 'hooks/skill-router.js' }), coverageEntry({ path: 'hooks/delivery-gate.js' })]));
-  return { plugin, hooks };
+  return { plugin, hooks, standard };
 }
 
 const cases = [
   ['five hook groups and LF skill digests are checked independently', ({ put, options }) => {
-    const { hooks } = hosts(put);
+    const { hooks, standard } = hosts(put);
+    for (const broken of [{}, { ...standard, Stop: [] }, { ...standard, SessionStart: [null] },
+      { ...standard, UserPromptSubmit: [{ matcher: '', hooks: [] }] },
+      { ...standard, PreToolUse: [{ ...standard.PreToolUse[0], matcher: '.*' }] },
+      { ...standard, PostToolUse: [{ ...standard.PostToolUse[0], hooks: [{ type: 'command', command: '' }] }] }]) {
+      put('hooks/hooks.json', { hooks: broken });
+      assert(checkSkillStructure(options).issues.some(i => i.code === 'STANDARD_HOOK_INVALID'));
+    }
+    put('hooks/hooks.json', { hooks: standard });
     for (const key of Object.keys(hooks)) {
       const partial = { ...hooks };
       delete partial[key];
@@ -500,6 +519,13 @@ const cases = [
       }
       fs.cpSync(path.join(root, 'hooks'), path.join(companionRoot, 'hooks'), { recursive: true });
       fs.mkdirSync(path.join(companionRoot, 'rules'), { recursive: true });
+      for (const name of ['check-delivery.js', 'check-skill-structure.js', 'install-antigravity-plugin.js']) {
+        const file = 'lib/dw-tooling/scripts/' + name;
+        assert(checkSkillStructure({ ...options, pluginRoot: companionRoot, companion: true })
+          .issues.some(i => i.code === 'COMPANION_RUNTIME_MISSING' && i.file === file));
+        fs.mkdirSync(path.dirname(path.join(companionRoot, file)), { recursive: true });
+        fs.writeFileSync(path.join(companionRoot, file), "'use strict';");
+      }
       // Add a valid rule referencing ../skills/ to confirm companion allows external skill links
       fs.writeFileSync(
         path.join(companionRoot, 'rules/development-workflow.md'),

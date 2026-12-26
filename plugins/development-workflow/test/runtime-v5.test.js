@@ -41,6 +41,7 @@ function runScript(script, input, options = {}) {
       ...process.env,
       HOME: home,
       USERPROFILE: home,
+      TEMP: home, TMP: home, TMPDIR: home,
       CLAUDE_PLUGIN_ROOT: pluginRoot,
       CLAUDE_PROJECT_DIR: projectDir,
       GIT_CEILING_DIRECTORIES: options.projectDir ? path.dirname(projectDir) : process.env.GIT_CEILING_DIRECTORIES,
@@ -249,7 +250,11 @@ test('manifest registers session, routing and three delivery events', () => {
       command: 'node "${CLAUDE_PLUGIN_ROOT}/hooks/skill-router.js"',
     },
     ...['PreToolUse', 'PostToolUse', 'Stop'].map(event => ({
-      event, matcher: event === 'Stop' ? '' : '.*',
+      event, matcher: {
+        PreToolUse: '^(?:write_file|edit_file|exit_plan_mode|Write|Edit|MultiEdit|ExitPlanMode|apply_patch)$',
+        PostToolUse: '^(?:read_file|Read|write_file|edit_file|Write|Edit|MultiEdit|apply_patch)$',
+        Stop: '',
+      }[event],
       command: 'node "${CLAUDE_PLUGIN_ROOT}/hooks/delivery-gate.js" --event=' + event,
     })),
   ]);

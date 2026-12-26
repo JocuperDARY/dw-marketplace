@@ -16,37 +16,45 @@ const personalHome = /(?:[a-z]:[\\/]+users|\/(?:users|home))[\\/]+(?!<[^>\n]+>|(
 const credits = /\bPROPRIETARY_CREDITS\b(?![ \t]*=[ \t]*0(?!\w|\.\d))|\b(?:AI|compute|platform)[ -]+credits?\b|(?:消耗了?|平台|扣除|购买|充值|剩余|可用|计费|花费|支付|(?<!\d)\d+)\s*积分/i;
 const change = /(?:从|由)\s*[+-]?\d+(?:\.\d+)?\s*%\s*(?:升至|降至|提高到|提升至|降到|增加到|减少到|变为|增至)\s*[+-]?\d+(?:\.\d+)?\s*%|\bfrom\s+[+-]?\d+(?:\.\d+)?\s*%\s+to\s+[+-]?\d+(?:\.\d+)?\s*%/gi;
 
-// Only a run of the same length closes an inline code span. Unmatched runs stay visible.
+// Pair equal-width runs within a paragraph. Advance past each whole span,
+// leaving unmatched delimiters and the surrounding prose visible.
 function stripSpans(text) {
-  const runs = [...text.matchAll(/`+/g)];
-  const next = new Map();
-  for (let i = runs.length - 1; i >= 0; i--) {
-    const width = runs[i][0].length;
-    runs[i].close = next.get(width);
-    next.set(width, i);
-  }
-  const output = [];
-  let start = 0;
-  for (let i = 0; i < runs.length; i++) {
-    const run = runs[i];
-    if (run.close === undefined) continue;
-    output.push(text.slice(start, run.index), ' ');
-    i = run.close;
-    start = runs[i].index + run[0].length;
-  }
-  return output.join('') + text.slice(start);
+  return text.split(/(\n\s*\n)/).map(paragraph => {
+    const runs = [...paragraph.matchAll(/`+/g)];
+    const last = new Map();
+    for (const run of runs) {
+      const width = run[0].length;
+      const previous = last.get(width);
+      if (previous) previous.close = run;
+      last.set(width, run);
+    }
+    const output = [];
+    let start = 0;
+    for (const run of runs) {
+      if (run.index < start || !run.close) continue;
+      output.push(paragraph.slice(start, run.index), ' ');
+      start = run.close.index + run[0].length;
+    }
+    return output.join('') + paragraph.slice(start);
+  }).join('');
 }
 
 function deliveryProse(text) {
-  const prose = scanMarkdown(text).prose.replace(/^(?: {4}| {0,3}\t).*$/gm, '');
+  let canIndent = true;
+  const prose = scanMarkdown(text).prose.split('\n').map(line => {
+    if (canIndent && /^(?: {4}| {0,3}\t)/.test(line) && !/^\s*(?:[-*+]|\d+[.)])\s/.test(line)) return '';
+    canIndent = !line.trim();
+    return line;
+  }).join('\n');
   return stripSpans(prose)
-    .replace(/\]\(\s*<?file:\/\/\/[^)\n]*\)/gi, ']')
-    .replace(/file:\/\/\/[^\s<>"，。；)]+/gi, ' ')
     .replace(/^[ \t]*\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)+\|?[ \t]*$/gm, '');
 }
 
 function hasMath(text) {
-  const value = text.replace(/\\[\\$]/g, ' ');
+  const value = text.replace(/\\[\\$]/g, ' ')
+    // In a price pair the next dollar starts another amount. Keep numeric
+    // expressions intact when the next dollar could instead close the math.
+    .replace(/\$\d+(?:,\d{3})*(?:\.\d+)?[kmbt]?(?![\w$]|[.,]\d)(?=[^$\n]*\$\d)/gi, ' ');
   if (/\$\$[^$]+\$\$/.test(value)) return true;
   // Test adjacent dollar positions without consuming a possible next opener.
   for (const match of value.matchAll(/(?=\$([^$\n]+)\$)/g)) {
@@ -71,8 +79,16 @@ function requireEvidence(content, options, fail) {
   }
   const required = options.requireQualifiers || [];
   for (const qualifier of (Array.isArray(required) ? required : required.split(',').map(item => item.trim()))) {
-    if (!content.includes(qualifier)) fail('qualifier', 'Restore the required qualifier ' + qualifier);
+    const literal = qualifier.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (!new RegExp('(?<!\\w)' + literal + '(?!\\w)').test(content)) {
+      fail('qualifier', 'Restore the required qualifier ' + qualifier);
+    }
   }
+}
+
+function binaryInput(content) {
+  if (!Buffer.isBuffer(content)) return content.includes('\0');
+  return content.includes(0) || (content.length >= 2 && [0xfffe, 0xfeff].includes(content.readUInt16LE(0)));
 }
 
 function checkDeliveryText(content, options = {}) {
@@ -80,18 +96,24 @@ function checkDeliveryText(content, options = {}) {
   const errors = [], warnings = [];
   const fail = (rule, message) => errors.push({ file, rule, message });
   const warn = (rule, message) => warnings.push({ file, rule, message });
+  if (binaryInput(content)) {
+    fail('binary-or-encoding', 'Expected UTF-8 text.');
+    return report(errors, warnings, [file], options);
+  }
+  if (Buffer.isBuffer(content)) content = content.toString('utf8');
   const prose = deliveryProse(content);
-  if (hasMath(prose)) fail('math', 'Escape paired dollar signs or use inline code.');
+  const visible = prose.replace(/file:\/\/\/[^\s<>"，。；)]+/gi, ' ');
+  if (hasMath(visible)) fail('math', 'Escape paired dollar signs or use inline code.');
   if (/\[(?:TBD|TODO|FIXME)\]/i.test(prose)) fail('placeholder', 'Resolve the placeholder.');
   if (prose.includes('——')) fail('em-dash', 'Remove repeated em dashes.');
   if ([...prose.matchAll(email)].some(m => !exemptDomains.has(m[1].toLowerCase()))) fail('email', 'Remove personal email addresses.');
   if (secret.test(prose)) fail('secret', 'Remove credential-like text.');
-  if (personalHome.test(prose)) fail('home-path', 'Replace personal home paths with placeholders.');
+  if (personalHome.test(prose.replace(/https?:\/\/[^\s<>"')\]，。；]+/gi, ' '))) fail('home-path', 'Replace personal home paths with placeholders.');
   if (/conversation:\/\//i.test(prose)) fail('conversation', 'Remove private conversation links.');
   if (credits.test(prose)) fail('credits', 'Use portable units for billing.');
 
   requireEvidence(content, options, fail);
-  const plain = prose.replace(/"[^"\n]{1,80}"|“[^”\n]{1,80}”|「[^」\n]{1,80}」/g, ' ')
+  const plain = visible.replace(/"[^"\n]{1,80}"|“[^”\n]{1,80}”|「[^」\n]{1,80}」/g, ' ')
     .replace(/冻结(?:权重|参数|层)|(?:权重|参数|梯度|层)冻结|门控(?:网络|单元|机制)|MoE\s*门控/g, ' ');
   for (const word of [...jargon, ...informal]) {
     if (plain.includes(word)) warn((jargon.includes(word) ? 'jargon-' : 'informal-') + word, 'Clarify “' + word + '”.');
@@ -113,7 +135,9 @@ function checkHandoffDir(directory, options = {}) {
   const root = path.resolve(directory);
   const errors = [], warnings = [], checked = [];
   const fail = (rule, message, file = root) => errors.push({ file, rule, message });
-  const manifest = path.join(root, 'SHA256SUMS');
+  const ignoreCase = ['win32', 'darwin'].includes(process.platform);
+  const key = file => ignoreCase ? file.toLowerCase() : file;
+  let manifest = path.join(root, 'SHA256SUMS');
   const snapshots = path.join(root, 'snapshots');
   const listed = new Set();
   const documents = [];
@@ -127,9 +151,9 @@ function checkHandoffDir(directory, options = {}) {
       if (!stat.isFile() || file === snapshots) throw new Error('Invalid handoff entry');
       if (isWithin(snapshots, file)) {
         snapshotCount++;
-        if (!listed.has(file)) fail('snapshot', 'Snapshot missing from SHA256SUMS.', file);
+        if (!listed.has(key(file))) fail('snapshot', 'Snapshot missing from SHA256SUMS.', file);
       } else if (/\.md$/i.test(name)) {
-        const content = fs.readFileSync(file, 'utf8');
+        const content = fs.readFileSync(file);
         if (options.requireWrapupChecks || options.requireQualifiers) documents.push(content);
         const result = checkDeliveryText(content, { file });
         errors.push(...result.errors);
@@ -140,9 +164,21 @@ function checkHandoffDir(directory, options = {}) {
   }
   try {
     assertNoLinkedAncestors(path.parse(root).root, manifest);
+    if (ignoreCase && !fs.existsSync(manifest)) {
+      const name = fs.readdirSync(root).find(entry => key(entry) === 'sha256sums');
+      if (name) {
+        manifest = path.join(root, name);
+        assertNoLinkedAncestors(root, manifest);
+      }
+    }
     if (!fs.lstatSync(manifest).isFile()) throw new Error('Missing regular SHA256SUMS');
     checked.push(manifest);
-    for (const line of fs.readFileSync(manifest, 'utf8').split(/\r?\n/)) {
+    const sums = fs.readFileSync(manifest);
+    if (binaryInput(sums)) {
+      fail('binary-or-encoding', 'Expected UTF-8 text.', manifest);
+      return report(errors, warnings, checked, options);
+    }
+    for (const line of sums.toString('utf8').split(/\r?\n/)) {
       if (!line.trim()) continue;
       const m = /^([a-f0-9]{64}) [ *](.+)$/i.exec(line);
       if (!m || /[:\0]/.test(m[2]) || m[2].split(/[\\/]/).some(p => !p || (p !== '.' && /[. ]$/.test(p)))) {
@@ -155,7 +191,7 @@ function checkHandoffDir(directory, options = {}) {
         if (!isWithin(root, file) || !fs.lstatSync(file).isFile()) throw new Error('Expected a regular file');
         const digest = crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
         if (digest !== m[1].toLowerCase()) fail('checksum', 'SHA-256 mismatch.', file);
-        else listed.add(file);
+        else listed.add(key(file));
       } catch {
         fail('checksum-entry', 'Missing, linked or unreadable SHA256SUMS target.', file);
       }
@@ -174,7 +210,7 @@ function checkHandoffDir(directory, options = {}) {
 
 function runCheckDelivery(argv = process.argv.slice(2)) {
   const options = {};
-  const files = [], errors = [], warnings = [], checked = [];
+  const files = [], directories = [], errors = [], warnings = [], checked = [];
   const invalid = () => { throw new Error('Invalid arguments. Supply --stdin, files or --handoff-dir <dir>.'); };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -184,9 +220,9 @@ function runCheckDelivery(argv = process.argv.slice(2)) {
     else if (arg === '--handoff-dir' || arg === '--require-qualifiers') {
       const value = argv[++i];
       if (!value?.trim() || value.startsWith('--')) invalid();
-      if (arg === '--handoff-dir') options.dir = value;
+      if (arg === '--handoff-dir') directories.push(value);
       else {
-        options.requireQualifiers = value.split(',').map(s => s.trim());
+        (options.requireQualifiers ??= []).push(...value.split(',').map(s => s.trim()));
         if (options.requireQualifiers.includes('')) invalid();
       }
     } else if (arg !== '--json') {
@@ -194,29 +230,29 @@ function runCheckDelivery(argv = process.argv.slice(2)) {
       files.push(arg);
     }
   }
-  if (!files.length && !options.dir) invalid();
+  if (!files.length && !directories.length) invalid();
   function collect(result) {
     errors.push(...result.errors);
     warnings.push(...result.warnings);
     checked.push(...result.checked);
   }
   for (const file of files) {
-    collect(checkDeliveryText(fs.readFileSync(file ?? 0, 'utf8'), { ...options, file: file ?? '<stdin>' }));
+    collect(checkDeliveryText(fs.readFileSync(file ?? 0), { ...options, file: file ?? '<stdin>' }));
   }
-  if (options.dir) collect(checkHandoffDir(options.dir, files.length ? {} : options));
+  for (const dir of directories) collect(checkHandoffDir(dir, options));
   return report(errors, warnings, checked, options);
 }
 
-if (require.main === module) {
+function main(argv) {
   let result;
   try {
-    result = runCheckDelivery();
+    result = runCheckDelivery(argv);
     process.exitCode = result.ok ? 0 : 1;
   } catch (error) {
-    result = report([{ rule: 'usage', message: error.message }], [], [], {});
+    result = report([{ rule: 'usage', message: error.path ? 'Unable to read input (' + error.code + ').' : error.message }], [], [], {});
     process.exitCode = 2;
   }
-  if (process.argv.includes('--json')) console.log(JSON.stringify(result));
+  if (argv.includes('--json')) console.log(JSON.stringify(result));
   else {
     for (const [level, issues] of [['ERROR', result.errors], ['WARN', result.warnings]]) {
       for (const issue of issues) console.log(level, issue.file || '', issue.rule, issue.message);
@@ -225,4 +261,5 @@ if (require.main === module) {
   }
 }
 
-module.exports = { checkDeliveryText, checkHandoffDir, runCheckDelivery };
+if (require.main === module) main(process.argv.slice(2));
+module.exports = { main, scanMarkdown, checkDeliveryText, checkHandoffDir, runCheckDelivery };

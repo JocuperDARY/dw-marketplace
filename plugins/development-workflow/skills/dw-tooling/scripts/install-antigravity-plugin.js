@@ -42,7 +42,7 @@ const REQUIRED_COMPANION_FILES = [
   'rules/security-pentest.md',
   'rules/testing-methodology.md',
 ];
-const COMPANION_RUNTIME = ['check-delivery.js', 'check-skill-structure.js']
+const COMPANION_RUNTIME = ['check-delivery.js', 'check-skill-structure.js', 'install-antigravity-plugin.js']
   .map(name => 'lib/dw-tooling/scripts/' + name);
 const REQUIRED_BUNDLED_FILES = [
   ...REQUIRED_COMPANION_FILES,
@@ -130,10 +130,10 @@ function parse(args, env = process.env) {
         throw new Error('Invalid --skills-mode (expected bundled or companion)');
       }
       options.skillsMode = value.trim();
-    } else if (flag === '--target' || flag === '--workspace') {
+    } else if (flag === '--target' || flag === '--workspace' || flag === '--source-root') {
       const value = args[++i];
       if (!value?.trim() || value.startsWith('--')) throw new Error('Missing path for ' + flag);
-      options[flag.slice(2)] = path.resolve(value);
+      options[flag === '--source-root' ? 'sourceRoot' : flag.slice(2)] = path.resolve(value);
     } else if (flag !== '--dry-run' && flag !== '--json') {
       throw new Error('Unknown option ' + flag);
     }
@@ -475,6 +475,16 @@ function dedupeLooseSkills({ skills, target, archive }) {
   return { dedupeComplete: failedSkills.length === 0, failedSkills };
 }
 
+// Drift ignores checkout line endings. Staging, backups and rollback always
+// retain the original byte digests, including edits that change only EOL.
+function comparisonRows(root, rows) {
+  return rows?.map(row => {
+    if (row.directory || !/\.(?:md|js|json|txt|ps1|py|sh)$/i.test(row.path)) return row;
+    const text = fs.readFileSync(path.join(root, row.path), 'utf8').replace(/\r\n?/g, '\n');
+    return { path: row.path, sha256: crypto.createHash('sha256').update(text).digest('hex') };
+  });
+}
+
 function compareCompanions(source, loose) {
   return SKILL_IDS.map(id => {
     const from = path.join(source, 'skills', id);
@@ -484,13 +494,14 @@ function compareCompanions(source, loose) {
     const desired = snapshot(from, undefined, { excludeDirty: true });
     const rows = fs.existsSync(dir) ? snapshot(dir) : null;
     const current = rows?.filter(row => !row.path.split('/').some(isDirtyEntry));
-    return { id, from, dir, desired, rows, changed: !same(current, desired) };
+    const changed = !same(current, desired) && !same(comparisonRows(dir, current), comparisonRows(from, desired));
+    return { id, from, dir, desired, rows, changed };
   });
 }
 
 // Stage on the same volume. Only swap named directories, keeping the
 // originals available until the whole installation commits.
-function syncCompanions(changes, loose, staging, archive, swaps) {
+function syncCompanions(changes, staging, archive, swaps) {
   const next = path.join(staging, 'next');
   const previous = path.join(staging, 'previous');
   fs.mkdirSync(next);
@@ -508,12 +519,11 @@ function syncCompanions(changes, loose, staging, archive, swaps) {
       throw new Error('Companion archive verification failed: ' + id);
     }
   }
-  fs.mkdirSync(loose, { recursive: true });
-  for (const { id, dir, rows } of changes) {
+  for (const { id, dir, rows, desired } of changes) {
     guard(dir);
     const current = fs.existsSync(dir) ? snapshot(dir) : null;
     if (!same(current, rows)) throw new Error('Loose skill changed during installation: ' + id);
-    const swap = { dir, staged: path.join(next, id), old: path.join(previous, id) };
+    const swap = { id, dir, desired, staged: path.join(next, id), old: path.join(previous, id) };
     swaps.push(swap);
     if (rows !== null) {
       renameSyncWithRetry(dir, swap.old);
@@ -522,6 +532,31 @@ function syncCompanions(changes, loose, staging, archive, swaps) {
     renameSyncWithRetry(swap.staged, dir);
     swap.installed = true;
   }
+}
+
+function restoreCompanion(swap, quarantine, rollbackErrors) {
+  guard(swap.dir);
+  if (swap.installed) {
+    // The staged directory was renamed into place. Its verified raw snapshot
+    // is the baseline. Check again after rename to catch a late local edit.
+    const unchanged = dir => {
+      try { return same(snapshot(dir), swap.desired); }
+      catch { return false; } // Preserve unreadable or newly linked contents too.
+    };
+    let current = swap.dir;
+    if (unchanged(current)) {
+      renameSyncWithRetry(current, swap.staged);
+      current = swap.staged;
+    }
+    if (current === swap.dir || !unchanged(current)) {
+      guard(quarantine);
+      fs.mkdirSync(quarantine, { recursive: true, mode: 0o700 });
+      const saved = path.join(quarantine, swap.id);
+      renameSyncWithRetry(current, saved);
+      rollbackErrors.push('quarantined local edits: ' + saved);
+    }
+  }
+  if (swap.moved) renameSyncWithRetry(swap.old, swap.dir);
 }
 
 function run({ target: rawTarget, workspace: rawWorkspace, dryRun, dedupe,
@@ -638,12 +673,21 @@ function run({ target: rawTarget, workspace: rawWorkspace, dryRun, dedupe,
   if (dryRun) return plan;
 
   const runId = Date.now() + '-' + crypto.randomBytes(6).toString('hex');
-  const parent = targetParent;
-  fs.mkdirSync(parent, { recursive: true });
-  const archivePreexisted = fs.existsSync(pluginsArchive);
-  fs.mkdirSync(pluginsArchive, { recursive: true, mode: 0o700 });
-  const stage = fs.mkdtempSync(path.join(pluginsArchive, '.dw-stage-'));
-  const next = path.join(stage, 'next');
+  // Remember only directories created by this transaction. A nonrecursive
+  // rmdir also preserves any files that appeared during installation.
+  const created = new Set();
+  function ensureDir(dir, mode) {
+    const missing = [];
+    for (let current = path.resolve(dir); !fs.existsSync(current);) {
+      missing.push(current);
+      const parent = path.dirname(current);
+      if (parent === current) break;
+      current = parent;
+    }
+    fs.mkdirSync(dir, { recursive: true, mode });
+    for (const item of missing) created.add(item);
+  }
+  let stage, next;
   const temp = update && update.file + '.' + runId;
   const swaps = [];
   let companionStage = null;
@@ -658,10 +702,14 @@ function run({ target: rawTarget, workspace: rawWorkspace, dryRun, dedupe,
   let committed = false;
   let stagedManifest = false;
   let primaryError = null;
-  const rollbackErrors = [];
+  const rollbackErrors = [], cleanupErrors = [];
   let rollbackComplete = true;
 
   try {
+    ensureDir(targetParent);
+    ensureDir(pluginsArchive, 0o700);
+    stage = fs.mkdtempSync(path.join(pluginsArchive, '.dw-stage-'));
+    next = path.join(stage, 'next');
     fs.mkdirSync(next);
     copyVerified(source, next, sourceRows, runtimeSource);
     validateStagedBundle(next, skillsMode);
@@ -675,14 +723,14 @@ function run({ target: rawTarget, workspace: rawWorkspace, dryRun, dedupe,
     plan.dedupe = skills.map(({ id, archive }) => ({ id, archive }));
 
     if (update) {
-      fs.mkdirSync(path.dirname(update.file), { recursive: true });
+      ensureDir(path.dirname(update.file));
       fs.writeFileSync(temp, update.content, { flag: 'wx' });
       stagedManifest = true;
     }
 
     const changed = [...skills.filter(skill => skill.archive), ...changes.filter(item => item.rows !== null)];
     if (changed.length) {
-      fs.mkdirSync(skillsArchive, { recursive: true });
+      ensureDir(skillsArchive, 0o700);
       archiveStage = path.join(skillsArchive, '.archive-tmp-' + runId);
       const archiveFinal = path.join(skillsArchive, runId);
       fs.mkdirSync(archiveStage, { mode: 0o700 });
@@ -736,9 +784,9 @@ function run({ target: rawTarget, workspace: rawWorkspace, dryRun, dedupe,
 
     if (syncCompanionSkills) {
       if (changes.length) {
-        fs.mkdirSync(skillsArchive, { recursive: true });
-        companionStage = fs.mkdtempSync(path.join(skillsArchive, '.dw-sync-'));
-        syncCompanions(changes, loose, companionStage, plan.archive, swaps);
+        ensureDir(loose);
+        companionStage = fs.mkdtempSync(path.join(config, '.dw-sync-'));
+        syncCompanions(changes, companionStage, plan.archive, swaps);
       }
       const remaining = compareCompanions(source, loose).filter(item => item.changed);
       if (remaining.length) throw new Error('Companion verification failed: ' + remaining.map(item => item.id).join(', '));
@@ -776,9 +824,8 @@ function run({ target: rawTarget, workspace: rawWorkspace, dryRun, dedupe,
     if (!committed) {
       for (const swap of swaps.reverse()) {
         try {
-          guard(swap.dir);
-          if (swap.installed) renameSyncWithRetry(swap.dir, swap.staged);
-          if (swap.moved) renameSyncWithRetry(swap.old, swap.dir);
+          restoreCompanion(swap, path.join(skillsArchive, runId + '-quarantine'), rollbackErrors);
+          if (rollbackErrors.length) rollbackComplete = false;
         } catch (err) {
           rollbackComplete = false;
           rollbackErrors.push('restore-companion: ' + err.message);
@@ -807,37 +854,41 @@ function run({ target: rawTarget, workspace: rawWorkspace, dryRun, dedupe,
       }
       if (backupRunDir && rollbackComplete && !moved) {
         try { fs.rmSync(backupRunDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
-        catch { /* best-effort rolled-back backup cleanup */ }
+        catch (err) { cleanupErrors.push('cleanup-backup: ' + err.message); }
       }
     }
     if (companionStage && rollbackComplete) {
       try { fs.rmSync(companionStage, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
-      catch (err) { rollbackErrors.push('cleanup-companion-stage: ' + err.message); }
+      catch (err) { cleanupErrors.push('cleanup-companion-stage: ' + err.message); }
     }
     if (stagedManifest && temp) {
       try { fs.unlinkSync(temp); }
-      catch (err) { rollbackErrors.push('cleanup-manifest: ' + err.message); }
+      catch (err) { cleanupErrors.push('cleanup-manifest: ' + err.message); }
     }
     if (archiveStage) {
       try { fs.rmSync(archiveStage, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
-      catch (err) { rollbackErrors.push('cleanup-archive-stage: ' + err.message); }
+      catch (err) { cleanupErrors.push('cleanup-archive-stage: ' + err.message); }
     }
-    try { fs.rmSync(stage, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
-    catch (err) { rollbackErrors.push('cleanup-stage: ' + err.message); }
-    if (!archivePreexisted && ((!committed && rollbackComplete && !moved) || (!moved && !backedUpInPlace))) {
+    try { if (stage) fs.rmSync(stage, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
+    catch (err) { cleanupErrors.push('cleanup-stage: ' + err.message); }
+    for (const dir of [...created].sort((a, b) => b.length - a.length)) {
+      if (committed && dir !== pluginsArchive) continue;
       try {
-        if (fs.existsSync(pluginsArchive) && fs.readdirSync(pluginsArchive).length === 0) {
-          fs.rmdirSync(pluginsArchive);
-        }
-      } catch { /* best-effort empty archive cleanup */ }
+        guard(dir);
+        if (!fs.readdirSync(dir).length) fs.rmdirSync(dir);
+      } catch (err) {
+        if (err.code !== 'ENOENT') cleanupErrors.push('cleanup-directory: ' + err.message);
+      }
     }
   }
 
+  if (cleanupErrors.length) plan.cleanupErrors = cleanupErrors;
   if (primaryError) {
     primaryError.details = {
       installed,
       rollbackComplete,
       rollbackErrors,
+      cleanupErrors,
       ...(!rollbackComplete && companionStage ? { companionStage } : {}),
       previous: (moved || (backedUpInPlace && !rollbackComplete)) ? old : (plan.previous || null),
       archive: plan.archive || null,

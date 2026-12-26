@@ -5,7 +5,7 @@
   "scripts": {
     "install:antigravity": "node skills/dw-tooling/scripts/install-antigravity-plugin.js",
     "check:skills": "node skills/dw-tooling/scripts/check-skill-structure.js",
-    "check:delivery": "node skills/dw-tooling/scripts/check-delivery.js",
+    "check:delivery": "node -e \"const p='dw-tooling/scripts/check-delivery.js';require((require('node:fs').existsSync('skills/'+p)?'./skills/':'./lib/')+p).main(process.argv.slice(1))\" --",
     "test": "npm run test:all",
     "validate": "npm run test:all",
     "test:core": "node test/test-runner.js --manifest test/test-manifest.json --suite core",
@@ -35,6 +35,7 @@
     ".codex-plugin/",
     "hooks.json",
     "hooks/",
+    "lib/dw-tooling/scripts/",
     "skills/development-workflow/",
     "skills/dw-diagnosis/",
     "skills/dw-planning/",

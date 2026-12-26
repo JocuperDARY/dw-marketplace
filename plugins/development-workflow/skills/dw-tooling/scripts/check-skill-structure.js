@@ -109,7 +109,7 @@ function scanMarkdown(content) {
   const prose = [];
   const lines = content.split(/\r\n?|\n/);
   for (const [index, line] of lines.entries()) {
-    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    const marker = /^(?: {0,3}>[ \t]?)* {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
     if (fence) {
       if (marker && marker[1].startsWith(fence) && /^[ \t]*$/.test(marker[2])) fence = '';
     } else if (marker && (marker[1][0] === '~' || !marker[2].includes('`'))) {
@@ -124,6 +124,7 @@ function scanMarkdown(content) {
   return {
     prose: text,
     linkProse: fence && anonymousStart !== -1 ? prose.concat(lines.slice(anonymousStart + 1)).join('\n') : text,
+    fence,
     unclosedLine: fence ? openingLine : 0,
   };
 }
@@ -247,7 +248,7 @@ function checkSkillStructure({ pluginRoot = DEFAULT_ROOT, routes = ROUTES, skill
   if (companion && fs.existsSync(path.join(root, 'skills'))) {
     add('COMPANION_SKILLS_PRESENT', 'skills', 'Companion bundle must not duplicate skills/');
   }
-  const directories = companion ? ['hooks', 'rules'] : ['skills', 'hooks', 'rules', 'test'];
+  const directories = companion ? ['hooks', 'rules', 'lib'] : ['skills', 'hooks', 'rules', 'test'];
   for (const directory of directories) {
     const target = path.join(root, directory);
     if (!fs.existsSync(target)) continue;
@@ -327,6 +328,20 @@ function checkSkillStructure({ pluginRoot = DEFAULT_ROOT, routes = ROUTES, skill
       }
     }
 
+    if (companion) {
+      for (const name of ['check-delivery.js', 'check-skill-structure.js', 'install-antigravity-plugin.js']) {
+        const file = 'lib/dw-tooling/scripts/' + name;
+        requirePackaged(file);
+        if (!files.includes(file) || !read(file)?.trim()) {
+          add('COMPANION_RUNTIME_MISSING', file, 'Expected a non-empty companion script');
+        }
+      }
+    }
+
+    const matchers = {
+      PreToolUse: '^(?:write_file|edit_file|exit_plan_mode|Write|Edit|MultiEdit|ExitPlanMode|apply_patch)$',
+      PostToolUse: '^(?:read_file|Read|write_file|edit_file|Write|Edit|MultiEdit|apply_patch)$',
+    };
     const native = json('hooks.json');
     try { inspectNativeHooksManifest(native); }
     catch (error) { add('ANTIGRAVITY_HOOK_INVALID', 'hooks.json', error.message); }
@@ -339,13 +354,25 @@ function checkSkillStructure({ pluginRoot = DEFAULT_ROOT, routes = ROUTES, skill
     ];
     if (Object.keys(native || {}).length !== expected.length) add('ANTIGRAVITY_HOOK_INVALID', 'hooks.json', 'Expected five named groups');
     for (const [name, event, script, command, timeout] of expected) {
+      const standardEvent = event === 'PreInvocation' ? 'UserPromptSubmit' : event;
+      const groups = hooks?.hooks?.[standardEvent];
+      const registration = groups?.[0];
+      const handlersList = registration?.hooks;
+      const standard = handlersList?.[0];
+      const expectedCommand = 'node "${CLAUDE_PLUGIN_ROOT}/' + script + '"'
+        + (script === 'hooks/delivery-gate.js' ? ' --event=' + event : '');
+      if (!Array.isArray(groups) || groups.length !== 1 || registration?.matcher !== (matchers[event] || '')
+        || !Array.isArray(handlersList) || handlersList.length !== 1 || standard?.type !== 'command'
+        || standard.command !== expectedCommand || standard.timeout !== timeout) {
+        add('STANDARD_HOOK_INVALID', 'hooks/hooks.json', 'Invalid handler or matcher for ' + standardEvent);
+      }
       const group = native?.[name];
       const groupKeys = Object.keys(group || {}).filter(key => key !== 'enabled');
       const enabledOk = !Object.hasOwn(group || {}, 'enabled') || typeof group.enabled === 'boolean';
       const handlers = group?.[event];
       const grouped = event === 'PreToolUse' || event === 'PostToolUse';
       const entry = handlers?.[0];
-      const validGroup = !grouped || (entry?.matcher === '.*' && Object.keys(entry).length === 2
+      const validGroup = !grouped || (entry?.matcher === matchers[event] && Object.keys(entry).length === 2
         && Array.isArray(entry.hooks) && entry.hooks.length === 1);
       const handler = grouped ? entry?.hooks?.[0] : entry;
       if (!validGroup || !enabledOk || groupKeys.length !== 1 || groupKeys[0] !== event || !Array.isArray(handlers) || handlers.length !== 1
@@ -498,8 +525,8 @@ function checkSkillStructure({ pluginRoot = DEFAULT_ROOT, routes = ROUTES, skill
   }
   for (const groups of Object.values((hooks && hooks.hooks) || {})) {
     for (const group of Array.isArray(groups) ? groups : []) {
-      for (const hook of group.hooks || []) {
-        for (const match of String(hook.command || '').matchAll(/\$\{CLAUDE_PLUGIN_ROOT\}[\\/](hooks[\\/][a-z0-9._-]+\.js)/gi)) {
+      for (const hook of Array.isArray(group?.hooks) ? group.hooks : []) {
+        for (const match of String(hook?.command || '').matchAll(/\$\{CLAUDE_PLUGIN_ROOT\}[\\/](hooks[\\/][a-z0-9._-]+\.js)/gi)) {
           const file = match[1].replace(/\\/g, '/');
           if (!files.includes(file)) add('HOOK_MISSING', 'hooks/hooks.json', file);
           requirePackaged(file);

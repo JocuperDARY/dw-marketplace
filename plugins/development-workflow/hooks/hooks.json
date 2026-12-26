@@ -27,7 +27,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": ".*",
+        "matcher": "^(?:write_file|edit_file|exit_plan_mode|Write|Edit|MultiEdit|ExitPlanMode|apply_patch)$",
         "hooks": [
           {
             "type": "command",
@@ -39,7 +39,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": ".*",
+        "matcher": "^(?:read_file|Read|write_file|edit_file|Write|Edit|MultiEdit|apply_patch)$",
         "hooks": [
           {
             "type": "command",

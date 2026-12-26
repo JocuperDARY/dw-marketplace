@@ -173,6 +173,7 @@ function companionDrift(pluginRoot, home) {
     assertNoLinkedAncestors(path.parse(manifest).root, manifest);
     hashes = JSON.parse(fs.readFileSync(manifest, 'utf8')).skills;
   } catch { return ''; }
+  const companion = !fs.existsSync(path.join(pluginRoot, 'skills'));
   const drift = [];
   for (const [id, digest] of Object.entries(hashes || {})) {
     if (!/^[a-z0-9-]+$/.test(id)) continue;
@@ -185,11 +186,15 @@ function companionDrift(pluginRoot, home) {
         drift.push(id);
       }
     } catch (error) {
-      if (error.code !== 'ENOENT') drift.push(id);
+      if (companion || error.code !== 'ENOENT') drift.push(id);
     }
   }
-  return drift.length ? 'Companion skills drift: ' + drift.join(', ')
-    + ' — run install-antigravity-plugin.js --skills-mode companion --sync-companion-skills --execute' : '';
+  if (!drift.length) return '';
+  const installer = companion ? 'lib/dw-tooling/scripts/install-antigravity-plugin.js'
+    : 'skills/dw-tooling/scripts/install-antigravity-plugin.js';
+  return 'Companion skills drift: ' + drift.join(', ') + ' — run node ' + installer
+    + ' --skills-mode companion --sync-companion-skills --execute'
+    + (companion ? ' --source-root <bundled-plugin-root>' : '');
 }
 
 function buildSessionContext(options) {
@@ -228,9 +233,9 @@ function buildSessionContext(options) {
     `Dirty files: ${dirty}`,
     `DW hook health: ${healthText}`,
     `Registered hooks: ${health.registered.join(', ') || 'none'}`,
-    'Hook policy: advisory and read-only at session start; workflow enforcement remains in the DW skills.',
+    'Hook policy: routing is advisory. Delivery checks can deny document edits and request revisions at Stop.',
     ...antiDriftLines(options.source),
-    companionDrift(pluginRoot, home),
+    options.host === 'antigravity' ? companionDrift(pluginRoot, home) : '',
     boundary,
     '</dw-session>',
     '',
