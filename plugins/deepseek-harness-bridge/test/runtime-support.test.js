@@ -226,7 +226,7 @@ async function pipeTree(root) {
         process.stdout.write(block);
         process.stderr.write(block);
       }
-      setTimeout(() => { fs.writeFileSync(completed, 'expired'); process.exit(0); }, 15000);
+      setTimeout(() => { fs.writeFileSync(completed, 'expired'); process.exit(0); }, identity === 'active' ? 6000 : 15000);
     } else {
       if (mode === 'active') fs.writeFileSync(identity, String(process.pid));
       // Detach from Node's child cleanup while retaining both inherited writers.
