@@ -9,6 +9,12 @@ import { doctor } from '../index.js';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const json = async path => JSON.parse(await readFile(join(root, path), 'utf8'));
 
+// The marketplace is outside the distributed plugin package.
+async function sourceMarketplace() {
+  try { return await json('../../.claude-plugin/marketplace.json'); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
+}
+
 test('package, plugin manifests, runtime and source marketplace versions agree', async () => {
   const pkg = await json('package.json');
   assert.ok(pkg.files.includes('npm-shrinkwrap.json'));
@@ -32,17 +38,33 @@ test('package, plugin manifests, runtime and source marketplace versions agree',
   assert.equal(native.requires_local_executor, true);
   const lock = await json('npm-shrinkwrap.json');
   assert.equal(lock.version, pkg.version);
+  assert.equal(lock.packages[''].version, pkg.version);
   assert.deepEqual(lock.packages[''].dependencies, pkg.dependencies);
   assert.equal(lock.packages['node_modules/@deepseek-ai/dsh'].version, SDK_VERSION);
-  // The marketplace is outside the distributed plugin package.
-  let marketplace;
-  try { marketplace = await json('../../.claude-plugin/marketplace.json'); }
-  catch (error) { if (error.code !== 'ENOENT') throw error; }
+  const marketplace = await sourceMarketplace();
   if (marketplace) {
     const entry = marketplace.plugins.find(plugin => plugin.name === pkg.name);
     assert.equal(entry.version, pkg.version);
     assert.equal(entry.source, `./plugins/${pkg.name}`);
   }
+});
+
+test('the bridge license and attribution agree with the marketplace Part II', async () => {
+  const text = async file => (await readFile(join(root, file), 'utf8')).replace(/\r\n?/g, '\n');
+  const license = await text('LICENSE');
+  const title = 'MIT + No Capture License (MITNC-1.1)';
+  const spdx = 'SPDX-License-Identifier: LicenseRef-MITNC-1.1';
+  assert.ok(license.startsWith(title + '\n' + spdx + '\n'));
+  assert.ok(license.includes('\nCopyright (c) 2026 JocuperDARY\n'));
+  const notice = await text('NOTICE');
+  assert.ok(notice.includes(spdx));
+  assert.ok(notice.includes('LicenseRef-MITNC-1.0'));
+  assert.ok(notice.includes('Copyright (c) 2026 The Shop'));
+  if ((await sourceMarketplace())?.name !== 'dw-marketplace') return;
+  const marketplace = await text('../../LICENSE');
+  const banner = marketplace.match(/^PART II: .*\n[^\n]+\n[^\n]+\n=+\n/m);
+  assert.ok(banner && banner[0].startsWith('PART II: ' + title + '\n'));
+  assert.equal(marketplace.slice(banner.index + banner[0].length), license);
 });
 
 test('portable Codex MCP entry uses supported fields and expands the plugin root', async () => {

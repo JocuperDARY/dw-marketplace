@@ -6,6 +6,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { spawnSync } = require('child_process');
 const { assertNoLinkedAncestors, isWithin } = require('../../../hooks/session-rules');
+const { isCcSwitchManaged } = require('../../../hooks/session-start');
 const { SKILL_IDS } = require('../../../hooks/skill-router');
 const { resolveHome } = require('../../../hooks/task-utils');
 const { checkSkillStructure } = require('./check-skill-structure');
@@ -122,6 +123,7 @@ function parse(args, env = process.env) {
     if (flag === '--execute') options.dryRun = false;
     else if (flag === '--dedupe-loose-skills') options.dedupe = true;
     else if (flag === '--sync-companion-skills') options.syncCompanionSkills = true;
+    else if (flag === '--allow-cc-switch-drift') options.allowCcSwitchDrift = true;
     else if (flag === '--skills-mode') {
       const value = rawFlag.startsWith('--skills-mode=')
         ? rawFlag.slice('--skills-mode='.length)
@@ -403,13 +405,9 @@ function captureSourceRows(sourceRoot, assets = BUNDLED_ASSETS) {
 function inspectLooseCoexistence(looseDir, ccSwitchSkillsDir) {
   const present = [];
   const missing = [];
-  let ccSwitchDetected = false;
-  try {
-    guard(ccSwitchSkillsDir);
-    ccSwitchDetected = fs.existsSync(ccSwitchSkillsDir) && fs.statSync(ccSwitchSkillsDir).isDirectory();
-  } catch {
-    ccSwitchDetected = false;
-  }
+  const ccSwitchManagedSkills = SKILL_IDS.filter(id => isCcSwitchManaged(ccSwitchSkillsDir, id));
+  const ccSwitchDetected = ccSwitchManagedSkills.length > 0
+    || (fs.existsSync(ccSwitchSkillsDir) && fs.lstatSync(ccSwitchSkillsDir).isDirectory());
   let looseReady = false;
   try {
     guard(looseDir);
@@ -427,7 +425,7 @@ function inspectLooseCoexistence(looseDir, ccSwitchSkillsDir) {
     if (found) present.push(id);
     else missing.push(id);
   }
-  return { ccSwitchDetected, present, missing };
+  return { ccSwitchDetected, ccSwitchManagedSkills, present, missing };
 }
 
 function skillRowsFromBundle(bundleRows, skillId) {
@@ -583,7 +581,7 @@ function restoreCompanion(swap, rolledBack, quarantine, rollbackErrors, quaranti
 }
 
 function run({ target: rawTarget, workspace: rawWorkspace, dryRun, dedupe,
-  skillsMode = 'bundled', syncCompanionSkills = false, sourceRoot }, env = process.env) {
+  skillsMode = 'bundled', syncCompanionSkills = false, allowCcSwitchDrift = false, sourceRoot }, env = process.env) {
   if (!SKILLS_MODES.has(skillsMode)) {
     throw new Error('Invalid --skills-mode (expected bundled or companion)');
   }
@@ -632,6 +630,15 @@ function run({ target: rawTarget, workspace: rawWorkspace, dryRun, dedupe,
   if (syncCompanionSkills && (overlaps(source, loose) || overlaps(source, skillsArchive)
     || (rawWorkspace && isWithin(loose, rawWorkspace)))) throw new Error('Unsafe companion skill overlap');
 
+  const coexistence = inspectLooseCoexistence(loose, ccSwitchSkills);
+  const changesManagedSkills = (syncCompanionSkills || dedupe) && coexistence.ccSwitchManagedSkills.length > 0;
+  if (changesManagedSkills && !allowCcSwitchDrift) {
+    const flag = syncCompanionSkills ? '--sync-companion-skills' : '--dedupe-loose-skills';
+    throw new Error(`Refusing ${flag} because cc-switch manages: ${coexistence.ccSwitchManagedSkills.join(', ')}. `
+      + 'Run --skills-mode companion without --sync-companion-skills to update hooks/rules only '
+      + 'and update skills in CC Switch, or pass --allow-cc-switch-drift to override.');
+  }
+
   const update = workspaceUpdate(rawWorkspace, target, home);
   const candidates = dedupe ? SKILL_IDS.map(id => path.join(loose, id)) : [];
   const inspectPaths = [];
@@ -665,7 +672,6 @@ function run({ target: rawTarget, workspace: rawWorkspace, dryRun, dedupe,
 
   // Single authoritative source snapshot for both preview and staged copy.
   const sourceRows = captureSourceRows(source, assets);
-  const coexistence = inspectLooseCoexistence(loose, ccSwitchSkills);
   const differences = companion ? compareCompanions(source, loose).filter(item => item.changed) : [];
   const changes = syncCompanionSkills ? differences : [];
   const previewSkills = [];
@@ -682,6 +688,11 @@ function run({ target: rawTarget, workspace: rawWorkspace, dryRun, dedupe,
     updateWorkspace: Boolean(update),
     replace: existing,
     ccSwitchDetected: coexistence.ccSwitchDetected,
+    ccSwitchManagedSkills: coexistence.ccSwitchManagedSkills,
+    ...(changesManagedSkills && allowCcSwitchDrift ? {
+      allowCcSwitchDrift: true,
+      overriddenCcSwitchSkills: coexistence.ccSwitchManagedSkills,
+    } : {}),
     coexistingLooseSkills: coexistence.present,
     ...(companion ? {
       missingLooseSkills: coexistence.missing,

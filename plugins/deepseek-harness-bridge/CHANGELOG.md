@@ -1,5 +1,9 @@
 # Changelog
 
+## 6.0.0 — 2026-12-27
+
+- Adopt the MIT + No Capture License (`MITNC-1.1`, `LicenseRef-MITNC-1.1`) and update the package notices. The MCP tools, protocol 4 and third-party dependency versions are unchanged.
+
 ## 5.0.0 — 2026-12-23
 
 - Switch package license from `Apache-2.0` to `MIT + NO CLAUDE License (MITNC-1.0)` (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`), setting `"license": "SEE LICENSE IN LICENSE"` across `package.json`, `npm-shrinkwrap.json` (root package metadata only), `plugin.json`, `.claude-plugin/plugin.json`, `.codex-plugin/plugin.json`, and marketplace metadata.

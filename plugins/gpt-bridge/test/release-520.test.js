@@ -382,6 +382,28 @@ test('portable, compatibility and host manifests ship the right entry points', (
   assert.ok(repoReadme.includes('[gpt-bridge](./plugins/gpt-bridge/) | ' + pkg.version + ' |'));
 });
 
+test('the bridge license and attribution agree with the marketplace Part II', () => {
+  const text = file => fs.readFileSync(path.join(root, file), 'utf8').replace(/\r\n?/g, '\n');
+  const license = text('LICENSE');
+  const title = 'MIT + No Capture License (MITNC-1.1)';
+  const spdx = 'SPDX-License-Identifier: LicenseRef-MITNC-1.1';
+  assert.ok(license.startsWith(title + '\n' + spdx + '\n'));
+  assert.ok(license.includes('\nCopyright (c) 2026 JocuperDARY\n'));
+  const notice = text('NOTICE');
+  assert.ok(notice.includes(spdx));
+  assert.ok(notice.includes('LicenseRef-MITNC-1.0'));
+  assert.ok(notice.includes('Copyright (c) 2026 The Shop'));
+  let marketplace;
+  try { marketplace = text('../../LICENSE'); }
+  catch (error) {
+    if (error.code === 'ENOENT' && !fs.existsSync(path.join(root, '../../.claude-plugin/marketplace.json'))) return;
+    throw error;
+  }
+  const banner = marketplace.match(/^PART II: .*\n[^\n]+\n[^\n]+\n=+\n/m);
+  assert.ok(banner && banner[0].startsWith('PART II: ' + title + '\n'));
+  assert.equal(marketplace.slice(banner.index + banner[0].length), license);
+});
+
 const workerSkill = () => fs.readFileSync(path.join(root, 'skills/gpt-swarm-worker/SKILL.md'), 'utf8').replace(/\r\n/g, '\n');
 
 test('worker guidance separates per-turn release, standby reuse and expansion retirement', () => {

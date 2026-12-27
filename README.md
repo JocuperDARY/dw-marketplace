@@ -6,15 +6,15 @@
 
 | 插件 | 版本 | 说明 |
 |------|------|------|
-| [development-workflow](./plugins/development-workflow/) | 6.3.2 | 按任务风险分级执行诊断、规划、实现、验证、协作与交付检查，适配各受支持宿主客户端，含 16个 Skill（1个总纲 + 15个子 Skill）、5 个 hook 事件与 8 组规则 |
-| [gpt-bridge](./plugins/gpt-bridge/) | 5.2.1 | 面向多种 MCP 客户端的持续 GPT 子智能体桥接，支持工作区发现、独立写域、后台切号、配额断点续接、`taskKey` 与 `thread/fork` 分叉 |
-| [deepseek-harness-bridge](./plugins/deepseek-harness-bridge/) | 5.0.0 | Codex MCP 插件：通过官方 SDK 管理持续 DeepSeek Flash 工作者，支持持久约束、运行中通信与并行等待 |
+| [development-workflow](./plugins/development-workflow/) | 6.3.3 | 按任务风险分级执行诊断、规划、实现、验证、协作与交付检查，适配各受支持宿主客户端，含 16个 Skill（1个总纲 + 15个子 Skill）、5 个 hook 事件与 8 组规则 |
+| [gpt-bridge](./plugins/gpt-bridge/) | 6.0.0 | 面向多种 MCP 客户端的持续 GPT 子智能体桥接，支持工作区发现、独立写域、后台切号、配额断点续接、`taskKey` 与 `thread/fork` 分叉 |
+| [deepseek-harness-bridge](./plugins/deepseek-harness-bridge/) | 6.0.0 | Codex MCP 插件：通过官方 SDK 管理持续 DeepSeek Flash 工作者，支持持久约束、运行中通信与并行等待 |
 
 ## 当前版本与更新日志
 
-- **development-workflow 6.3.2**（方法论总纲 [development-workflow](./plugins/development-workflow/skills/development-workflow/SKILL.md) v3.22）：[协作指南](./plugins/development-workflow/skills/dw-collaboration/references/ordinary-collaboration.md#句柄工作树与协作席位的三层生命周期分离)区分逐轮关闭句柄、跨波次复用待命席位与干净工作树、全计划完成后回收扩展席位。回收前须同时核实四项条件，执行中仅允许两项单席位例外。
-- **gpt-bridge 5.2.1**：[工作者指南](./plugins/gpt-bridge/skills/gpt-swarm-worker/SKILL.md)补充工作树写权限检查、模型与推理强度的显式指定，以及句柄关闭、席位复用和回收条件。Node.js 示例区分零次操作与计数未知，并核验关闭回执。
-- **deepseek-harness-bridge 5.0.0**：通过官方 Harness SDK 管理持续 DeepSeek Flash 工作者，延续 protocol 4 持久约束、运行中通信与并行等待并切换至 `MITNC-1.0` 协议，详见 [plugins/deepseek-harness-bridge/README.md](./plugins/deepseek-harness-bridge/README.md)。
+- **development-workflow 6.3.3**：安装器会列出由外部工具管理的技能，默认拒绝覆盖或删除这些技能的本地副本。会话启动时分别提示如何更新托管技能和独立技能。方法论总纲仍为 [v3.22](./plugins/development-workflow/skills/development-workflow/SKILL.md)。
+- **gpt-bridge 6.0.0**：从本版起采用 [MIT + No Capture License](./plugins/gpt-bridge/LICENSE)（`MITNC-1.1`）。MCP 工具与会话恢复方式不变。
+- **deepseek-harness-bridge 6.0.0**：从本版起采用 [MIT + No Capture License](./plugins/deepseek-harness-bridge/LICENSE)（`MITNC-1.1`）。MCP 工具与 protocol 4 契约不变。
 
 完整历史发版记录见 [CHANGELOG.md](./CHANGELOG.md)，方法论演进记录见 [plugins/development-workflow/skills/development-workflow/references/changelog.md](./plugins/development-workflow/skills/development-workflow/references/changelog.md)。
 
@@ -39,11 +39,13 @@
 
 ### Antigravity 伴生安装与同步
 
+使用 CC Switch 时，请在 CC Switch 中更新技能。以下命令预览伴生安装计划。核对 `ccSwitchManagedSkills` 后追加 `--execute`，即可刷新 hooks 和 rules，保留现有技能副本。完成后重启客户端。
+
 ```bash
-npm --prefix plugins/development-workflow run install:antigravity -- --skills-mode companion --sync-companion-skills
+npm --prefix plugins/development-workflow run install:antigravity '--' --skills-mode companion
 ```
 
-默认以干跑模式预览差异；确认无误后在末尾追加 `--execute` 并重启客户端。
+自行管理全部技能时，追加 `--sync-companion-skills` 可预览同步差异，确认后再加 `--execute`。只要 CC Switch 管理其中一项技能，安装器就会拒绝同步和 `--dedupe-loose-skills` 清理操作。同步命令会处理全部 16 项。混合使用时，请在 CC Switch 中更新托管技能，手动更新独立技能。仅在接受本地副本与 CC Switch 不一致时，才显式加上 `--allow-cc-switch-drift`。
 
 ### gpt-bridge MCP 配置与协作插件
 
@@ -77,7 +79,7 @@ npm --prefix plugins/deepseek-harness-bridge ci && npm --prefix plugins/deepseek
 | 目录 / 插件 | 协议 | SPDX 标识 | 正文与声明 |
 | --- | --- | --- | --- |
 | 仓库全部第一方文件默认适用（含 `plugins/development-workflow/**`、根目录、`.claude-plugin/**` 与共享配置文档，下述目录例外） | Development Workflow Source-Available License 1.0（`No-Claude` 排除 + 累计 `10,000 USD` 免授权商业营收上限） | `LicenseRef-DW-SAL-1.0-10K` | [LICENSE](./plugins/development-workflow/LICENSE) / [NOTICE](./plugins/development-workflow/NOTICE) |
-| `plugins/gpt-bridge/**`（目录优先例外） | MIT + NO CLAUDE License (`MITNC-1.0`) | `LicenseRef-MITNC-1.0` | [LICENSE](./plugins/gpt-bridge/LICENSE) / [NOTICE](./plugins/gpt-bridge/NOTICE) |
-| `plugins/deepseek-harness-bridge/**`（目录优先例外） | MIT + NO CLAUDE License (`MITNC-1.0`) | `LicenseRef-MITNC-1.0` | [LICENSE](./plugins/deepseek-harness-bridge/LICENSE) / [NOTICE](./plugins/deepseek-harness-bridge/NOTICE) |
+| `plugins/gpt-bridge/**`（目录优先例外） | MIT + No Capture License (`MITNC-1.1`) | `LicenseRef-MITNC-1.1` | [LICENSE](./plugins/gpt-bridge/LICENSE) / [NOTICE](./plugins/gpt-bridge/NOTICE) |
+| `plugins/deepseek-harness-bridge/**`（目录优先例外） | MIT + No Capture License (`MITNC-1.1`) | `LicenseRef-MITNC-1.1` | [LICENSE](./plugins/deepseek-harness-bridge/LICENSE) / [NOTICE](./plugins/deepseek-harness-bridge/NOTICE) |
 
-第三方外部依赖（见 `package-lock.json` 与 `npm-shrinkwrap.json`）继续适用其各自上游许可证。此前按 `Apache-2.0` 发布的历史版本（`development-workflow` 早于 `6.0.0`、两桥接插件早于 `5.0.0`）继续按其原发布条款存续。向本仓库提交贡献须遵循 [CONTRIBUTING.md](./CONTRIBUTING.md) 中的分目录对外许可与再授权条款。
+第三方外部依赖（见 `package-lock.json` 与 `npm-shrinkwrap.json`）继续适用其各自上游许可证。此前按 `Apache-2.0` 发布的版本（`development-workflow` 早于 `6.0.0`、两个桥接插件早于 `5.0.0`）继续适用 `Apache-2.0`。`gpt-bridge` `5.0.0`–`5.2.1` 和 `deepseek-harness-bridge` `5.0.0` 继续适用发布时的 `MITNC-1.0`。向本仓库提交贡献须遵循 [CONTRIBUTING.md](./CONTRIBUTING.md) 中的分目录对外许可与再授权条款。

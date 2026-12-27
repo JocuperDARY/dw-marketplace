@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "gpt-bridge",
-  "version": "5.2.1",
+  "version": "6.0.0",
   "description": "Persistent GPT subagents over Codex app-server for MCP clients, with isolated worktrees, task resumption and synchronous gpt calls",
   "author": {
     "name": "JocuperDARY"

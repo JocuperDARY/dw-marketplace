@@ -1,4 +1,6 @@
-# DeepSeek Harness Bridge 5.0.0
+# DeepSeek Harness Bridge 6.0.0
+
+6.0.0 改用 [MIT + No Capture License](./LICENSE)（`MITNC-1.1`）。升级前请阅读第 2 节的适用条件。MCP 工具、protocol 4 和依赖版本保持不变。
 
 5.0.0 将插件许可协议由 `Apache-2.0` 切换为 `MIT + NO CLAUDE License (MITNC-1.0)`（`SPDX-License-Identifier: LicenseRef-MITNC-1.0`，清单字段 `"license": "SEE LICENSE IN LICENSE"`），新增随包分发的 `NOTICE` 声明，更新插件清单、锁文件顶层与根包字段、`src/server.js` 版本常量及打包归档 `LICENSE`/`NOTICE` 校验；运行时 MCP 工具、protocol 4 契约与安全边界不变。
 
@@ -178,7 +180,7 @@ Codex 的有效 MCP 配置会合并保留的 `.mcp.json` 中 `env_vars` 白名�
 
 查看消费应调用 `dsh_usage`，并同时报告 `tokens.*.reported`、`missingCalls` 和 `unknownReceiptGroups`。新阶段分别持久化请求回执，失败和恢复也计入；汇总不会把最终 attempt 重复计作最后一个阶段。历史缺失阶段保持未知，`orchestrationCharged` 是保守预算扣账，不能充当实测用量。reasoning/cache 是 SDK 上报的组成项，不能再次加到 totalTokens。工具只覆盖本地保留记录，不查询账户账单或推断金额。
 
-`dsh_doctor.validation.modelCalls: 0` 仅指本次诊断没有模型调用。独立工作者的消费不会自动计入桌面对话账本或挂件；本版本提供桥接器侧汇总，不在未确认账户身份、缓存口径和去重方式时自动改写桌面 cost-meter 数据。
+`dsh_doctor.validation.modelCalls: 0` 仅指本次诊断没有模型调用。独立工作者的消费不会自动计入桌面对话用量记录或挂件；本版本提供桥接器侧汇总，不在未确认账户身份、缓存口径和去重方式时自动改写桌面 cost-meter 数据。
 
 新任务默认 native profile：read-only 选择 skills/files，workspace-write 可选择 skills/files/shell/teams；nativePlugins 可明确选择子集。只读不会加载 Shell 或 Agent Teams。native 优先搜索 DSH 技能元数据，再按需加载正文；补充 Codex 来源前必须记录原生搜索与不适用理由。files profile 继续提供 bridge_list/read 和可选 bridge_write，inference-only 不加载工具。bridge_write 仍要求哈希检查并备份原内容。
 
@@ -216,10 +218,10 @@ MCP 握手、发现与观察不获取执行锁，也不改写其他任务状态�
 npm test
 ```
 
-测试覆盖任务持久化和幂等、并发限制、续接、超时/取消、失败清理、路径边界、预算账本及检查点恢复。编排集成测试使用真实 MCP 与官方 SDK 运行时、本地合成模型流，并在子进程禁止网络连接；其模拟请求计数不代表真实付费请求。其余测试使用假运行时或无推理初始化，均不调用真实模型。应分别记录付费 Flash 调用、真实 Codex 安装/加载和各操作系统的验证结果。
+测试覆盖任务持久化和幂等、并发限制、续接、超时/取消、失败清理、路径边界、预算记录及检查点恢复。编排集成测试使用真实 MCP 与官方 SDK 运行时、本地合成模型流，并在子进程禁止网络连接；其模拟请求计数不代表真实付费请求。其余测试使用假运行时或无推理初始化，均不调用真实模型。应分别记录付费 Flash 调用、真实 Codex 安装/加载和各操作系统的验证结果。
 
 设计契约见 [docs/design.md](docs/design.md)。官方参考：[Harness SDK](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/sdk/client/README.md)、[SDK 协议](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/sdk/protocol/README.md)、[Codex 插件打包](https://developers.openai.com/plugins/build/plugins)、[本地 MCP 插件](https://developers.openai.com/plugins/deploy/desktop-only)。
 
 ## 许可
 
-本插件采用 **MIT + NO CLAUDE License (`MITNC-1.0`)**（`SPDX-License-Identifier: LicenseRef-MITNC-1.0`），详见 [LICENSE](./LICENSE)、商标与上游归属声明 [NOTICE](./NOTICE) 及仓库贡献者再授权协议 [CONTRIBUTING.md](https://github.com/JocuperDARY/dw-marketplace/blob/master/CONTRIBUTING.md)。锁文件中引用的第三方外部依赖保留各自上游许可证；`5.0.0` 之前按 `Apache-2.0` 发布的既有版本沿用其原发布条款。
+本插件采用 **MIT + No Capture License (`MITNC-1.1`)**（`SPDX-License-Identifier: LicenseRef-MITNC-1.1`），详见 [LICENSE](./LICENSE)、商标与上游归属声明 [NOTICE](./NOTICE) 及仓库贡献者再授权协议 [CONTRIBUTING.md](https://github.com/JocuperDARY/dw-marketplace/blob/master/CONTRIBUTING.md)。锁文件中引用的第三方外部依赖保留各自上游许可证。`5.0.0` 继续适用 `MITNC-1.0`，`5.0.0` 之前按 `Apache-2.0` 发布的既有版本沿用其原发布条款。

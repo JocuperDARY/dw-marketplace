@@ -2,6 +2,15 @@
 
 本文件完整保留 `DW Marketplace` 各插件的历史版本记录。当前版本概览、快速安装与验证说明见 [README.md](./README.md)。
 
+**development-workflow 6.3.3**（方法论总纲 [development-workflow](./plugins/development-workflow/skills/development-workflow/SKILL.md) v3.22）：
+
+- Antigravity 安装计划列出 CC Switch 管理的技能。预览和执行时，`--sync-companion-skills` 与 `--dedupe-loose-skills` 默认拒绝覆盖或删除这些技能的本地副本。显式传入 `--allow-cc-switch-drift` 后，计划会记录涉及的技能。
+- 启动会话时分别列出托管技能与独立技能的差异。使用 CC Switch 更新托管技能，用 `--skills-mode companion` 单独刷新 hooks 和 rules。
+
+**gpt-bridge 6.0.0 / deepseek-harness-bridge 6.0.0**：
+
+- 两个桥接插件改用 MIT + No Capture License（`MITNC-1.1`，`LicenseRef-MITNC-1.1`），详见 [LICENSE](./LICENSE) Part II 与 [NOTICE](./NOTICE)。历史版本沿用发布时的许可条款。Part I、第三方依赖与 MCP 工具保持不变。
+
 **development-workflow 6.3.2**（方法论总纲 [development-workflow](./plugins/development-workflow/skills/development-workflow/SKILL.md) v3.22）：
 
 - [协作指南](./plugins/development-workflow/skills/dw-collaboration/references/ordinary-collaboration.md#句柄工作树与协作席位的三层生命周期分离)区分三层生命周期。每轮结束时关闭外部会话句柄并核实写锁释放，跨波次唤醒原待命席位并复用干净工作树，全计划完成后再考虑回收扩展席位。

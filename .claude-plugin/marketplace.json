@@ -9,7 +9,7 @@
       "name": "development-workflow",
       "source": "./plugins/development-workflow",
       "description": "全流程开发准则：风险分级的诊断、规划、实现、验证与收尾。共16个 Skill（1个总纲 + 15个子 Skill），并含 hooks、rules 及环境健康检查。",
-      "version": "6.3.2",
+      "version": "6.3.3",
       "author": {
         "name": "JocuperDARY"
       },
@@ -28,7 +28,7 @@
       "name": "gpt-bridge",
       "source": "./plugins/gpt-bridge",
       "description": "通过 Codex app-server 为多种 MCP 客户端提供持续 GPT 子智能体，支持工作区发现、并发等待、多轮续接、独立工作树与同步工具 gpt。",
-      "version": "5.2.1",
+      "version": "6.0.0",
       "author": {
         "name": "JocuperDARY"
       },
@@ -48,7 +48,7 @@
       "name": "deepseek-harness-bridge",
       "source": "./plugins/deepseek-harness-bridge",
       "description": "Codex 本地 MCP 插件：通过官方 SDK 管理持续 DeepSeek Flash 工作者，支持持久约束、运行中通信、问答续接、并行等待和中断恢复。",
-      "version": "5.0.0",
+      "version": "6.0.0",
       "author": {
         "name": "JocuperDARY"
       },

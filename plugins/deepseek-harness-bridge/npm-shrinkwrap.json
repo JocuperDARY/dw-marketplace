@@ -1,12 +1,12 @@
 {
   "name": "deepseek-harness-bridge",
-  "version": "5.0.0",
+  "version": "6.0.0",
   "lockfileVersion": 3,
   "requires": true,
   "packages": {
     "": {
       "name": "deepseek-harness-bridge",
-      "version": "5.0.0",
+      "version": "6.0.0",
       "license": "SEE LICENSE IN LICENSE",
       "dependencies": {
         "@deepseek-ai/dsh-llm": "0.2.1-rc.2",

@@ -1,6 +1,10 @@
-# gpt-bridge (`5.2.1`)
+# gpt-bridge (`6.0.0`)
 
 Use persistent GPT subagents from any compatible stdio MCP client. Codex `app-server` maintains the threads. The bridge manages task keys, branch isolation, account changes and checkpoint recovery.
+
+## What `6.0.0` Changes
+
+This release adopts the [MIT + No Capture License](./LICENSE) (`MITNC-1.1`). Review Section 2 before upgrading. MCP tools, client configuration and task recovery are unchanged.
 
 ## What `5.2.1` adds
 
@@ -116,4 +120,4 @@ Note: `npm test` runs offline tests with local fake Codex fixtures; `npm run doc
 
 ## License
 
-Licensed under the **MIT + NO CLAUDE License (`MITNC-1.0`)** (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`). See [`LICENSE`](./LICENSE) for full terms, [`NOTICE`](./NOTICE) for trademark and upstream attribution notices, and [`CONTRIBUTING.md`](https://github.com/JocuperDARY/dw-marketplace/blob/master/CONTRIBUTING.md) for inbound contributor re-licensing terms. Prior versions released before `5.0.0` remain under the Apache License 2.0 terms under which they were originally distributed.
+Licensed under the **MIT + No Capture License (`MITNC-1.1`)** (`SPDX-License-Identifier: LicenseRef-MITNC-1.1`). See [`LICENSE`](./LICENSE) for full terms, [`NOTICE`](./NOTICE) for trademark and upstream attribution notices, and [`CONTRIBUTING.md`](https://github.com/JocuperDARY/dw-marketplace/blob/master/CONTRIBUTING.md) for inbound contributor re-licensing terms. Versions `5.0.0`–`5.2.1` remain under `MITNC-1.0`. Versions before `5.0.0` retain their original Apache License 2.0 (`Apache-2.0`) terms.

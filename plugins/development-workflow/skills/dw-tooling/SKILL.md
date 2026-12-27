@@ -68,6 +68,8 @@ description: "Use when 需要发现、选择或组合当前可用工具，盘点
 - **伴生安装**（`--skills-mode companion`）不在插件中复制 `skills/`。默认只报告缺失和有差异的技能。加 `--sync-companion-skills` 并执行时，先核验旧目录归档，再按目录替换，复查 16 项。不可与 `--dedupe-loose-skills` 合用。
 - **独立完整包**（默认 `--skills-mode bundled`）含 16 个技能与测试。显式加 `--dedupe-loose-skills` 才清理同名散装技能。两种模式均先将有差异的目录存入 `~/.gemini/config/skills-archive/<runId>/`，恢复前核对 SHA-256 `manifest.json`。
 
+如果任一技能在 `~/.cc-switch/skills/<id>` 有对应条目，请在 CC Switch 中更新技能，用 `--skills-mode companion` 单独刷新 hooks 和 rules。预览和执行时，安装器都会拒绝用 `--sync-companion-skills` 覆盖或用 `--dedupe-loose-skills` 删除散装技能。同步命令会处理全部 16 项。混合使用时，请手动更新独立技能。只有明确接受本地副本与 CC Switch 不一致时，才加 `--allow-cc-switch-drift`。
+
 确认目标和授权后将 `--dry-run` 换为 `--execute`。执行期间避免并发修改。更新时 `previous` 指向原目录，恢复前先停用插件并保留当前副本。旧对话缺少会话标记时，`PreInvocation` 会补充一次上下文。
 
 ## 维护技能与自动化检查

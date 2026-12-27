@@ -1,6 +1,6 @@
 {
   "name": "gpt-bridge",
-  "version": "5.2.1",
+  "version": "6.0.0",
   "description": "Persistent GPT subagents over Codex app-server for MCP clients, with isolated worktrees, task resumption and synchronous gpt calls",
   "type": "module",
   "main": "index.js",

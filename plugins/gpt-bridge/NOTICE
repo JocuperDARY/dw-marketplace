@@ -19,13 +19,15 @@ software.
 
 HISTORICAL RELEASES
 
-Prior versions of gpt-bridge published under the Apache License, Version 2.0
-(versions prior to 5.0.0) remain governed by the terms under which they were
-originally distributed.
+Versions of gpt-bridge released before 5.0.0 under the
+Apache License, Version 2.0 (Apache-2.0) retain their original terms.
+Versions of gpt-bridge 5.0.0–5.2.1 remain subject to the original
+MIT + NO CLAUDE License (MITNC-1.0, LicenseRef-MITNC-1.0).
 
 UPSTREAM LICENSE ATTRIBUTION
 
-This package is licensed under the MIT + NO CLAUDE License (MITNC-1.0,
-SPDX-License-Identifier: LicenseRef-MITNC-1.0), adapted from the upstream
-MITNC-1.0 license template, Copyright (c) 2026 The Shop
-(https://github.com/the-shop/mitnc).
+Starting with 6.0.0, this package uses the
+MIT + No Capture License (MITNC-1.1, SPDX-License-Identifier: LicenseRef-MITNC-1.1).
+
+Upstream license template (https://github.com/the-shop/mitnc)
+Copyright (c) 2026 The Shop

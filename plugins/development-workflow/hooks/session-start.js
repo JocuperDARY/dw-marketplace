@@ -166,6 +166,16 @@ function antiDriftLines(source) {
   return lines;
 }
 
+// A dangling link or an unreadable entry is enough to reserve the skill.
+function isCcSwitchManaged(skillsDir, id) {
+  try {
+    fs.lstatSync(path.join(skillsDir, id));
+    return true;
+  } catch (error) {
+    return error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR';
+  }
+}
+
 function companionDrift(pluginRoot, home) {
   const manifest = path.join(pluginRoot, 'hooks/skill-hashes.json');
   let hashes;
@@ -193,10 +203,22 @@ function companionDrift(pluginRoot, home) {
   const installer = companion ? 'lib/dw-tooling/scripts/install-antigravity-plugin.js'
     : 'skills/dw-tooling/scripts/install-antigravity-plugin.js';
   const custom = path.relative(path.join(home, '.gemini/config/plugins/development-workflow'), pluginRoot);
-  return 'Companion skills drift: ' + drift.join(', ') + ' — run node ' + installer
-    + ' --skills-mode companion --sync-companion-skills --execute'
-    + ' --source-root <bundled-plugin-root>'
+  const ccSwitchSkills = path.join(home, '.cc-switch', 'skills');
+  const ccManaged = [], standalone = [];
+  for (const id of drift) {
+    if (isCcSwitchManaged(ccSwitchSkills, id)) ccManaged.push(id);
+    else standalone.push(id);
+  }
+  const suffix = ' --source-root <bundled-plugin-root>'
     + (custom ? ' --target ' + (/[$`"%!]/.test(pluginRoot) ? '.' : '"' + pluginRoot + '"') : '');
+  const sync = ' — run node ' + installer + ' --skills-mode companion --sync-companion-skills --execute' + suffix;
+  if (!ccManaged.length) return 'Companion skills drift: ' + drift.join(', ') + sync;
+  const managed = 'Companion skills drift (cc-switch managed): ' + ccManaged.join(', ')
+    + ' — update skills in CC Switch after git push; refresh hooks/rules only with node ' + installer
+    + ' --skills-mode companion --execute' + suffix;
+  if (!standalone.length) return managed;
+  return managed + '; standalone drift: ' + standalone.join(', ')
+    + ' — update these manually while CC Switch manages any skills. For fully standalone installs' + sync;
 }
 
 function buildSessionContext(options) {
@@ -380,6 +402,7 @@ module.exports = {
   buildSessionContext,
   claimSessionMarker,
   getGitSummary,
+  isCcSwitchManaged,
   maybeBuildLazySessionContext,
   registeredHookHealth,
   renderSessionOutput,

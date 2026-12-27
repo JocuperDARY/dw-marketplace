@@ -28,6 +28,8 @@ function fixture(home) {
   const cwd = path.join(home, 'project');
   const artifact = path.join(home, '.gemini/brain/sample');
   fs.mkdirSync(cwd);
+  // Make each fixture workspace its own project even when TMP sits inside a checkout.
+  fs.mkdirSync(path.join(home, '.git'));
   fs.mkdirSync(artifact, { recursive: true });
   const env = { ...process.env, HOME: home, USERPROFILE: home, TEMP: home, TMP: home, TMPDIR: home,
     GIT_CEILING_DIRECTORIES: home, CLAUDE_PROJECT_DIR: cwd, CLAUDE_PLUGIN_ROOT: plugin, PLUGIN_ROOT: plugin };
@@ -742,6 +744,135 @@ test('state refuses configuration directories and linked scratch or temporary ro
   }
   assert.deepEqual(fs.readdirSync(other), []);
   assert.deepEqual(fs.readdirSync(config), []);
+});
+
+test('companion install reports CC Switch ownership without touching the loose skill', ({ home, run }) => {
+  const config = path.join(home, '.gemini/config');
+  const loose = path.join(config, 'skills/dw-writing/SKILL.md');
+  write(loose, 'local edits\r\n');
+  const original = fs.statSync(loose, { bigint: true });
+  fs.mkdirSync(path.join(home, '.cc-switch/skills/dw-writing'), { recursive: true });
+  const plan = run(installer, ['--json', '--skills-mode', 'companion', '--execute']);
+  assert.equal(plan.ccSwitchDetected, true);
+  assert.deepEqual(plan.ccSwitchManagedSkills, ['dw-writing']);
+  assert(!Object.hasOwn(plan, 'allowCcSwitchDrift'));
+  assert(!Object.hasOwn(plan, 'overriddenCcSwitchSkills'));
+  assert(fs.existsSync(path.join(plan.target, 'hooks/session-start.js')));
+  assert.equal(fs.readFileSync(loose, 'utf8'), 'local edits\r\n');
+  assert.equal(fs.statSync(loose, { bigint: true }).ino, original.ino);
+  assert(!fs.existsSync(path.join(config, 'skills-archive')));
+});
+
+const skillOperations = [
+  ['companion', '--sync-companion-skills'],
+  ['bundled', '--dedupe-loose-skills'],
+];
+
+test('CC Switch entries block sync and dedupe before preview or installation changes any files', ({ home }) => {
+  const install = require('../skills/dw-tooling/scripts/install-antigravity-plugin');
+  for (const kind of ['directory', 'file', 'link', 'dangling']) {
+    const profile = path.join(home, kind);
+    const env = { HOME: profile, USERPROFILE: profile };
+    const entry = path.join(profile, '.cc-switch/skills/dw-writing');
+    const config = path.join(profile, '.gemini/config');
+    fs.mkdirSync(path.dirname(entry), { recursive: true });
+    if (kind === 'directory') fs.mkdirSync(entry);
+    else if (kind === 'file') write(entry, 'managed');
+    else {
+      const source = path.join(profile, 'source');
+      fs.mkdirSync(source);
+      link(source, entry);
+      if (kind === 'dangling') fs.rmdirSync(source);
+    }
+    write(path.join(config, 'plugins/development-workflow/plugin.json'), '{"name":"development-workflow"}');
+    write(path.join(config, 'skills/dw-writing/SKILL.md'), 'local edits');
+    const before = install.snapshot(config);
+    for (const [mode, flag] of skillOperations) {
+      for (const action of ['--dry-run', '--execute']) {
+        const options = install.parse(['--skills-mode', mode, flag, action], env);
+        assert.throws(() => install.run(options, env), {
+          message: 'Refusing ' + flag + ' because cc-switch manages: dw-writing. '
+            + 'Run --skills-mode companion without --sync-companion-skills to update hooks/rules only '
+            + 'and update skills in CC Switch, or pass --allow-cc-switch-drift to override.',
+        }, kind + ' ' + flag + ' ' + action);
+        assert.deepEqual(install.snapshot(config), before);
+        assert(!fs.existsSync(path.join(config, 'skills-archive')));
+      }
+    }
+  }
+});
+
+for (const [mode, flag] of skillOperations) {
+  test('explicit CC Switch override archives the outgoing skill for ' + flag, ({ home, run }) => {
+    const loose = path.join(home, '.gemini/config/skills/dw-writing');
+    const entry = path.join(home, '.cc-switch/skills/dw-writing/SKILL.md');
+    write(entry, 'managed');
+    const original = 'edited ' + mode + '\r\n';
+    write(path.join(loose, 'SKILL.md'), original);
+    const plan = run(installer, ['--json', '--skills-mode', mode, flag, '--allow-cc-switch-drift', '--execute']);
+    assert.equal(plan.allowCcSwitchDrift, true);
+    assert.deepEqual(plan.overriddenCcSwitchSkills, ['dw-writing']);
+    assert.equal(fs.readFileSync(path.join(plan.archive, 'dw-writing/SKILL.md'), 'utf8'), original);
+    const record = read(path.join(plan.archive, 'manifest.json')).skills.find(item => item.name === 'dw-writing');
+    assert.equal(record.files.find(file => file.path === 'SKILL.md').sha256, sha(original));
+    assert.equal(fs.readFileSync(entry, 'utf8'), 'managed');
+    if (mode === 'companion') {
+      assert.deepEqual(fs.readFileSync(path.join(loose, 'SKILL.md')), fs.readFileSync(path.join(plugin, 'skills/dw-writing/SKILL.md')));
+    } else {
+      assert(!fs.existsSync(loose));
+    }
+  });
+}
+
+test('Antigravity drift guidance separates CC Switch and standalone skills', ({ home }) => {
+  const { buildSessionContext } = require('../hooks/session-start');
+  const loose = path.join(home, '.gemini/config/skills');
+  const drift = () => buildSessionContext({ host: 'antigravity', home, pluginRoot: plugin })
+    .context.split('\n').find(line => line.startsWith('Companion skills drift'));
+  const suffix = ' --source-root <bundled-plugin-root> --target ' + (/[$`"%!]/.test(plugin) ? '.' : '"' + plugin + '"');
+  const sync = ' — run node ' + installer + ' --skills-mode companion --sync-companion-skills --execute' + suffix;
+  const managed = 'Companion skills drift (cc-switch managed): dw-writing — update skills in CC Switch after git push; '
+    + 'refresh hooks/rules only with node ' + installer + ' --skills-mode companion --execute' + suffix;
+  write(path.join(loose, 'dw-writing/SKILL.md'), 'custom');
+  assert.equal(drift(), 'Companion skills drift: dw-writing' + sync);
+  const entry = path.join(home, '.cc-switch/skills/dw-writing');
+  fs.mkdirSync(path.dirname(entry), { recursive: true });
+  link(loose, entry);
+  assert.equal(drift(), managed);
+  write(path.join(loose, 'dw-tooling/SKILL.md'), 'custom');
+  const mixed = drift();
+  assert(mixed.startsWith(managed + '; standalone drift: dw-tooling'));
+  assert(mixed.includes('update these manually'));
+  assert(mixed.endsWith(sync));
+});
+
+test('a non-directory skills root does not reserve any IDs or record a needless override', ({ home, run }) => {
+  write(path.join(home, '.cc-switch/skills'), 'file');
+  const plan = run(installer, ['--json', '--skills-mode', 'companion', '--sync-companion-skills', '--allow-cc-switch-drift']);
+  assert.equal(plan.ccSwitchDetected, false);
+  assert.deepEqual(plan.ccSwitchManagedSkills, []);
+  assert(!Object.hasOwn(plan, 'allowCcSwitchDrift'));
+  assert(!Object.hasOwn(plan, 'overriddenCcSwitchSkills'));
+});
+
+test('inaccessible CC Switch skill entries are treated as managed', ({ home }) => {
+  const install = require('../skills/dw-tooling/scripts/install-antigravity-plugin');
+  const { buildSessionContext } = require('../hooks/session-start');
+  const env = { HOME: home, USERPROFILE: home };
+  const entry = path.join(home, '.cc-switch/skills/dw-writing');
+  write(path.join(home, '.gemini/config/skills/dw-writing/SKILL.md'), 'custom');
+  const lstat = fs.lstatSync;
+  try {
+    fs.lstatSync = (file, ...args) => {
+      if (file === entry) throw Object.assign(new Error('access denied'), { code: 'EACCES' });
+      return lstat(file, ...args);
+    };
+    const options = install.parse(['--skills-mode', 'companion', '--sync-companion-skills'], env);
+    assert.throws(() => install.run(options, env), /Refusing --sync-companion-skills because cc-switch manages: dw-writing/);
+    const { context } = buildSessionContext({ host: 'antigravity', home, pluginRoot: plugin });
+    assert(context.includes('Companion skills drift (cc-switch managed): dw-writing'));
+    assert(!context.includes('--sync-companion-skills'));
+  } finally { fs.lstatSync = lstat; }
 });
 
 test('companion preview, archive verification, synchronized skills, installed hook and drift messages', ({ home, run, hook, native }) => {
