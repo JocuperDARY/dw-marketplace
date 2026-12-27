@@ -176,6 +176,16 @@ function isCcSwitchManaged(skillsDir, id) {
   }
 }
 
+function canonicalSkillIds() {
+  // The router CLI invokes the lazy session hook before assigning module.exports.
+  // Its package declarations carry the same skill IDs even in companion mode.
+  if (require.main?.filename === require.resolve('./skill-router.js') && !require.main.loaded) {
+    return require('../package.json').files.filter(file => /^skills\/[a-z0-9-]+\/?$/.test(file))
+      .map(file => path.basename(file));
+  }
+  return require('./skill-router.js').SKILL_IDS;
+}
+
 function companionDrift(pluginRoot, home) {
   const manifest = path.join(pluginRoot, 'hooks/skill-hashes.json');
   let hashes;
@@ -185,8 +195,9 @@ function companionDrift(pluginRoot, home) {
   } catch { return ''; }
   const companion = !fs.existsSync(path.join(pluginRoot, 'skills'));
   const drift = [];
-  for (const [id, digest] of Object.entries(hashes || {})) {
-    if (!/^[a-z0-9-]+$/.test(id)) continue;
+  const manifestIds = Object.keys(hashes || {}).filter(id => /^[a-z0-9-]+$/.test(id));
+  for (const id of manifestIds) {
+    const digest = hashes[id];
     const file = path.join(home, '.gemini/config/skills', id, 'SKILL.md');
     try {
       assertNoLinkedAncestors(path.parse(file).root, file);
@@ -204,21 +215,25 @@ function companionDrift(pluginRoot, home) {
     : 'skills/dw-tooling/scripts/install-antigravity-plugin.js';
   const custom = path.relative(path.join(home, '.gemini/config/plugins/development-workflow'), pluginRoot);
   const ccSwitchSkills = path.join(home, '.cc-switch', 'skills');
-  const ccManaged = [], standalone = [];
-  for (const id of drift) {
-    if (isCcSwitchManaged(ccSwitchSkills, id)) ccManaged.push(id);
-    else standalone.push(id);
-  }
+  const knownIds = new Set([...canonicalSkillIds(), ...manifestIds]);
+  const managedIds = new Set([...knownIds].filter(id => isCcSwitchManaged(ccSwitchSkills, id)));
+  const hasAnyCcManaged = managedIds.size > 0;
   const suffix = ' --source-root <bundled-plugin-root>'
     + (custom ? ' --target ' + (/[$`"%!]/.test(pluginRoot) ? '.' : '"' + pluginRoot + '"') : '');
-  const sync = ' — run node ' + installer + ' --skills-mode companion --sync-companion-skills --execute' + suffix;
-  if (!ccManaged.length) return 'Companion skills drift: ' + drift.join(', ') + sync;
+  if (!hasAnyCcManaged) {
+    return 'Companion skills drift: ' + drift.join(', ') + ' — run node ' + installer
+      + ' --skills-mode companion --sync-companion-skills --execute' + suffix;
+  }
+  const ccManaged = drift.filter(id => managedIds.has(id));
+  const standalone = drift.filter(id => !managedIds.has(id));
+  const refresh = '; refresh hooks/rules only with node ' + installer + ' --skills-mode companion --execute' + suffix;
+  const manual = ' — update standalone skills manually while CC Switch manages DW skills';
+  if (!ccManaged.length) {
+    return 'Companion skills drift (standalone in cc-switch workspace): ' + standalone.join(', ') + manual + refresh;
+  }
   const managed = 'Companion skills drift (cc-switch managed): ' + ccManaged.join(', ')
-    + ' — update skills in CC Switch after git push; refresh hooks/rules only with node ' + installer
-    + ' --skills-mode companion --execute' + suffix;
-  if (!standalone.length) return managed;
-  return managed + '; standalone drift: ' + standalone.join(', ')
-    + ' — update these manually while CC Switch manages any skills. For fully standalone installs' + sync;
+    + ' — update skills in CC Switch after git push' + refresh;
+  return standalone.length ? managed + '; standalone drift: ' + standalone.join(', ') + manual : managed;
 }
 
 function buildSessionContext(options) {

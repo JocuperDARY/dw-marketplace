@@ -65,9 +65,12 @@ function sleepSync(ms) {
   }
 }
 
-function renameSyncWithRetry(from, to, { attempts = process.platform === 'win32' ? 10 : 1, baseDelayMs = 40 } = {}) {
+function renameSyncWithRetry(from, to, {
+  attempts = process.platform === 'win32' ? 10 : 1, baseDelayMs = 40, beforeRename,
+} = {}) {
   const maxAttempts = Math.max(1, Number(attempts) || 1);
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    beforeRename?.();
     try {
       fs.renameSync(from, to);
       return;
@@ -402,10 +405,26 @@ function captureSourceRows(sourceRoot, assets = BUNDLED_ASSETS) {
   return rows;
 }
 
-function inspectLooseCoexistence(looseDir, ccSwitchSkillsDir) {
+function findManagedCcSwitchSkills(ccSwitchSkillsDir) {
+  return SKILL_IDS.filter(id => isCcSwitchManaged(ccSwitchSkillsDir, id));
+}
+
+function assertCcSwitchAllowed(ccSwitchSkillsDir, actionFlag, allowOverride) {
+  const managed = findManagedCcSwitchSkills(ccSwitchSkillsDir);
+  if (managed.length > 0 && allowOverride !== true) {
+    throw new Error(`Refusing ${actionFlag} because cc-switch manages: ${managed.join(', ')}. `
+      + 'Run --skills-mode companion without --sync-companion-skills to update hooks/rules only '
+      + 'and update skills in CC Switch, or pass --allow-cc-switch-drift to override.');
+  }
+  return managed;
+}
+
+function inspectLooseCoexistence(looseDir, ccSwitchSkillsDir, actionFlag, allowOverride) {
   const present = [];
   const missing = [];
-  const ccSwitchManagedSkills = SKILL_IDS.filter(id => isCcSwitchManaged(ccSwitchSkillsDir, id));
+  const ccSwitchManagedSkills = actionFlag
+    ? assertCcSwitchAllowed(ccSwitchSkillsDir, actionFlag, allowOverride)
+    : findManagedCcSwitchSkills(ccSwitchSkillsDir);
   const ccSwitchDetected = ccSwitchManagedSkills.length > 0
     || (fs.existsSync(ccSwitchSkillsDir) && fs.lstatSync(ccSwitchSkillsDir).isDirectory());
   let looseReady = false;
@@ -435,7 +454,7 @@ function skillRowsFromBundle(bundleRows, skillId) {
     .map(row => ({ ...row, path: row.path.slice(prefix.length) }));
 }
 
-function dedupeLooseSkills({ skills, target, archive }) {
+function dedupeLooseSkills({ skills, target, archive, ccSwitchSkillsDir, allowOverride }) {
   const failedSkills = [];
   for (const { id, dir, rows, archive: needsArchive } of skills) {
     try {
@@ -464,6 +483,9 @@ function dedupeLooseSkills({ skills, target, archive }) {
         if (!same(snapshot(installedSkillDir), rows)) {
           throw new Error('Installed skill copy does not match loose skill');
         }
+      }
+      if (ccSwitchSkillsDir !== undefined) {
+        assertCcSwitchAllowed(ccSwitchSkillsDir, '--dedupe-loose-skills', allowOverride);
       }
       fs.rmSync(dir, { recursive: true });
     } catch (error) {
@@ -500,7 +522,9 @@ function compareCompanions(source, loose) {
 
 // Stage on the same volume. Only swap named directories, keeping the
 // originals available until the whole installation commits.
-function syncCompanions(changes, staging, archive, swaps) {
+function syncCompanions(changes, staging, archive, swaps, { ccSwitchSkillsDir, allowOverride }) {
+  // Check both sides of each swap, including retries. Rollback must still restore originals.
+  const beforeRename = () => assertCcSwitchAllowed(ccSwitchSkillsDir, '--sync-companion-skills', allowOverride);
   const next = path.join(staging, 'next');
   const previous = path.join(staging, 'previous');
   fs.mkdirSync(next);
@@ -525,7 +549,7 @@ function syncCompanions(changes, staging, archive, swaps) {
     const swap = { id, dir, desired, staged: path.join(next, id), old: path.join(previous, id) };
     swaps.push(swap);
     if (rows !== null) {
-      renameSyncWithRetry(dir, swap.old);
+      renameSyncWithRetry(dir, swap.old, { beforeRename });
       swap.moved = true;
       // Defer the raw byte check until just before cleanup, after all swaps and manifest writes.
       swap.originalIntact = () => {
@@ -537,7 +561,7 @@ function syncCompanions(changes, staging, archive, swaps) {
         copyVerified(path.join(archive, id), swap.old, rows);
       };
     }
-    renameSyncWithRetry(swap.staged, dir);
+    renameSyncWithRetry(swap.staged, dir, { beforeRename });
     swap.installed = true;
   }
 }
@@ -581,7 +605,11 @@ function restoreCompanion(swap, rolledBack, quarantine, rollbackErrors, quaranti
 }
 
 function run({ target: rawTarget, workspace: rawWorkspace, dryRun, dedupe,
-  skillsMode = 'bundled', syncCompanionSkills = false, allowCcSwitchDrift = false, sourceRoot }, env = process.env) {
+  skillsMode = 'bundled', syncCompanionSkills = false, allowCcSwitchDrift, sourceRoot }, env = process.env) {
+  if (allowCcSwitchDrift !== undefined && typeof allowCcSwitchDrift !== 'boolean') {
+    throw new Error('Invalid allowCcSwitchDrift (expected boolean)');
+  }
+  const allowOverride = allowCcSwitchDrift === true;
   if (!SKILLS_MODES.has(skillsMode)) {
     throw new Error('Invalid --skills-mode (expected bundled or companion)');
   }
@@ -606,7 +634,7 @@ function run({ target: rawTarget, workspace: rawWorkspace, dryRun, dedupe,
   const config = path.join(geminiRoot, 'config');
   const pluginsRoot = path.join(config, 'plugins');
   const loose = path.join(config, 'skills');
-  const ccSwitchSkills = path.join(home, '.cc-switch', 'skills');
+  const ccSwitchSkillsDir = path.join(home, '.cc-switch', 'skills');
   const skillsArchive = path.join(config, 'skills-archive');
   // Place previous-install backup adjacent to target's parent so it always
   // stays on the same filesystem volume (no EXDEV) and outside active plugins/.
@@ -630,14 +658,8 @@ function run({ target: rawTarget, workspace: rawWorkspace, dryRun, dedupe,
   if (syncCompanionSkills && (overlaps(source, loose) || overlaps(source, skillsArchive)
     || (rawWorkspace && isWithin(loose, rawWorkspace)))) throw new Error('Unsafe companion skill overlap');
 
-  const coexistence = inspectLooseCoexistence(loose, ccSwitchSkills);
-  const changesManagedSkills = (syncCompanionSkills || dedupe) && coexistence.ccSwitchManagedSkills.length > 0;
-  if (changesManagedSkills && !allowCcSwitchDrift) {
-    const flag = syncCompanionSkills ? '--sync-companion-skills' : '--dedupe-loose-skills';
-    throw new Error(`Refusing ${flag} because cc-switch manages: ${coexistence.ccSwitchManagedSkills.join(', ')}. `
-      + 'Run --skills-mode companion without --sync-companion-skills to update hooks/rules only '
-      + 'and update skills in CC Switch, or pass --allow-cc-switch-drift to override.');
-  }
+  const actionFlag = syncCompanionSkills ? '--sync-companion-skills' : dedupe ? '--dedupe-loose-skills' : null;
+  const coexistence = inspectLooseCoexistence(loose, ccSwitchSkillsDir, actionFlag, allowOverride);
 
   const update = workspaceUpdate(rawWorkspace, target, home);
   const candidates = dedupe ? SKILL_IDS.map(id => path.join(loose, id)) : [];
@@ -689,10 +711,6 @@ function run({ target: rawTarget, workspace: rawWorkspace, dryRun, dedupe,
     replace: existing,
     ccSwitchDetected: coexistence.ccSwitchDetected,
     ccSwitchManagedSkills: coexistence.ccSwitchManagedSkills,
-    ...(changesManagedSkills && allowCcSwitchDrift ? {
-      allowCcSwitchDrift: true,
-      overriddenCcSwitchSkills: coexistence.ccSwitchManagedSkills,
-    } : {}),
     coexistingLooseSkills: coexistence.present,
     ...(companion ? {
       missingLooseSkills: coexistence.missing,
@@ -701,6 +719,14 @@ function run({ target: rawTarget, workspace: rawWorkspace, dryRun, dedupe,
     } : {}),
     dedupe: previewSkills.map(({ id, archive }) => ({ id, archive })),
   };
+  if (actionFlag && allowOverride) {
+    const affectedIds = new Set((syncCompanionSkills ? changes : previewSkills).map(item => item.id));
+    const overridden = coexistence.ccSwitchManagedSkills.filter(id => affectedIds.has(id));
+    if (overridden.length) {
+      plan.allowCcSwitchDrift = true;
+      plan.overriddenCcSwitchSkills = overridden;
+    }
+  }
   if (skillsMode === 'bundled' && !dedupe && coexistence.present.length > 0) {
     plan.coexistenceHint = 'DW skills already exist under ~/.gemini/config/skills/; use --skills-mode companion to coexist with cc-switch without duplicating skills.';
   }
@@ -743,6 +769,7 @@ function run({ target: rawTarget, workspace: rawWorkspace, dryRun, dedupe,
   const rollbackErrors = [], cleanupErrors = [], quarantined = [];
   let rollbackComplete = true;
 
+  if (actionFlag) assertCcSwitchAllowed(ccSwitchSkillsDir, actionFlag, allowOverride);
   try {
     ensureDir(targetParent);
     ensureDir(pluginsArchive, 0o700);
@@ -826,7 +853,7 @@ function run({ target: rawTarget, workspace: rawWorkspace, dryRun, dedupe,
       if (changes.length) {
         ensureDir(loose);
         companionStage = fs.mkdtempSync(path.join(config, '.dw-sync-'));
-        syncCompanions(changes, companionStage, plan.archive, swaps);
+        syncCompanions(changes, companionStage, plan.archive, swaps, { ccSwitchSkillsDir, allowOverride });
       }
       const remaining = compareCompanions(source, loose).filter(item => item.changed);
       if (remaining.length) throw new Error('Companion verification failed: ' + remaining.map(item => item.id).join(', '));
@@ -846,7 +873,9 @@ function run({ target: rawTarget, workspace: rawWorkspace, dryRun, dedupe,
     committed = true;
     if (moved || backedUpInPlace) plan.previous = old;
 
-    const { dedupeComplete, failedSkills } = dedupeLooseSkills({ skills, target, archive: plan.archive || null });
+    const { dedupeComplete, failedSkills } = dedupeLooseSkills({
+      skills, target, archive: plan.archive || null, ccSwitchSkillsDir, allowOverride,
+    });
     plan.dedupeComplete = dedupeComplete;
     if (!dedupeComplete) {
       const err = new Error('Loose skill dedupe partially failed');
