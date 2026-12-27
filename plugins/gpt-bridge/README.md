@@ -1,6 +1,11 @@
-# gpt-bridge (`5.2.0`)
+# gpt-bridge (`5.2.1`)
 
 Use persistent GPT subagents from any compatible stdio MCP client. Codex `app-server` maintains the threads. The bridge manages task keys, branch isolation, account changes and checkpoint recovery.
+
+## What `5.2.1` adds
+
+- The [worker guide](./skills/gpt-swarm-worker/SKILL.md) explains how to check Windows worktree permissions and pin the model and effort through retries and checkpoint recovery.
+- The Node.js example distinguishes zero counts from missing data and verifies each close receipt. The [lifecycle guide](./skills/gpt-swarm-worker/SKILL.md#three-layer-lifecycle-and-completion-gate) covers standby reuse, four conditions for retiring extra seats and two single-seat exceptions.
 
 ## What `5.2.0` adds
 
@@ -39,7 +44,7 @@ Without MCP, see the [GptAgentManager ESM example](./skills/gpt-swarm-worker/SKI
 - **Cold-Start Model Catalog Single-Flight Retry**:
   - Added per-`(client, generation, catalogEpoch)` single-flight coalescing with cancellable short backoff (`modelListRetryDelaysMs`, default `[80, 160]` ms, dense integer bounds `0..60000`, max length `10`) for cold empty `model/list` responses and transient errors (including `Temporary model service failure`), while sharing `catalogOutcome` with `gpt_doctor` to avoid duplicate fetches and avoiding thread orphaning when notifications arrive after thread RPCs.
 - **Four-Sibling `config.toml` Model Pinning, Effort & Fork Sandbox Synchronization (`#407`)**:
-  - Explicitly pins the known non-retired parent/thread model across `forkAgent`, `_resumeExistingThread`, and in-memory `followupAgent` restarts so `~/.codex/config.toml` retired defaults cannot silently take over, while preserving `passedModel: null` for cold raw `sourceThreadId`/`threadId` calls without local metadata and tracking `appliedTurnModel` via whitespace-safe server model extraction (without `|| resolved.model` masking) so `turn/start` repairs any retired or missing server default.
+  - Explicitly pins the known non-retired parent/thread model across `forkAgent`, `_resumeExistingThread`, and in-memory `followupAgent` restarts so retired defaults in `CODEX_HOME/config.toml` cannot silently take over, while preserving `passedModel: null` for cold raw `sourceThreadId`/`threadId` calls without local metadata and tracking `appliedTurnModel` via whitespace-safe server model extraction (without `|| resolved.model` masking) so `turn/start` repairs any retired or missing server default.
   - Preserved local `reasoningEffort` priority with safe fallback on implicit unsupported/malformed persisted efforts, enforced prototype-safe bidirectional least-privilege `mode` merging on omitted-mode `forkAgent` so read-only parents cannot be silently escalated, and updated `gpt-subagent`/`gpt-swarm-worker` skills and `app-server-tools.js` schemas accordingly.
   - Expanded offline regression coverage to `110` cases (`74` node runner tests: `36` legacy + `30` app-server + `44` in `test/live-auth-reload-511.test.js`) registered in `npm test` and `npm run test:app-server`.
 

@@ -2,6 +2,17 @@
 
 本文件完整保留 `DW Marketplace` 各插件的历史版本记录。当前版本概览、快速安装与验证说明见 [README.md](./README.md)。
 
+**development-workflow 6.3.2**（方法论总纲 [development-workflow](./plugins/development-workflow/skills/development-workflow/SKILL.md) v3.22）：
+
+- [协作指南](./plugins/development-workflow/skills/dw-collaboration/references/ordinary-collaboration.md#句柄工作树与协作席位的三层生命周期分离)区分三层生命周期。每轮结束时关闭外部会话句柄并核实写锁释放，跨波次唤醒原待命席位并复用干净工作树，全计划完成后再考虑回收扩展席位。
+- 常规回收须同时满足四项条件。动态计划与待办全部完成，预期产出与集成回归通过验证，句柄关闭、提交落地且交接同步，核心席位继续待命。执行中仅允许两项单席位例外，分别适用于连续两次同类失败后仍不可恢复的席位，以及未用继承视图和临时副本的一次性探针分支席位。
+- [收尾指南](./plugins/development-workflow/skills/dw-wrapup/SKILL.md#自有资源清理)明确阶段结束时保留待命席位。回收工作区或删除分支仍须核实独有改动和逐条操作授权。
+
+**gpt-bridge 5.2.1**：
+
+- [工作者指南](./plugins/gpt-bridge/skills/gpt-swarm-worker/SKILL.md)补充 Windows 工作树可写性检查，以及启动、分叉、重试和断点续接时显式指定 `model` 与 `reasoningEffort` 的方法。
+- Node.js 示例从结构化结果读取命令与文件变更次数，区分 `0` 与未知值。逐轮核实关闭回执并保留 `taskKey`，跨波次复用待命席位。指南列出回收扩展席位的四项条件与两项单席位例外。
+
 **development-workflow 6.3.1**（方法论总纲 [development-workflow](./plugins/development-workflow/skills/development-workflow/SKILL.md) v3.22）：
 
 - 精简根仓 [README.md](./README.md) 首页篇幅，移除过时的 `gpt-bridge 3.0.0` 旧版参数段落，并将全部历史发版记录无损迁移至根仓 [CHANGELOG.md](./CHANGELOG.md)。

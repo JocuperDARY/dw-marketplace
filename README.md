@@ -6,14 +6,14 @@
 
 | 插件 | 版本 | 说明 |
 |------|------|------|
-| [development-workflow](./plugins/development-workflow/) | 6.3.1 | 按任务风险分级执行诊断、规划、实现、验证、协作与交付检查，适配各受支持宿主客户端，含 16个 Skill（1个总纲 + 15个子 Skill）、5 个 hook 事件与 8 组规则 |
-| [gpt-bridge](./plugins/gpt-bridge/) | 5.2.0 | 面向多种 MCP 客户端的持续 GPT 子智能体桥接，支持工作区发现、独立写域、后台切号、配额断点续接、`taskKey` 与 `thread/fork` 分叉 |
+| [development-workflow](./plugins/development-workflow/) | 6.3.2 | 按任务风险分级执行诊断、规划、实现、验证、协作与交付检查，适配各受支持宿主客户端，含 16个 Skill（1个总纲 + 15个子 Skill）、5 个 hook 事件与 8 组规则 |
+| [gpt-bridge](./plugins/gpt-bridge/) | 5.2.1 | 面向多种 MCP 客户端的持续 GPT 子智能体桥接，支持工作区发现、独立写域、后台切号、配额断点续接、`taskKey` 与 `thread/fork` 分叉 |
 | [deepseek-harness-bridge](./plugins/deepseek-harness-bridge/) | 5.0.0 | Codex MCP 插件：通过官方 SDK 管理持续 DeepSeek Flash 工作者，支持持久约束、运行中通信与并行等待 |
 
 ## 当前版本与更新日志
 
-- **development-workflow 6.3.1**（方法论总纲 [development-workflow](./plugins/development-workflow/skills/development-workflow/SKILL.md) v3.22）：精简根仓 [README.md](./README.md) 首页篇幅，移除旧版 `gpt-bridge 3.0.0` 参数说明并将全部历史发版记录无损迁移至 [CHANGELOG.md](./CHANGELOG.md)，同步在 `hooks.test.js` 增加首页体积上限与 `--strict-warn` 回归校验；在 `6.3.0` 新增 `check:delivery` 交付检查、`PreToolUse`/`PostToolUse`/`Stop` 钩子与伴生安装差异同步的基础上持续维护。
-- **gpt-bridge 5.2.0**：新增八种客户端配置输出、MCP 工作区 `roots/list` 发现与续接/分叉工作区继承，加强路径与摘要脱敏并限制模型分页与历史长度，详见 [plugins/gpt-bridge/README.md](./plugins/gpt-bridge/README.md)。
+- **development-workflow 6.3.2**（方法论总纲 [development-workflow](./plugins/development-workflow/skills/development-workflow/SKILL.md) v3.22）：[协作指南](./plugins/development-workflow/skills/dw-collaboration/references/ordinary-collaboration.md#句柄工作树与协作席位的三层生命周期分离)区分逐轮关闭句柄、跨波次复用待命席位与干净工作树、全计划完成后回收扩展席位。回收前须同时核实四项条件，执行中仅允许两项单席位例外。
+- **gpt-bridge 5.2.1**：[工作者指南](./plugins/gpt-bridge/skills/gpt-swarm-worker/SKILL.md)补充工作树写权限检查、模型与推理强度的显式指定，以及句柄关闭、席位复用和回收条件。Node.js 示例区分零次操作与计数未知，并核验关闭回执。
 - **deepseek-harness-bridge 5.0.0**：通过官方 Harness SDK 管理持续 DeepSeek Flash 工作者，延续 protocol 4 持久约束、运行中通信与并行等待并切换至 `MITNC-1.0` 协议，详见 [plugins/deepseek-harness-bridge/README.md](./plugins/deepseek-harness-bridge/README.md)。
 
 完整历史发版记录见 [CHANGELOG.md](./CHANGELOG.md)，方法论演进记录见 [plugins/development-workflow/skills/development-workflow/references/changelog.md](./plugins/development-workflow/skills/development-workflow/references/changelog.md)。

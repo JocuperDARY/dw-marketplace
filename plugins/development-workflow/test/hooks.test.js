@@ -2383,6 +2383,77 @@ test('v3.22 capability-verified autonomous write execution and host-neutral brid
   });
 });
 
+test('three lifecycle layers separate turn cleanup, standby reuse and four-condition retirement', () => {
+  const read = file => fs.readFileSync(path.join(pluginRoot, 'skills', file), 'utf8').replace(/\r\n/g, '\n');
+  const ordinary = read('dw-collaboration/references/ordinary-collaboration.md');
+  const integration = selectBlock(ordinary, /^## 集成与结束$/, /^## /, 'integration', { allowEOF: true });
+  const lifecycle = selectBlock(integration, /^### 句柄、工作树与协作席位的三层生命周期分离$/,
+    /^#{1,3} /, 'lifecycle', { allowEOF: true, requireBodyAfterStart: true });
+  const messages = selectUniqueLine(ordinary, /^## 消息和等待$/, 'messages');
+  assert(ordinary.indexOf(messages) < ordinary.indexOf(integration) && ordinary.endsWith(lifecycle));
+  const turn = selectUniqueLine(lifecycle, /^\*\*第一层/, 'handle release');
+  const reuse = selectUniqueLine(lifecycle, /^\*\*第二层/, 'standby reuse');
+  const retirement = selectUniqueLine(lifecycle, /^\*\*第三层/, 'retirement');
+  assert.match(turn, /每轮.*波次.*关闭.*taskKey.*closed: true.*失败.*未知.*暂停复用.*不终止/);
+  assert.match(reuse, /局部进展.*waiting.*写锁.*干净.*HEAD.*冲突.*唤醒/);
+  assert.match(lifecycle, /TempLease1.*git clone --no-hardlinks.*采证.*关闭.*仅删除.*绝不合入/);
+  assert.match(retirement, /队列.*为空.*同时核实四项条件/);
+  const conditions = lifecycle.split('\n').filter(line => /^\d+\. /.test(line));
+  assert.strictEqual(conditions.length, 4);
+  assert.match(conditions[0], /DwTodoPlan1.*新增.*拆分.*修复.*修订.*0.*待办.*0.*进行中.*0.*HOLD.*BLOCKED.*取消.*用户批准.*deferred/);
+  assert.match(conditions[1], /验收标准.*P0\/P1 = 0.*P2\/P3.*fixed \| accepted \| deferred \| follow-up.*CLEAR.*集成回归.*不能/);
+  assert.match(conditions[2], /句柄.*关闭.*提交.*落地.*独有改动.*交接.*同步/);
+  assert.match(conditions[3], /扩展.*落选.*独立复核.*waiting.*用户明确要求解散全队/);
+  assert.match(lifecycle, /仅允许两项单席位例外/);
+  const exceptions = lifecycle.split('\n').filter(line => /^- /.test(line));
+  assert.strictEqual(exceptions.length, 2);
+  assert.match(exceptions[0], /连续两次.*2-Strike.*不可恢复.*保留.*原因.*替换/);
+  assert.match(exceptions[1], /未采用.*继承视图.*临时副本.*探针分支.*未合入.*TempLease1.*采证.*关闭.*销毁.*绝不合入/);
+
+  const skill = read('dw-collaboration/SKILL.md');
+  const lines = skill.split('\n');
+  const digest = end => require('node:crypto').createHash('sha256').update(lines.slice(0, end).join('\n') + '\n').digest('hex');
+  assert.strictEqual(digest(51), '11a2d4c7e4c105ed16da836d2d5e931607be6b7320e52e9b8eb63e696c9f8522');
+  assert.strictEqual(digest(62), 'b258bfbfd7de219b49be4ba01fe8be10db4eebd8d2ae636f5f2b23a1312ce9d1');
+  assert.match(lines[62], /^- .*handle closure.*seat.*worktree reuse.*four-condition retirement/);
+  assert(Buffer.byteLength(lines[62] + '\n') <= 88);
+  assert.strictEqual(lines[63], '');
+  assert(Buffer.byteLength(skill) <= 17200 && Buffer.byteLength(skill.replace(/\n/g, '\r\n')) < 17350);
+  const wrapup = read('dw-wrapup/SKILL.md');
+  assert(Buffer.byteLength(wrapup.replace(/\n/g, '\r\n')) < 18000 && wrapup.split('\n').length <= 200);
+  const cleanup = selectBlock(wrapup, /^## 自有资源清理$/, /^## /, 'owned resources');
+  const stages = selectUniqueLine(cleanup, /^- 阶段或波次收尾/, 'stage vs plan cleanup');
+  assert.match(stages, /逐轮关闭.*句柄.*写锁.*waiting.*动态计划.*待办.*预期产出.*句柄.*提交.*交接.*回收.*扩展.*核心.*waiting.*解散全队/);
+
+  const targets = [['lifecycle', lifecycle], ['collaboration reminder', lines[62]], ['stage cleanup', stages]];
+  if (isRepositoryCheckout) {
+    const releases = readRepoReleaseHistory().split(/(?=^\*\*[^\s*]+ \d+\.\d+\.\d+\b)/m)
+      .filter(block => block.startsWith('**development-workflow '));
+    const note = releases.find(block => block.includes('ordinary-collaboration.md#句柄工作树与协作席位的三层生命周期分离'));
+    assert.ok(note, 'missing lifecycle release note');
+    assert.match(note, /三层生命周期.*句柄.*待命.*工作树.*回收/);
+    assert.match(note, /四项条件.*动态计划.*集成回归.*交接.*核心.*两项单席位例外/);
+    const readme = fs.readFileSync(path.join(repoRoot, 'README.md'), 'utf8');
+    const current = selectBlock(readme, /^- \*\*development-workflow \d+\.\d+\.\d+\*\*/, /^- \*\*|^## /, 'current release');
+    const header = '**development-workflow ' + require('../package.json').version + '**';
+    assert(releases[0].startsWith(header));
+    assert(current.startsWith('- ' + header));
+    if (note.startsWith(header)) {
+      assert.match(current, /句柄.*待命.*四项条件.*两项.*例外/);
+    }
+    targets.push(['README summary', current], ['CHANGELOG lifecycle release', note]);
+  } else {
+    skipTest('repository release notes are outside the published plugin');
+  }
+  assertStyleGuardsClean(targets, {
+    checkVendor: true, checkProprietary: true, checkLatex: true, checkPrivateTelemetry: true,
+    checkBannedJargon: true, checkJargonAdjacent: true, checkGenericPrivateLeak: true,
+  });
+  for (const [label, text] of targets) {
+    assert.doesNotMatch(text, /——|不是[^。\n]*而是|台账|全绿|底座|拍板|单兵|swarm\s*\{|[a-z]+SandboxUsers/i, label);
+  }
+});
+
 test('hub organizes skills into four layers with bilingual policy and concise entrypoints', () => {
   const hub = fs.readFileSync(path.join(pluginRoot, 'skills', 'development-workflow', 'SKILL.md'), 'utf8');
   const reference = fs.readFileSync(path.join(pluginRoot, 'skills', 'dw-reference', 'SKILL.md'), 'utf8');
@@ -2597,6 +2668,7 @@ const retainedContractTests = new Set([
   'v3.20 anti-drift, blast-radius sweep, fidelity, and wrap-up gates stay vendor-neutral, de-correlated, and jargon-free',
   'v3.21 structural payload caps, hygiene checks, and release notes stay vendor-neutral and jargon-free',
   'v3.22 capability-verified autonomous write execution and host-neutral bridge guidance stay vendor-neutral and jargon-free',
+  'three lifecycle layers separate turn cleanup, standby reuse and four-condition retirement',
   'hub organizes skills into four layers with bilingual policy and concise entrypoints',
   'check-updates defaults to remote checking and has explicit local-only opt-out',
   'task-utils does not export an automatic git commit helper',

@@ -9,7 +9,7 @@
       "name": "development-workflow",
       "source": "./plugins/development-workflow",
       "description": "全流程开发准则：风险分级的诊断、规划、实现、验证与收尾。共16个 Skill（1个总纲 + 15个子 Skill），并含 hooks、rules 及环境健康检查。",
-      "version": "6.3.1",
+      "version": "6.3.2",
       "author": {
         "name": "JocuperDARY"
       },
@@ -28,7 +28,7 @@
       "name": "gpt-bridge",
       "source": "./plugins/gpt-bridge",
       "description": "通过 Codex app-server 为多种 MCP 客户端提供持续 GPT 子智能体，支持工作区发现、并发等待、多轮续接、独立工作树与同步工具 gpt。",
-      "version": "5.2.0",
+      "version": "5.2.1",
       "author": {
         "name": "JocuperDARY"
       },

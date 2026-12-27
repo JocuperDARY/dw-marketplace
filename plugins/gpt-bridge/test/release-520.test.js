@@ -8,6 +8,7 @@ import childProcess, { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { PassThrough, Writable } from 'node:stream';
 import { pathToFileURL } from 'node:url';
+import { runInNewContext } from 'node:vm';
 import { autoCollectFiles, buildStdin, readFiles, resolveProjectFilePath as legacyFile, runCodex } from '../index.js';
 import { resolveProjectFilePath, resolveScopedPath, validateWorkspaceCwd } from '../src/path-policy.js';
 import { TaskStore } from '../src/task-store.js';
@@ -379,6 +380,110 @@ test('portable, compatibility and host manifests ship the right entry points', (
   const repoReadme = fs.readFileSync(path.resolve(root, '../../README.md'), 'utf8');
   assert.ok(repoReadme.includes('**gpt-bridge ' + pkg.version + '**：'));
   assert.ok(repoReadme.includes('[gpt-bridge](./plugins/gpt-bridge/) | ' + pkg.version + ' |'));
+});
+
+const workerSkill = () => fs.readFileSync(path.join(root, 'skills/gpt-swarm-worker/SKILL.md'), 'utf8').replace(/\r\n/g, '\n');
+
+test('worker guidance separates per-turn release, standby reuse and expansion retirement', () => {
+  const skill = workerSkill();
+  assert.match(skill, /^# GPT workers across hosts$/m);
+  const windowsRule = skill.split('\n').find(line => line.includes('%USERPROFILE%'));
+  assert.match(windowsRule, /Windows.*\(RX\).*share.*writab/i);
+  assert.match(windowsRule, /%USERPROFILE%.*%TEMP%.*mode: "rw".*git clone --no-hardlinks/i);
+  assert.match(skill, /`model` and `reasoningEffort`.*spawn, fork, retry.*continuation.*config\.toml/);
+  assert.match(skill, /ephemeral: false.*omit unchanged `developerInstructions`/i);
+  assert.match(skill, /gpt_followup\(\{ taskKey, cwd, mode, model, reasoningEffort \}\).*without.*`prompt`/);
+  const step = skill.match(/^4\. \*\*Collect results.*(?:\n   .*)*/m)?.[0];
+  assert.ok(step);
+  assert.match(step, /structured.*commands.*fileChanges.*commandCount.*fileChangeCount.*0.*null/);
+  const gate = skill.split('## Three-layer lifecycle and completion gate\n')[1]?.split('\n## ')[0];
+  assert.ok(gate);
+  assert.match(gate, /Layer A.*closeAgent\(\{ agentId, forgetTask: false \}\).*closed: true.*WORKSPACE_BUSY.*taskKey/);
+  assert.match(gate, /Layer B.*waiting.*lock.*clean.*fast-forward.*rebase.*conflict/i);
+  assert.match(gate, /inherit.*%TEMP%.*TempLease1.*evidence.*closed: true.*never merge/i);
+  assert.match(gate, /Layer C.*four conditions.*expansion/i);
+  const conditions = gate.split('\n').filter(line => /^\d+\. /.test(line));
+  assert.equal(conditions.length, 4);
+  assert.match(conditions[0], /dynamic plans.*TODOs.*mid-run.*HOLD.*BLOCKED.*deferred/i);
+  assert.match(conditions[1], /outcomes.*P0\/P1 = 0.*P2\/P3.*fixed \| accepted \| deferred \| follow-up.*CLEAR.*integration regression/);
+  assert.match(conditions[2], /handles.*closed.*commits.*landed.*unique.*handoff/i);
+  assert.match(conditions[3], /core.*waiting.*user.*teardown/i);
+  assert.match(gate, /only two single-seat exceptions/i);
+  const exceptions = gate.split('\n').filter(line => /^- /.test(line));
+  assert.equal(exceptions.length, 2);
+  assert.match(exceptions[0], /2-Strike.*two consecutive failures.*unrecoverable.*preserve.*replace/i);
+  assert.match(exceptions[1], /unmerged.*TempLease1.*probe branch.*without.*inherit.*%TEMP%.*evidence.*closed: true.*never merge/i);
+});
+
+test('documented Node worker counts retained events once and requires a confirmed close', async t => {
+  const direct = workerSkill().split('## Direct Node.js use without MCP\n')[1];
+  assert.ok(direct);
+  const code = direct.match(/^```js\n([\s\S]+?)\n```$/m)?.[1];
+  assert.ok(code);
+  assert.match(code, /export async function runWorker\([\s\S]*new GptAgentManager/);
+  // Replace only the module boundary. Run the published function against an offline manager.
+  const source = code.replace("import { GptAgentManager } from './src/agent-manager.js';", '')
+    .replace('export async function runWorker', 'async function runWorker');
+  const example = manager => runInNewContext(source + '\n({ countOf, runWorker })', {
+    GptAgentManager: function () { return manager; }, process: { env: {} },
+  }, { timeout: 1000 });
+  const { manager, agent, notify, item } = notificationFixture(t);
+  const { countOf, runWorker } = example(manager);
+  assert.equal(countOf([], undefined), 0);
+  assert.equal(countOf(undefined, 0), 0);
+  for (const missing of [undefined, null, NaN, Infinity, '0', false]) {
+    assert.equal(countOf(undefined, missing), null);
+  }
+  assert.equal(countOf(['one'], 7), 1);
+  assert.equal(countOf(undefined, 7), 7);
+  assert.match(code, /finally \{[^}]*mgr\.closeAgent\(\{ agentId, forgetTask: false \}\)/);
+  assert.match(code, /closed\.ok && closed\.closed === true/);
+  const task = { cwd: agent.cwd, taskKey: 'example', prompt: 'offline', model: 'sample', reasoningEffort: 'max' };
+  const text = 'page'.repeat(5000);
+  manager.client.close = async () => {};
+  manager.doctor = async () => ({ ok: true, models: [{ id: task.model, supportedReasoningEfforts: ['max'] }] });
+  manager.spawnAgent = async options => {
+    assert.deepEqual({ ...options }, { ...task, mode: 'rw', ephemeral: false });
+    Object.assign(agent, options);
+    assert.equal(manager._persistTaskBinding(agent).saved, true);
+    item('agentMessage', { text });
+    item('commandExecution', { command: 'echo example', exitCode: 0 });
+    notify('turn/completed', { turn: { id: 'initial', status: 'completed' } });
+    return { ok: true, agentId: agent.agentId };
+  };
+  for (const key of ['cwd', 'taskKey', 'model', 'reasoningEffort', 'prompt']) {
+    await assert.rejects(runWorker({ ...task, [key]: undefined }), /required/i);
+  }
+  const close = t.mock.method(manager, 'closeAgent');
+  const pages = t.mock.method(manager, 'getResult');
+  const result = await runWorker(task);
+  assert.ok(pages.mock.callCount() > 1);
+  assert.equal(result.text, text);
+  assert.equal(result.commandCount, 1);
+  assert.equal(result.fileChangeCount, 0);
+  assert.equal(close.mock.callCount(), 1);
+  assert.equal(manager.taskStore.get(task.taskKey).threadId, agent.threadId);
+  const receipt = { ok: true, agentId: 'failed', state: 'closed', forgotTask: false };
+  for (const invalid of [{ state: undefined }, { state: 'running' }, { ok: false },
+    { agentId: 'other' }, { forgotTask: true }]) {
+    const failed = {
+      doctor: manager.doctor,
+      spawnAgent: async () => ({ ok: false, agentId: 'failed', error: 'Turn start failed' }),
+      closeAgent: async () => ({ ...receipt, ...invalid }),
+      shutdown: t.mock.fn(),
+    };
+    await assert.rejects(example(failed).runWorker(task), error =>
+      error.message === 'Closure unconfirmed' && error.cause?.message === 'Turn start failed');
+    assert.equal(failed.shutdown.mock.callCount(), 1);
+  }
+});
+
+test('worker skill and bridge README exclude personal paths, identifiers and private model policies', () => {
+  for (const doc of [workerSkill(), fs.readFileSync(path.join(root, 'README.md'), 'utf8')]) {
+    assert.doesNotMatch(doc, /[a-z]:[\\/]users[\\/]|\/(?:home|Users)\/[^/\s]+\/|~[\\/]\.|%USERPROFILE%[\\/]\./i);
+    assert.doesNotMatch(doc, /\b[\w.+-]+@[\w.-]+\.[a-z]{2,}\b|\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b/i);
+    assert.doesNotMatch(doc, /(?:model|provider)[ _-]*(?:ban|deny|block)[ _-]*list|(?:ban(?:ned)?|forbidden|excluded)[ _-]*(?:families|models?)|(?:quota|配额)[^\n%]{0,60}\d+%/i);
+  }
 });
 
 test('generator emits parseable client snippets, no server startup, invalid options fail', t => {
