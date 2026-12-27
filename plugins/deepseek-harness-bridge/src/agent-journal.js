@@ -3,7 +3,7 @@ import { mkdir, lstat, open, readFile, unlink } from 'node:fs/promises';
 import { lstatSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { atomicWrite } from './concurrent-store.js';
+import { atomicWrite, readLockOwner, regularOrRetiredLock, retryWindowsSharing, sameLockIdentity } from './concurrent-store.js';
 import { BridgeError, requireValue } from './errors.js';
 import { readPublished, readPublishedSync } from './publication-read.js';
 import { applyContextMessage, finishContextActivity, markContextIncluded, validateTaskContext } from './task-context.js';
@@ -16,20 +16,27 @@ async function directory(path, create = false) {
   if (create) await mkdir(path, { recursive: true, mode: 0o700 });
   const stat = await lstat(path); valid(stat.isDirectory() && !stat.isSymbolicLink());
 }
-async function json(path) {
-  const stat = await lstat(path); valid(stat.isFile() && !stat.isSymbolicLink());
-  try { return JSON.parse(await readFile(path, 'utf8')); }
+async function json(path, onStat) {
+  const stat = await lstat(path, onStat ? { bigint: true } : undefined);
+  valid(stat.isFile() && !stat.isSymbolicLink());
+  let value;
+  try { value = JSON.parse(await readFile(path, 'utf8')); }
   catch (error) { if (error instanceof SyntaxError) valid(false); throw error; }
+  onStat?.(stat);
+  return value;
 }
 
 /** A per-agent short transaction. Waiting, SDK execution and cleanup never hold this lock.
  * Commands/events are segmented files; head publication alone commits their visibility.
  * Context versions retain original authority separately from worker progress and results. */
 export class AgentJournal {
-  constructor(taskDirectory, agentId, { lockWaitMs = 5000, writer = atomicWrite } = {}) {
+  constructor(taskDirectory, agentId, { lockWaitMs = 5000, writer = atomicWrite,
+    lockIO: { openFile = open, lstatFile = lstat, unlinkFile = unlink, platform = process.platform,
+      now = Date.now, wait = delay } = {} } = {}) {
     valid(UUID.test(agentId));
     this.directory = join(taskDirectory, 'agent'); this.agentId = agentId;
     this.lockWaitMs = lockWaitMs; this.writer = writer;
+    this.lockIO = { openFile, lstatFile, unlinkFile, platform, now, wait };
   }
 
   async read() {
@@ -80,13 +87,23 @@ export class AgentJournal {
   async transaction(operation, { initialize = false } = {}) {
     await directory(this.directory);
     const lockPath = join(this.directory, 'transaction.lock'); const nonce = randomUUID();
-    const started = Date.now(); let handle;
+    const { openFile, lstatFile, platform, now, wait } = this.lockIO;
+    const started = now(); let handle; let transientRetries = 0;
     while (!handle) {
-      try { handle = await open(lockPath, 'wx', 0o600); }
+      try { handle = await openFile(lockPath, 'wx', 0o600); }
       catch (error) {
-        if (error.code !== 'EEXIST') throw error;
-        requireValue(Date.now() - started < this.lockWaitMs, 'STATE_LOCKED', 'The agent transaction lock is still owned; it was preserved.');
-        await delay(10);
+        const elapsed = now() - started;
+        if (error.code === 'EEXIST') {
+          requireValue(elapsed < this.lockWaitMs, 'STATE_LOCKED', 'The agent transaction lock is still owned; it was preserved.');
+        } else {
+          // Windows may still be retiring the previous owner's exclusive file.
+          if (platform !== 'win32' || !['EPERM', 'EACCES'].includes(error.code)
+            || transientRetries >= 8 || elapsed >= this.lockWaitMs
+            || !await regularOrRetiredLock(lockPath, lstatFile) || now() - started >= this.lockWaitMs) throw error;
+          transientRetries++;
+        }
+        await wait(Math.min(10, Math.max(1, this.lockWaitMs - (now() - started))));
+        if (error.code !== 'EEXIST' && now() - started >= this.lockWaitMs) throw error;
       }
     }
     try {
@@ -114,10 +131,17 @@ export class AgentJournal {
       await this.writer(join(this.directory, 'head.json'), JSON.stringify(tx.head));
       return result;
     } finally {
-      await handle.close();
-      const own = await json(lockPath);
-      requireValue(own.nonce === nonce, 'RECOVERY_REQUIRED', 'The agent lock owner changed; the foreign lock was preserved.');
-      await unlink(lockPath);
+      let identity;
+      try { identity = await handle.stat?.({ bigint: true }); }
+      finally { await handle.close(); }
+      const verifyOwner = async () => {
+        let current;
+        const own = await readLockOwner(() => json(lockPath, info => { current = info; }), this.lockIO);
+        requireValue(own.nonce === nonce && sameLockIdentity(identity, current),
+          'RECOVERY_REQUIRED', 'The agent lock owner changed; the foreign lock was preserved.');
+      };
+      await verifyOwner();
+      await retryWindowsSharing(() => this.lockIO.unlinkFile(lockPath), this.lockIO, verifyOwner);
     }
   }
 

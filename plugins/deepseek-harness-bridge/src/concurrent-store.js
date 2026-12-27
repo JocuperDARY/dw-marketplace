@@ -25,8 +25,16 @@ export function hashControlToken(token) {
   return createHash('sha256').update(token).digest('hex');
 }
 
-// Retry only the sharing-sensitive syscall. Revalidation failures are final.
-async function retryWindowsSharing(operation, { platform, wait, now }, revalidate) {
+export function sameLockIdentity(expected, current) {
+  const known = info => typeof info?.ino === 'bigint' && info.ino !== 0n && typeof info.dev === 'bigint';
+  return !known(expected) || !known(current) || (expected.dev === current.dev && expected.ino === current.ino);
+}
+
+// Cooperative peers create registry.lock with wx and lease.lock by exclusive immutable
+// link. Existing paths yield EEXIST. In the private dataDir (0o600 files), nonce and
+// dev/ino checks before unlink and after backoff guard the snapshot and retry windows
+// only up to the pathname-based fs.unlink(path) syscall. Revalidation failures are final.
+export async function retryWindowsSharing(operation, { platform, wait, now }, revalidate) {
   const deadline = now() + RENAME_RETRY_WINDOW_MS;
   for (let attempt = 0; ; attempt++) {
     try { return await operation(); }
@@ -44,11 +52,25 @@ async function retryWindowsSharing(operation, { platform, wait, now }, revalidat
   }
 }
 
-async function regularOrRetiredLock(path, lstatFile) {
+export async function regularOrRetiredLock(path, lstatFile) {
   try {
     const info = await lstatFile(path);
     return info.isFile() && !info.isSymbolicLink();
   } catch (error) { return missing(error); }
+}
+
+// An owned lock must remain present. A missing path ends verification immediately,
+// even on Windows where readPublished normally waits for pointer replacement.
+export async function readLockOwner(operation, lockIO) {
+  const result = await readPublished(async () => {
+    try { return { value: await operation() }; }
+    catch (error) {
+      if (!missing(error)) throw error;
+      return { error };
+    }
+  }, lockIO);
+  if (result.error) throw result.error;
+  return result.value;
 }
 
 /** Only mutable pointer rename retries; transactions, execution and immutable owners never replay. */
@@ -85,11 +107,14 @@ async function directory(path, create = false) {
   invalid(info.isDirectory() && !info.isSymbolicLink());
 }
 
-async function json(path) {
-  const info = await lstat(path);
+async function json(path, onStat) {
+  const info = await lstat(path, onStat ? { bigint: true } : undefined);
   invalid(info.isFile() && !info.isSymbolicLink());
-  try { return JSON.parse(await readFile(path, 'utf8')); }
+  let value;
+  try { value = JSON.parse(await readFile(path, 'utf8')); }
   catch (error) { if (error instanceof SyntaxError) invalid(false); throw error; }
+  onStat?.(info);
+  return value;
 }
 
 // Real paths normalize aliases; Windows comparisons must also fold case and separators.
@@ -333,10 +358,14 @@ export class ConcurrentStore {
       }
       return result.value;
     } finally {
-      await handle.close();
+      let identity;
+      try { identity = await handle.stat?.({ bigint: true }); }
+      finally { await handle.close(); }
       const verifyOwner = async () => {
-        const lock = await json(lockPath);
-        requireValue(lock.nonce === nonce && lock.ownerId === this.ownerId, 'RECOVERY_REQUIRED', 'Registry lock ownership changed; the foreign lock was preserved.');
+        let current;
+        const lock = await readLockOwner(() => json(lockPath, info => { current = info; }), this.lockIO);
+        requireValue(lock.nonce === nonce && lock.ownerId === this.ownerId && sameLockIdentity(identity, current),
+          'RECOVERY_REQUIRED', 'Registry lock ownership changed; the foreign lock was preserved.');
       };
       await verifyOwner();
       await retryWindowsSharing(() => this.lockIO.unlinkFile(lockPath), this.lockIO, verifyOwner);
@@ -427,11 +456,12 @@ export class ConcurrentStore {
     });
   }
 
-  async ownLease(registry, taskId) {
+  async ownLease(registry, taskId, onStat) {
     const local = this.owned.get(taskId); const entry = await this.authorized(registry, taskId);
     requireValue(local?.lease && entry.lease && entry.lease.nonce === local.lease.nonce
       && entry.lease.ownerId === this.ownerId, 'NOT_OWNER', 'This connection does not own the active task lease.');
-    const persisted = await json(join(this.taskDirectory(taskId), 'lease.lock'));
+    const leasePath = join(this.taskDirectory(taskId), 'lease.lock');
+    const persisted = await readLockOwner(() => json(leasePath, onStat), this.lockIO);
     requireValue(persisted.nonce === local.lease.nonce && persisted.ownerId === this.ownerId && persisted.storeId === registry.storeId
       && persisted.taskId === taskId && persisted.attempt === entry.lease.attempt, 'NOT_OWNER', 'The execution lease changed; it was preserved.');
     return entry;
@@ -450,13 +480,21 @@ export class ConcurrentStore {
 
   async release(taskId, { cleanup } = {}) {
     return this.transaction(async registry => {
-      const entry = await this.ownLease(registry, taskId);
+      let identity;
+      const entry = await this.ownLease(registry, taskId, info => { identity = info; });
       if (cleanup !== 'confirmed') return { commit: false, value: { released: false } };
+      const path = join(this.taskDirectory(taskId), 'lease.lock');
       const record = await this.snapshot(registry, taskId);
       requireValue(TERMINAL.has(record.attempts.at(-1).status) && record.attempts.at(-1).cleanup === 'confirmed', 'RECOVERY_REQUIRED', 'A confirmed terminal snapshot must be committed before releasing ownership.');
       // Removal precedes clearing the registry claim; a crash leaves conservative exclusion.
-      const path = join(this.taskDirectory(taskId), 'lease.lock');
-      await retryWindowsSharing(() => this.lockIO.unlinkFile(path), this.lockIO, () => this.ownLease(registry, taskId));
+      const verifyLease = async () => {
+        let current;
+        await this.ownLease(registry, taskId, info => { current = info; });
+        requireValue(sameLockIdentity(identity, current),
+          'NOT_OWNER', 'The execution lease changed; it was preserved.');
+      };
+      await verifyLease();
+      await retryWindowsSharing(() => this.lockIO.unlinkFile(path), this.lockIO, verifyLease);
       entry.lease = null; this.owned.get(taskId).lease = null;
       return { commit: true, value: { released: true } };
     });

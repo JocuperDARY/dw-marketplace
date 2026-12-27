@@ -207,38 +207,102 @@ for (const shell of ['powershell.exe', 'pwsh.exe']) {
   }
 }
 
-test('PowerShell cancellation releases logs when a descendant inherits both pipes', windows, async t => {
-  const root = await fixture(t);
+// The grandchild publishes its own identity before the parent exits or the
+// cancellation harness sees both streams. Keep ticks as text for full precision.
+async function pipeTree(root) {
   const script = join(root, 'hold-pipes.cjs');
-  // Only the grandchild writes, so cancellation starts after it inherits both pipes.
   await writeFile(script, `
     const fs = require('node:fs');
+    const { spawn, execFileSync } = require('node:child_process');
     const [, , mode, identity, completed] = process.argv;
     if (mode === 'hold') {
-      fs.writeFileSync('grandchild.pid', String(process.pid));
-      const block = Buffer.alloc(65536);
-      process.stdout.write(block);
-      process.stderr.write(block);
-      setInterval(() => { if (!fs.existsSync(__dirname)) process.exit(0); }, 50);
-      setTimeout(() => { fs.writeFileSync(completed, 'expired'); process.exit(0); }, 6000);
+      const startTicks = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+        '[Diagnostics.Process]::GetProcessById(' + process.pid + ').StartTime.ToUniversalTime().Ticks.ToString()'],
+        { windowsHide: true, encoding: 'utf8' }).trim();
+      fs.writeFileSync('grandchild.tmp', JSON.stringify({ pid: process.pid, startTicks }));
+      fs.renameSync('grandchild.tmp', 'grandchild.json');
+      if (identity === 'active') {
+        const block = Buffer.alloc(65536);
+        process.stdout.write(block);
+        process.stderr.write(block);
+      }
+      setTimeout(() => { fs.writeFileSync(completed, 'expired'); process.exit(0); }, 15000);
     } else {
-      fs.writeFileSync(identity, String(process.pid));
-      require('node:child_process').spawn(process.execPath, [__filename, 'hold', identity, completed],
-        // Isolate the grandchild from Node's own child cleanup on Windows.
-        { detached: true, stdio: ['ignore', 'inherit', 'inherit'], windowsHide: true });
+      if (mode === 'active') fs.writeFileSync(identity, String(process.pid));
+      // Detach from Node's child cleanup while retaining both inherited writers.
+      spawn(process.execPath, [__filename, 'hold', mode, completed || 'sentinel'],
+        { detached: true, stdio: ['ignore', 'inherit', 'inherit'], windowsHide: true }).unref();
+      if (mode === 'exit') {
+        setInterval(() => {
+          if (!fs.existsSync('grandchild.json')) return;
+          fs.writeFileSync(1, JSON.stringify({ stream: 'stdout', value: 42 }));
+          fs.writeFileSync(2, JSON.stringify({ stream: 'stderr', value: 17 }));
+          process.exit(7);
+        }, 20);
+      }
       setTimeout(() => process.exit(1), 10000);
     }
   `);
-  const result = await exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-File', join(base, 'fixtures/runtime-process-harness.ps1'),
-    '-Helper', helper, '-Node', process.execPath, '-Child', script, '-Root', root, '-Mode', 'cancel'],
-  { windowsHide: true, timeout: 25000 });
-  const observation = JSON.parse(result.stdout.trim());
+  return script;
+}
+
+// Check the exact identity while the launching shell is still alive. A PID
+// can already have been reused by the time the launcher returns.
+async function observeTree(shell, root, command) {
+  const probe = `
+    $ErrorActionPreference = 'Stop'
+    [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+    Set-Location -LiteralPath ${quote(root)}
+    ${command}
+    $id = Get-Content -LiteralPath 'grandchild.json' -Raw | ConvertFrom-Json
+    if ($id.pid -le 0 -or $id.startTicks -notmatch '^[0-9]+$') { throw 'Invalid grandchild identity' }
+    try {
+      $p = [Diagnostics.Process]::GetProcessById([int]$id.pid)
+      try {
+        if (-not $p.HasExited -and $p.StartTime.ToUniversalTime().Ticks.ToString() -eq $id.startTicks) {
+          throw 'Owned grandchild survived cleanup'
+        }
+      } finally { $p.Dispose() }
+    } catch [ArgumentException] { } # No process has this PID.
+    $observation | ConvertTo-Json -Compress`;
+  const result = await exec(shell, ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(probe, 'utf16le').toString('base64')],
+    { windowsHide: true, timeout: 25000 });
+  return JSON.parse(result.stdout.trim().replace(/^\uFEFF/, ''));
+}
+
+test('PowerShell cancellation releases logs when a descendant inherits both pipes', windows, async t => {
+  const root = await fixture(t);
+  const script = await pipeTree(root);
+  const observation = await observeTree('powershell.exe', root, `
+    $observation = & ${quote(join(base, 'fixtures/runtime-process-harness.ps1'))} -Helper ${quote(helper)} -Node ${quote(process.execPath)} -Child ${quote(script)} -Root ${quote(root)} -Mode cancel | ConvertFrom-Json`);
   assert.match(observation.failure, /PipelineStoppedException$/);
   assert.equal(observation.receiptCount, 0);
   assert.equal(observation.childExited, true);
   assert.deepEqual(observation.releasedLogs, ['stdout.log', 'stderr.log']);
   assert.equal(observation.completed, false, 'cancellation waited for the grandchild to exit');
-  const grandchild = Number(await readFile(join(root, 'grandchild.pid'), 'utf8'));
-  assert.ok(Number.isSafeInteger(grandchild) && grandchild > 0);
-  assert.throws(() => process.kill(grandchild, 0), { code: 'ESRCH' }, 'Grandchild survived cancellation');
 });
+
+for (const shell of ['powershell.exe', 'pwsh.exe']) {
+  test(`${shell} reaps a lingering grandchild before draining inherited pipes after root exit`, windows, async t => {
+    const root = await fixture(t);
+    const script = await pipeTree(root);
+    const command = `
+      . ${quote(helper)}
+      $timer = [Diagnostics.Stopwatch]::StartNew()
+      $observation = Invoke-BridgeProcess -FilePath ${quote(process.execPath)} -WorkingDirectory ${quote(root)} -OutputDirectory 'logs' -ArgumentList @(${quote(script)}, 'exit')
+      if ($timer.ElapsedMilliseconds -ge 10000) { throw 'Output waited for the grandchild instead of reaping it' }
+      foreach ($path in @($observation.stdoutPath, $observation.stderrPath)) {
+        [IO.File]::Open($path, 'Open', 'ReadWrite', 'None').Dispose()
+      }`;
+    let receipt;
+    try { receipt = await observeTree(shell, root, command); }
+    catch (error) {
+      if (shell === 'pwsh.exe' && error.code === 'ENOENT') return t.skip('PowerShell 7 is not installed');
+      throw error;
+    }
+    assert.equal(receipt.exitCode, 7);
+    assert.equal(await readFile(receipt.stdoutPath, 'utf8'), JSON.stringify({ stream: 'stdout', value: 42 }));
+    assert.equal(await readFile(receipt.stderrPath, 'utf8'), JSON.stringify({ stream: 'stderr', value: 17 }));
+    await assert.rejects(stat(join(root, 'sentinel')), { code: 'ENOENT' });
+  });
+}

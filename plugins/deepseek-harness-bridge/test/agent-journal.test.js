@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdtemp, open, readFile, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -72,3 +72,129 @@ test('journal preserves foreign locks and rejects stale runtime commands', async
   await assert.rejects(journal.accept('send', { requestId: 'blocked', text: 'queue' }), { code: 'STATE_LOCKED' });
   assert.equal(await readFile(path, 'utf8'), bytes);
 });
+
+const filesystemError = code => Object.assign(new Error(`fixture ${code}`), { code });
+
+test('journal open retries Windows sharing errors for a regular lock and then a retired lock', async t => {
+  const { root, id, journal } = await fixture(t);
+  const path = join(journal.directory, 'transaction.lock');
+  await writeFile(path, 'previous owner');
+  let opens = 0; let calls = 0; const waits = [];
+  const contender = new AgentJournal(root, id, { lockWaitMs: 100, lockIO: {
+    platform: 'win32', now: () => 0,
+    openFile: async (target, flags, mode) => {
+      assert.equal(target, path); assert.equal(flags, 'wx'); assert.equal(mode, 0o600);
+      opens++;
+      if (opens === 1) throw filesystemError('EPERM');
+      if (opens === 2) throw filesystemError('EACCES');
+      return open(target, flags, mode);
+    },
+    wait: async ms => {
+      waits.push(ms);
+      if (waits.length === 1) {
+        assert.equal(await readFile(path, 'utf8'), 'previous owner');
+        await unlink(path);
+      }
+    },
+  } });
+  await contender.transaction(async tx => { calls++; await tx.emit('acquired'); });
+  assert.equal(opens, 3); assert.equal(calls, 1); assert.deepEqual(waits, [10, 10]);
+  assert.equal((await journal.read()).eventSeq, 2);
+  await assert.rejects(lstat(path), { code: 'ENOENT' });
+});
+
+test('journal open bounds Windows sharing retries independently of EEXIST and preserves the open error', async t => {
+  const { root, id } = await fixture(t);
+  for (const [platform, code, lockWaitMs, expected, opens = expected.length + 1] of [
+    ['win32', 'EPERM', 5000, Array(8).fill(10)], ['win32', 'EACCES', 5000, Array(8).fill(10)],
+    ['win32', 'EACCES', 13, [10, 3], 2], ['win32', 'EPERM', 0, []],
+    ['win32', 'EEXIST', 85, [...Array(8).fill(10), 5]],
+    ['win32', 'EBUSY', 5000, []], ['linux', 'EPERM', 5000, []], ['linux', 'EACCES', 5000, []],
+  ]) {
+    let elapsed = 0; let attempts = 0; let probes = 0; const waits = [];
+    const failure = filesystemError(code);
+    const journal = new AgentJournal(root, id, { lockWaitMs, lockIO: {
+      platform, now: () => elapsed, wait: ms => { waits.push(ms); elapsed += ms; },
+      openFile: async () => { attempts++; throw failure; },
+      lstatFile: async () => { probes++; throw filesystemError('ENOENT'); },
+    } });
+    await assert.rejects(journal.transaction(() => assert.fail('lock required')),
+      error => code === 'EEXIST' ? error.code === 'STATE_LOCKED' : error === failure);
+    assert.deepEqual(waits, expected); assert.equal(attempts, opens);
+    assert.equal(probes, code === 'EEXIST' ? 0 : expected.length);
+  }
+});
+
+test('journal open fails closed on a directory, link, inconclusive probe or expired probe budget', async t => {
+  const { root, id } = await fixture(t);
+  let elapsed = 0;
+  for (const lstatFile of [
+    async () => ({ isFile: () => false, isSymbolicLink: () => false }),
+    async () => ({ isFile: () => true, isSymbolicLink: () => true }),
+    async () => { throw filesystemError('EPERM'); },
+    async () => { elapsed += 10; throw filesystemError('ENOENT'); },
+  ]) {
+    let attempts = 0; const failure = filesystemError('EACCES');
+    const journal = new AgentJournal(root, id, { lockWaitMs: 10, lockIO: {
+      platform: 'win32', now: () => elapsed, lstatFile, wait: () => assert.fail('unsafe retry'),
+      openFile: async () => { attempts++; throw failure; },
+    } });
+    await assert.rejects(journal.transaction(() => assert.fail('lock required')), error => error === failure);
+    assert.equal(attempts, 1);
+  }
+});
+
+test('journal cleanup retries Windows EPERM and EBUSY without replaying the transaction', async t => {
+  const { root, id, journal } = await fixture(t);
+  let attempts = 0; let calls = 0; const waits = [];
+  const writer = new AgentJournal(root, id, { lockIO: {
+    platform: 'win32', now: () => 0, wait: ms => waits.push(ms),
+    lstatFile: () => assert.fail('no acquisition probe after a successful open'),
+    unlinkFile: async path => {
+      attempts++;
+      if (attempts === 1) throw filesystemError('EPERM');
+      if (attempts === 2) throw filesystemError('EBUSY');
+      await unlink(path);
+    },
+  } });
+  await writer.transaction(async tx => { calls++; await tx.emit('committed'); });
+  assert.equal(attempts, 3); assert.deepEqual(waits, [10, 20]); assert.equal(calls, 1);
+  assert.equal((await journal.read()).eventSeq, 2);
+  await assert.rejects(lstat(join(journal.directory, 'transaction.lock')), { code: 'ENOENT' });
+});
+
+for (const change of ['nonce', 'inode', 'disappearance']) {
+  test(`journal cleanup stops during backoff on ${change === 'disappearance' ? 'lock disappearance' : 'a different ' + change}`, async t => {
+    const { root, id, journal } = await fixture(t);
+    if (change === 'inode' && !(await lstat(root, { bigint: true })).ino) return t.skip('No file IDs on this filesystem');
+    const path = join(journal.directory, 'transaction.lock');
+    let attempts = 0; let replacement; let inode; const waits = [];
+    const writer = new AgentJournal(root, id, { lockIO: {
+      platform: 'win32', now: () => 0,
+      wait: async ms => {
+        waits.push(ms);
+        if (change === 'disappearance') return unlink(path);
+        const bytes = await readFile(path, 'utf8');
+        if (change === 'nonce') {
+          replacement = JSON.stringify({ ...JSON.parse(bytes), nonce: randomUUID() });
+          await writeFile(path, replacement);
+        } else {
+          const original = await lstat(path, { bigint: true });
+          replacement = bytes;
+          await writeFile(path + '.tmp', replacement, { flag: 'wx', mode: 0o600 });
+          await rename(path + '.tmp', path);
+          inode = (await lstat(path, { bigint: true })).ino;
+          assert.notEqual(inode, original.ino);
+        }
+      },
+      unlinkFile: async target => {
+        if (++attempts === 1) throw filesystemError('EBUSY');
+        await unlink(target);
+      },
+    } });
+    await assert.rejects(writer.transaction(() => {}), { code: change === 'disappearance' ? 'ENOENT' : 'RECOVERY_REQUIRED' });
+    assert.equal(attempts, 1); assert.deepEqual(waits, [10]);
+    if (change !== 'disappearance') assert.equal(await readFile(path, 'utf8'), replacement);
+    if (change === 'inode') assert.equal((await lstat(path, { bigint: true })).ino, inode);
+  });
+}

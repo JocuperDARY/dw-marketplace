@@ -46,13 +46,19 @@ using System.ComponentModel;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
 
 public sealed class BridgeWin32ProcessLauncher : IDisposable {
     const uint HANDLE_FLAG_INHERIT = 1, STARTF_USESTDHANDLES = 0x100;
     const uint EXTENDED_STARTUPINFO_PRESENT = 0x80000, CREATE_NO_WINDOW = 0x08000000, CREATE_UNICODE_ENVIRONMENT = 0x400;
     const uint CREATE_SUSPENDED = 4, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000;
+    const int JobObjectBasicAccountingInformation = 1, JobObjectAssociateCompletionPortInformation = 7;
     const int JobObjectExtendedLimitInformation = 9;
+    const uint JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO = 4;
+    // Unrelated bInheritHandles=true launches without a handle list in this
+    // host process can still inherit handles if they do not take this lock.
+    static readonly object LaunchLock = new object();
     const uint WAIT_OBJECT_0 = 0, WAIT_TIMEOUT = 258, INFINITE = 0xffffffff;
     static readonly IntPtr PROC_THREAD_ATTRIBUTE_JOB_LIST = new IntPtr(0x2000d);
     static readonly IntPtr PROC_THREAD_ATTRIBUTE_HANDLE_LIST = new IntPtr(0x20002);
@@ -101,6 +107,33 @@ public sealed class BridgeWin32ProcessLauncher : IDisposable {
         public SafeJobHandle() : base(true) { }
         protected override bool ReleaseHandle() { return CloseHandle(handle); }
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct JOBOBJECT_BASIC_ACCOUNTING_INFORMATION {
+        public long TotalUserTime, TotalKernelTime, ThisPeriodTotalUserTime, ThisPeriodTotalKernelTime;
+        public uint TotalPageFaultCount, TotalProcesses, ActiveProcesses, TotalTerminatedProcesses;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
+        public IntPtr CompletionKey, CompletionPort;
+    }
+
+    sealed class SafeCompletionPortHandle : SafeHandleZeroOrMinusOneIsInvalid {
+        public SafeCompletionPortHandle() : base(true) { }
+        protected override bool ReleaseHandle() { return CloseHandle(handle); }
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern SafeCompletionPortHandle CreateIoCompletionPort(IntPtr file, IntPtr existing, UIntPtr key, uint threads);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool SetInformationJobObject(SafeJobHandle job, int infoClass,
+        ref JOBOBJECT_ASSOCIATE_COMPLETION_PORT association, int size);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool QueryInformationJobObject(SafeJobHandle job, int infoClass,
+        out JOBOBJECT_BASIC_ACCOUNTING_INFORMATION accounting, int size, IntPtr returned);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetQueuedCompletionStatus(SafeCompletionPortHandle port, out uint code,
+        out UIntPtr key, out IntPtr overlapped, uint milliseconds);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool CreatePipe(out SafeFileHandle read, out SafeFileHandle write, ref SECURITY_ATTRIBUTES sa, uint size);
@@ -151,6 +184,7 @@ public sealed class BridgeWin32ProcessLauncher : IDisposable {
     SafeProcessHandle process;
     SafeFileHandle outputRead, errorRead;
     SafeJobHandle job;
+    SafeCompletionPortHandle iocp;
     public FileStream StandardOutput { get; private set; }
     public FileStream StandardError { get; private set; }
 
@@ -167,7 +201,6 @@ public sealed class BridgeWin32ProcessLauncher : IDisposable {
     static FileStream Pipe(ref SECURITY_ATTRIBUTES sa, out SafeFileHandle read, out SafeFileHandle write) {
         if (!CreatePipe(out read, out write, ref sa, 0)) throw new Win32Exception();
         try {
-            if (!SetHandleInformation(read, HANDLE_FLAG_INHERIT, 0)) throw new Win32Exception();
             return new FileStream(read, FileAccess.Read, 65536, false);
         } catch {
             read.Dispose();
@@ -177,26 +210,33 @@ public sealed class BridgeWin32ProcessLauncher : IDisposable {
 
     public void Start(string application, string command, string cwd) {
         if (command.IndexOf('\0') >= 0) throw new ArgumentException();
-        var sa = new SECURITY_ATTRIBUTES { length = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES)), inherit = 1 };
-        SafeFileHandle input = null, output = null, error = null;
+        var sa = new SECURITY_ATTRIBUTES { length = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES)), inherit = 0 };
         try {
-            StandardOutput = Pipe(ref sa, out outputRead, out output);
-            StandardError = Pipe(ref sa, out errorRead, out error);
-            input = CreateFileW("NUL", 0x80000000, 3, ref sa, 3, 0x80, IntPtr.Zero);
-            if (input.IsInvalid) throw new Win32Exception();
-            var startup = new STARTUPINFOEX {
-                cb = Marshal.SizeOf(typeof(STARTUPINFOEX)), flags = STARTF_USESTDHANDLES,
-                stdin = input.DangerousGetHandle(), stdout = output.DangerousGetHandle(), stderr = error.DangerousGetHandle()
-            };
-            Launch(application, command, cwd, ref startup);
+            lock (LaunchLock) {
+                SafeFileHandle input = null, output = null, error = null;
+                try {
+                    StandardOutput = Pipe(ref sa, out outputRead, out output);
+                    StandardError = Pipe(ref sa, out errorRead, out error);
+                    input = CreateFileW("NUL", 0x80000000, 3, ref sa, 3, 0x80, IntPtr.Zero);
+                    if (input.IsInvalid) throw new Win32Exception();
+                    var startup = new STARTUPINFOEX {
+                        cb = Marshal.SizeOf(typeof(STARTUPINFOEX)), flags = STARTF_USESTDHANDLES,
+                        stdin = input.DangerousGetHandle(), stdout = output.DangerousGetHandle(), stderr = error.DangerousGetHandle()
+                    };
+                    if (!SetHandleInformation(input, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) ||
+                        !SetHandleInformation(output, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) ||
+                        !SetHandleInformation(error, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)) throw new Win32Exception();
+                    Launch(application, command, cwd, ref startup);
+                } finally {
+                    // Close all inheritable parent copies before the next launch.
+                    if (input != null) input.Dispose();
+                    if (output != null) output.Dispose();
+                    if (error != null) error.Dispose();
+                }
+            }
         } catch {
             Dispose();
             throw;
-        } finally {
-            // Keeping a parent writer open would prevent the reader seeing EOF.
-            if (input != null) input.Dispose();
-            if (output != null) output.Dispose();
-            if (error != null) error.Dispose();
         }
     }
 
@@ -222,6 +262,14 @@ public sealed class BridgeWin32ProcessLauncher : IDisposable {
             limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
             if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, ref limits,
                 Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION)))) throw new Win32Exception();
+
+            iocp = CreateIoCompletionPort(new IntPtr(-1), IntPtr.Zero, UIntPtr.Zero, 1);
+            if (iocp.IsInvalid) throw new Win32Exception();
+            var assoc = new JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
+                CompletionKey = IntPtr.Zero, CompletionPort = iocp.DangerousGetHandle()
+            };
+            if (!SetInformationJobObject(job, JobObjectAssociateCompletionPortInformation, ref assoc,
+                Marshal.SizeOf(typeof(JOBOBJECT_ASSOCIATE_COMPLETION_PORT)))) throw new Win32Exception();
 
             // Establish ownership in CreateProcessW too, in case the shell dies
             // between process creation and explicit assignment.
@@ -279,30 +327,74 @@ public sealed class BridgeWin32ProcessLauncher : IDisposable {
         }
     }
 
+    uint ActiveProcesses() {
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info;
+        if (!QueryInformationJobObject(job, JobObjectBasicAccountingInformation, out info,
+            Marshal.SizeOf(typeof(JOBOBJECT_BASIC_ACCOUNTING_INFORMATION)), IntPtr.Zero)) throw new Win32Exception();
+        return info.ActiveProcesses;
+    }
+
+    void WaitForJobEmpty(int timeoutMs) {
+        var timer = System.Diagnostics.Stopwatch.StartNew();
+        // Notifications can be missed. Confirm zero via accounting on a zero
+        // message, on each short timeout and at the end of the deadline.
+        while (ActiveProcesses() != 0) {
+            long remaining = timeoutMs - timer.ElapsedMilliseconds;
+            if (remaining <= 0) throw new TimeoutException("Bridge job still has active processes.");
+            uint code;
+            UIntPtr key;
+            IntPtr overlapped;
+            if (!GetQueuedCompletionStatus(iocp, out code, out key, out overlapped, (uint)Math.Min(100, remaining))) {
+                int error = Marshal.GetLastWin32Error();
+                if (error != WAIT_TIMEOUT) throw new Win32Exception(error);
+            } else if (code == JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO && ActiveProcesses() == 0) {
+                return;
+            }
+        }
+    }
+
     void StopChild() {
-        if (Wait(0)) return;
+        if (ActiveProcesses() == 0) return;
         Win32Exception jobError = null;
         if (!TerminateJobObject(job, 1)) {
             jobError = new Win32Exception();
-            if (Wait(0)) return;
+            if (ActiveProcesses() == 0) return;
         }
-        if (!Wait(0) && !TerminateProcess(process, 1)) {
+        if (process != null && !process.IsClosed && !Wait(0) && !TerminateProcess(process, 1)) {
             var error = new Win32Exception();
-            // Successful job termination can deny a second kill before the
-            // process handle is signaled. Wait for the pending exit below.
+            // Job termination can deny a second kill while exit is pending.
             if (!Wait(0) && (jobError != null || error.NativeErrorCode != 5)) throw error;
         }
-        Wait(INFINITE);
+        WaitForJobEmpty(5000);
         if (jobError != null) throw jobError;
+    }
+
+    public void CloseJob() {
+        try {
+            if (job != null && !job.IsInvalid && !job.IsClosed) StopChild();
+        } finally {
+            if (job != null) job.Dispose();
+            if (iocp != null) iocp.Dispose();
+            job = null;
+            iocp = null;
+        }
+    }
+
+    // The original failure has already prevented a receipt. If a write outlives
+    // the cleanup wait, the copy retains its destination until it is safe to close.
+    public static void DisposeAfterCopy(Task copy, Stream destination) {
+        copy.ContinueWith(completed => {
+            if (completed.IsFaulted) completed.Exception.Handle(error => true);
+            try { destination.Dispose(); }
+            catch (Exception) { /* No caller remains to receive a late close error. */ }
+        }, TaskScheduler.Default);
     }
 
     public void Dispose() {
         try {
-            if (process != null && !process.IsClosed) StopChild();
+            CloseJob();
         } finally {
             if (process != null) process.Dispose();
-            // A descendant may still hold a writer after a normal child exit.
-            if (job != null) job.Dispose();
             // Cancel pending reads before releasing the streams (best effort).
             if (outputRead != null && !outputRead.IsClosed && !outputRead.IsInvalid) CancelIoEx(outputRead, IntPtr.Zero);
             if (errorRead != null && !errorRead.IsClosed && !errorRead.IsInvalid) CancelIoEx(errorRead, IntPtr.Zero);
@@ -312,6 +404,8 @@ public sealed class BridgeWin32ProcessLauncher : IDisposable {
     }
 }
 '@
+} elseif (-not [BridgeWin32ProcessLauncher].GetMethod('CloseJob')) {
+    throw 'An older bridge launcher is loaded. Start a new PowerShell session before launching a child.'
 }
 
 function Invoke-BridgeProcess {
@@ -348,6 +442,7 @@ function Invoke-BridgeProcess {
     $stderrPath = Join-Path $outputPath 'stderr.log'
     $stdout = $null; $stderr = $null; $process = $null; $receipt = $null
     $stdoutCopy = $null; $stderrCopy = $null
+    $hadError = $false
     try {
         $stdout = Open-BridgeOutputStream $stdoutPath
         $stderr = Open-BridgeOutputStream $stderrPath
@@ -360,37 +455,59 @@ function Invoke-BridgeProcess {
         $process.Start($executable, ($quoted -join ' '), $canonical)
         $stdoutCopy = $process.StandardOutput.CopyToAsync($stdout)
         $stderrCopy = $process.StandardError.CopyToAsync($stderr)
-        # Keep delivering pipeline stops if a descendant holds a pipe after exit.
-        $copies = [Threading.Tasks.Task[]]@($stdoutCopy, $stderrCopy)
-        while (-not $process.Wait(100) -or -not [Threading.Tasks.Task]::WaitAll($copies, 100)) {
+        while (-not $process.Wait(100)) {
             if ($stdoutCopy.IsFaulted -or $stderrCopy.IsFaulted -or $stdoutCopy.IsCanceled -or $stderrCopy.IsCanceled) { throw 'Bridge child output transfer failed.' }
         }
+        $exitCode = $process.ExitCode
+        # Descendants may still hold writers. Reap them before waiting for EOF.
+        $process.CloseJob()
+        $copies = [Threading.Tasks.Task[]]@($stdoutCopy, $stderrCopy)
+        while (-not [Threading.Tasks.Task]::WaitAll($copies, 100)) {
+            if ($stdoutCopy.IsFaulted -or $stderrCopy.IsFaulted -or $stdoutCopy.IsCanceled -or $stderrCopy.IsCanceled) { throw 'Bridge child output transfer failed.' }
+        }
+        [void]$stdoutCopy.GetAwaiter().GetResult()
+        [void]$stderrCopy.GetAwaiter().GetResult()
         $stdout.Flush(); $stderr.Flush()
         $receipt = [pscustomobject]@{
-            exitCode = $process.ExitCode
+            exitCode = $exitCode
             startedAt = $startedAt
             endedAt = [DateTimeOffset]::UtcNow.ToString('o')
             stdoutPath = $stdoutPath
             stderrPath = $stderrPath
         }
     } catch [System.Management.Automation.PipelineStoppedException] {
+        $hadError = $true
         throw
     } catch {
+        $hadError = $true
         # Avoid exposing launch exception messages containing command data.
         throw 'Bridge child process or output transfer failed; no successful receipt was produced.'
     } finally {
-        try {
-            if ($null -ne $process) { $process.Dispose() }
-        } finally {
-            # Observe unfinished copies after closing the pipes. Preserve the
-            # original launch, transfer or cancellation failure.
-            foreach ($copy in @($stdoutCopy, $stderrCopy)) {
-                if ($null -ne $copy) {
-                    try { [void]$copy.Wait(100) } catch [System.AggregateException] { }
-                }
+        $cleanupError = $null
+        try { if ($null -ne $process) { $process.Dispose() } }
+        catch { $cleanupError = $_ }
+
+        # A fault on one stream can leave a write in flight on the other.
+        foreach ($copy in @($stdoutCopy, $stderrCopy)) {
+            if ($null -ne $copy) {
+                try { [void]$copy.Wait(5000) } catch [System.AggregateException] { }
             }
-            try { if ($null -ne $stdout) { $stdout.Dispose() } }
-            finally { if ($null -ne $stderr) { $stderr.Dispose() } }
+        }
+        $stdoutDone = $null -eq $stdoutCopy -or $stdoutCopy.IsCompleted
+        $stderrDone = $null -eq $stderrCopy -or $stderrCopy.IsCompleted
+        try {
+            if (-not $stdoutDone) { [BridgeWin32ProcessLauncher]::DisposeAfterCopy($stdoutCopy, $stdout) }
+            elseif ($null -ne $stdout) { $stdout.Dispose() }
+        }
+        catch { if ($null -eq $cleanupError) { $cleanupError = $_ } }
+        try {
+            if (-not $stderrDone) { [BridgeWin32ProcessLauncher]::DisposeAfterCopy($stderrCopy, $stderr) }
+            elseif ($null -ne $stderr) { $stderr.Dispose() }
+        }
+        catch { if ($null -eq $cleanupError) { $cleanupError = $_ } }
+        if (-not $hadError) {
+            if (-not $stdoutDone -or -not $stderrDone) { throw 'Bridge child output transfer did not settle before cleanup.' }
+            if ($null -ne $cleanupError) { throw $cleanupError }
         }
     }
     # Only publish a receipt after process and log handles were released.

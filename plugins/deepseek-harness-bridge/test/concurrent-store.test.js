@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, open, readFile, readdir, rename, rm, unlink, writeFile, access } from 'node:fs/promises';
+import { mkdtemp, mkdir, lstat, open, readFile, readdir, rename, rm, unlink, writeFile, access } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -276,6 +276,27 @@ test('registry open stops when probing or waiting exhausts the transient retry b
   }
 });
 
+test('registry cleanup still checks the nonce when file identity is unavailable', async t => {
+  for (const info of [undefined, {}, { dev: 1n, ino: 0n }]) {
+    const { dataDir } = await fixture(t);
+    const store = new ConcurrentStore({ dataDir, lockIO: {
+      openFile: async (...args) => {
+        const handle = await open(...args);
+        handle.stat = async () => info;
+        return handle;
+      },
+    } });
+    await store.transaction(() => ({ commit: false }));
+    const path = join(dataDir, 'registry.lock');
+    await assert.rejects(store.transaction(async () => {
+      const lock = JSON.parse(await readFile(path, 'utf8'));
+      await writeFile(path, JSON.stringify({ ...lock, nonce: randomUUID() }));
+      return { commit: false };
+    }), { code: 'RECOVERY_REQUIRED' });
+    await access(path);
+  }
+});
+
 test('registry open preserves the original error for non-files, links and inconclusive probes', async t => {
   const { dataDir } = await fixture(t);
   for (const lstatFile of [
@@ -306,9 +327,29 @@ async function releaseFixture(t, name, { platform = 'win32', now = () => 0, wait
   const record = task(workspace); await store.admit(record, options(record));
   Object.assign(record.attempts[0], { status: 'completed', cleanup: 'confirmed' });
   await store.persist(record);
-  return { observer: second, path: join(store.taskDirectory(record.taskId), name),
+  return { store, observer: second, path: join(store.taskDirectory(record.taskId), name),
     release: () => store.release(record.taskId, { cleanup: 'confirmed' }) };
 }
+
+test('lease.lock removal rechecks ownership after the terminal snapshot before the first unlink', async t => {
+  let attempts = 0;
+  const f = await releaseFixture(t, 'lease.lock', {
+    unlinkFile: async path => { attempts++; await unlink(path); },
+  });
+  const original = JSON.parse(await readFile(f.path, 'utf8'));
+  const replacement = JSON.stringify({ ...original, nonce: randomUUID() });
+  const snapshot = f.store.snapshot.bind(f.store);
+  f.store.snapshot = async (...args) => {
+    const record = await snapshot(...args);
+    await writeFile(f.path + '.tmp', replacement, { flag: 'wx', mode: 0o600 });
+    await rename(f.path + '.tmp', f.path);
+    return record;
+  };
+  await assert.rejects(f.release(), { code: 'NOT_OWNER' });
+  assert.equal(attempts, 0);
+  assert.equal(await readFile(f.path, 'utf8'), replacement);
+  assert.equal((await f.observer.read()).leases.length, 1);
+});
 
 for (const name of ['registry.lock', 'lease.lock']) {
   test(`${name} removal retries only the transient Windows unlink and commits once`, async t => {
@@ -363,6 +404,30 @@ for (const name of ['registry.lock', 'lease.lock']) {
     });
     await assert.rejects(f.release(), { code: name === 'registry.lock' ? 'RECOVERY_REQUIRED' : 'NOT_OWNER' });
     assert.equal(attempts, 1); assert.equal(await readFile(f.path, 'utf8'), replacement);
+    if (name === 'lease.lock') assert.equal((await f.observer.read()).leases.length, 1);
+  });
+
+  test(`${name} removal preserves an identical JSON lock on a different inode after backoff`, async t => {
+    let attempts = 0; let contents; let replacement;
+    const f = await releaseFixture(t, name, {
+      wait: async () => {
+        const original = await lstat(f.path, { bigint: true });
+        contents = await readFile(f.path, 'utf8');
+        await writeFile(f.path + '.tmp', contents, { flag: 'wx', mode: 0o600 });
+        await rename(f.path + '.tmp', f.path);
+        replacement = await lstat(f.path, { bigint: true });
+        assert.notEqual(replacement.ino, original.ino);
+      },
+      unlinkFile: async path => {
+        if (++attempts === 1) throw filesystemError('EBUSY', 'unlink');
+        await unlink(path);
+      },
+    });
+    if (!(await lstat(f.observer.dataDir, { bigint: true })).ino) return t.skip('No file IDs on this filesystem');
+    await assert.rejects(f.release(), { code: name === 'registry.lock' ? 'RECOVERY_REQUIRED' : 'NOT_OWNER' });
+    assert.equal(attempts, 1);
+    assert.equal(await readFile(f.path, 'utf8'), contents);
+    assert.equal((await lstat(f.path, { bigint: true })).ino, replacement.ino);
     if (name === 'lease.lock') assert.equal((await f.observer.read()).leases.length, 1);
   });
 }
