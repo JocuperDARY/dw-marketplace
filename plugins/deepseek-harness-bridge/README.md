@@ -2,6 +2,8 @@
 
 6.0.0 改用 [MIT + No Capture License](./LICENSE)（`MITNC-1.1`）。升级前请阅读第 2 节的适用条件。MCP 工具、protocol 4 和依赖版本保持不变。
 
+- Windows 沙箱中的 PowerShell 启动器通过匿名管道分别保存标准输出和错误输出。并发任务遇到短暂的文件占用时，插件会在限定时间内重试锁文件操作和状态读取。
+
 5.0.0 将插件许可协议由 `Apache-2.0` 切换为 `MIT + NO CLAUDE License (MITNC-1.0)`（`SPDX-License-Identifier: LicenseRef-MITNC-1.0`，清单字段 `"license": "SEE LICENSE IN LICENSE"`），新增随包分发的 `NOTICE` 声明，更新插件清单、锁文件顶层与根包字段、`src/server.js` 版本常量及打包归档 `LICENSE`/`NOTICE` 校验；运行时 MCP 工具、protocol 4 契约与安全边界不变。
 
 4.0.0 新增持续子智能体接口：`dsh_spawn_agent`、`dsh_send_message`、`dsh_followup_task`、`dsh_interrupt_agent`、`dsh_wait_agents`、`dsh_list_agents`。父级约束独立持久保存，运行中可插话，空闲消息不自动唤醒，问题和结果分别回传，支持任务级中断后续接及持久事件游标。升级到 protocol 4 需要显式迁移并等待旧任务清理完成；旧快照、历史用量及结果保留。详见[持续工作者与通信](docs/agent-communication.md)与[验证范围和限制](docs/verification-4.0.md)。

@@ -5,7 +5,7 @@ import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
 import { mkdtemp, mkdir, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { stageRuntimeSupport, RUNTIME_SUPPORT_HELPER } from '../src/runtime-support.js';
 
@@ -70,6 +70,15 @@ test('real PowerShell preserves argv, cwd, stream bytes and nonzero exit', windo
   assert.ok(Date.parse(receipt.endedAt) >= Date.parse(receipt.startedAt));
 });
 
+test('PowerShell resolves native executable names and paths relative to the launcher', windows, async t => {
+  const root = await fixture(t);
+  for (const [output, exe] of [['by-name', 'node'], ['by-path', relative(process.cwd(), process.execPath)]]) {
+    const receipt = await invoke(root, { output, exe });
+    assert.equal(receipt.exitCode, 7);
+    assert.deepEqual(JSON.parse(await readFile(receipt.stdoutPath, 'utf8')), { args: [], cwd: root });
+  }
+});
+
 test('real PowerShell drains concurrent stdout and stderr beyond pipe buffers', windows, async t => {
   const root = await fixture(t);
   const receipt = await invoke(root, { args: ['large'] });
@@ -112,6 +121,64 @@ test('PowerShell 7 ArgumentList preserves Windows argv and streams', windows, as
   assert.equal(await readFile(receipt.stderrPath, 'utf8'), 'stderr-中文');
 });
 
+test('PowerShell 7 launches with anonymous pipes inside the Windows ACL sandbox and releases logs', windows, async t => {
+  let shell;
+  try {
+    shell = (await exec('pwsh.exe', ['-NoProfile', '-NonInteractive', '-Command', '[Environment]::ProcessPath'], { windowsHide: true })).stdout.trim();
+  } catch (error) {
+    if (error.code === 'ENOENT') return t.skip('PowerShell 7 is not installed');
+    throw error;
+  }
+  const { AclSandbox, workspaceWriteSid, tempWriteSid } = await import('@deepseek-ai/dsh-sandbox-windows-acl');
+  const root = await fixture(t);
+  const workspace = join(root, 'workspace');
+  const tempDir = join(root, 'temp');
+  await mkdir(workspace);
+  await mkdir(tempDir);
+  const sandbox = new AclSandbox({
+    mode: 'workspace-write', writableDirs: [workspace], tempDir,
+    writeSid: workspaceWriteSid(workspace), tempWriteSid: tempWriteSid(tempDir),
+  });
+  const values = ['', 'a b', 'quote"value', 'trailing slash\\', '中文', '&;|$()`', 'back\\\\"quote'];
+  const command = `
+    $ErrorActionPreference = 'Stop'
+    [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+    . ${quote(helper)}
+    $r = Invoke-BridgeProcess -FilePath ${quote(process.execPath)} -WorkingDirectory ${quote(workspace)} -OutputDirectory 'logs' -ArgumentList @(${[child, 'echo', ...values].map(quote).join(',')})
+    foreach ($path in @($r.stdoutPath, $r.stderrPath)) {
+      [IO.File]::Open($path, 'Open', 'ReadWrite', 'None').Dispose()
+    }
+    $r | ConvertTo-Json -Compress`;
+  await sandbox.init();
+  try {
+    // Match the ACL runner's private temp environment during synchronous process creation.
+    const hasTemp = Object.hasOwn(process.env, 'TEMP');
+    const hasTmp = Object.hasOwn(process.env, 'TMP');
+    const prevTemp = process.env.TEMP;
+    const prevTmp = process.env.TMP;
+    let launched;
+    try {
+      process.env.TEMP = tempDir;
+      process.env.TMP = tempDir;
+      launched = sandbox.spawn({
+        command: shell, cwd: workspace,
+        args: ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(command, 'utf16le').toString('base64')],
+      });
+    } finally {
+      if (hasTemp) process.env.TEMP = prevTemp;
+      else delete process.env.TEMP;
+      if (hasTmp) process.env.TMP = prevTmp;
+      else delete process.env.TMP;
+    }
+    const result = await launched.wait();
+    assert.equal(result.exitCode, 0, result.stderr.toString());
+    const receipt = JSON.parse(result.stdout.toString().trim());
+    assert.equal(receipt.exitCode, 7);
+    assert.deepEqual(JSON.parse(await readFile(receipt.stdoutPath, 'utf8')), { args: values, cwd: workspace });
+    assert.equal(await readFile(receipt.stderrPath, 'utf8'), 'stderr-中文');
+  } finally { sandbox.dispose(); }
+});
+
 for (const shell of ['powershell.exe', 'pwsh.exe']) {
   for (const mode of ['write', 'flush', 'dispose', 'cancel', 'cancel-early-receipt']) {
     const earlyReceipt = mode === 'cancel-early-receipt';
@@ -139,3 +206,39 @@ for (const shell of ['powershell.exe', 'pwsh.exe']) {
     });
   }
 }
+
+test('PowerShell cancellation releases logs when a descendant inherits both pipes', windows, async t => {
+  const root = await fixture(t);
+  const script = join(root, 'hold-pipes.cjs');
+  // Only the grandchild writes, so cancellation starts after it inherits both pipes.
+  await writeFile(script, `
+    const fs = require('node:fs');
+    const [, , mode, identity, completed] = process.argv;
+    if (mode === 'hold') {
+      fs.writeFileSync('grandchild.pid', String(process.pid));
+      const block = Buffer.alloc(65536);
+      process.stdout.write(block);
+      process.stderr.write(block);
+      setInterval(() => { if (!fs.existsSync(__dirname)) process.exit(0); }, 50);
+      setTimeout(() => { fs.writeFileSync(completed, 'expired'); process.exit(0); }, 6000);
+    } else {
+      fs.writeFileSync(identity, String(process.pid));
+      require('node:child_process').spawn(process.execPath, [__filename, 'hold', identity, completed],
+        // Isolate the grandchild from Node's own child cleanup on Windows.
+        { detached: true, stdio: ['ignore', 'inherit', 'inherit'], windowsHide: true });
+      setTimeout(() => process.exit(1), 10000);
+    }
+  `);
+  const result = await exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-File', join(base, 'fixtures/runtime-process-harness.ps1'),
+    '-Helper', helper, '-Node', process.execPath, '-Child', script, '-Root', root, '-Mode', 'cancel'],
+  { windowsHide: true, timeout: 25000 });
+  const observation = JSON.parse(result.stdout.trim());
+  assert.match(observation.failure, /PipelineStoppedException$/);
+  assert.equal(observation.receiptCount, 0);
+  assert.equal(observation.childExited, true);
+  assert.deepEqual(observation.releasedLogs, ['stdout.log', 'stderr.log']);
+  assert.equal(observation.completed, false, 'cancellation waited for the grandchild to exit');
+  const grandchild = Number(await readFile(join(root, 'grandchild.pid'), 'utf8'));
+  assert.ok(Number.isSafeInteger(grandchild) && grandchild > 0);
+  assert.throws(() => process.kill(grandchild, 0), { code: 'ESRCH' }, 'Grandchild survived cancellation');
+});

@@ -10,6 +10,7 @@
 **gpt-bridge 6.0.0 / deepseek-harness-bridge 6.0.0**：
 
 - 两个桥接插件改用 MIT + No Capture License（`MITNC-1.1`，`LicenseRef-MITNC-1.1`），详见 [LICENSE](./LICENSE) Part II 与 [NOTICE](./NOTICE)。历史版本沿用发布时的许可条款。Part I、第三方依赖与 MCP 工具保持不变。
+- deepseek-harness-bridge 在 Windows 沙箱中改用匿名管道收集子进程输出，并对锁文件操作和已发布状态读取遇到的短暂冲突做有限次重试。
 
 **development-workflow 6.3.2**（方法论总纲 [development-workflow](./plugins/development-workflow/skills/development-workflow/SKILL.md) v3.22）：
 

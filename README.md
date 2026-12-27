@@ -15,6 +15,7 @@
 - **development-workflow 6.3.3**：安装器会列出由外部工具管理的技能，默认拒绝覆盖或删除这些技能的本地副本。会话启动时分别提示如何更新托管技能和独立技能。方法论总纲仍为 [v3.22](./plugins/development-workflow/skills/development-workflow/SKILL.md)。
 - **gpt-bridge 6.0.0**：从本版起采用 [MIT + No Capture License](./plugins/gpt-bridge/LICENSE)（`MITNC-1.1`）。MCP 工具与会话恢复方式不变。
 - **deepseek-harness-bridge 6.0.0**：从本版起采用 [MIT + No Capture License](./plugins/deepseek-harness-bridge/LICENSE)（`MITNC-1.1`）。MCP 工具与 protocol 4 契约不变。
+  - Windows 沙箱中的 PowerShell 可分别保存子进程的标准输出和错误输出。并发操作遇到短暂的锁文件或读取冲突时，桥接插件会有限次重试。
 
 完整历史发版记录见 [CHANGELOG.md](./CHANGELOG.md)，方法论演进记录见 [plugins/development-workflow/skills/development-workflow/references/changelog.md](./plugins/development-workflow/skills/development-workflow/references/changelog.md)。
 

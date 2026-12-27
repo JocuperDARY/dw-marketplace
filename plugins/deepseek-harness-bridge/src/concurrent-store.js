@@ -25,6 +25,32 @@ export function hashControlToken(token) {
   return createHash('sha256').update(token).digest('hex');
 }
 
+// Retry only the sharing-sensitive syscall. Revalidation failures are final.
+async function retryWindowsSharing(operation, { platform, wait, now }, revalidate) {
+  const deadline = now() + RENAME_RETRY_WINDOW_MS;
+  for (let attempt = 0; ; attempt++) {
+    try { return await operation(); }
+    catch (error) {
+      const waitMs = RENAME_RETRY_DELAYS_MS[attempt];
+      if (platform !== 'win32' || !['EPERM', 'EBUSY'].includes(error.code)
+        || waitMs == null || now() + waitMs >= deadline) throw error;
+      await wait(waitMs);
+      if (now() >= deadline) throw error;
+      if (revalidate) {
+        await revalidate();
+        if (now() >= deadline) throw error;
+      }
+    }
+  }
+}
+
+async function regularOrRetiredLock(path, lstatFile) {
+  try {
+    const info = await lstatFile(path);
+    return info.isFile() && !info.isSymbolicLink();
+  } catch (error) { return missing(error); }
+}
+
 /** Only mutable pointer rename retries; transactions, execution and immutable owners never replay. */
 export function createAtomicStoreWriter({ openFile = open, renameFile = rename, linkFile = link, unlinkFile = unlink,
   wait = delay, now = () => performance.now(), platform = process.platform } = {}) {
@@ -37,19 +63,7 @@ export function createAtomicStoreWriter({ openFile = open, renameFile = rename, 
       finally { await handle.close(); }
       // Linking a completed inode publishes an immutable file without replacing an owner.
       if (immutable) await linkFile(temporary, path);
-      else {
-        const deadline = now() + RENAME_RETRY_WINDOW_MS;
-        for (let attempt = 0; ; attempt++) {
-          try { await renameFile(temporary, path); break; }
-          catch (error) {
-            const waitMs = RENAME_RETRY_DELAYS_MS[attempt];
-            if (platform !== 'win32' || !['EPERM', 'EBUSY'].includes(error.code)
-              || waitMs == null || now() + waitMs >= deadline) throw error;
-            await wait(waitMs);
-            if (now() >= deadline) throw error;
-          }
-        }
-      }
+      else await retryWindowsSharing(() => renameFile(temporary, path), { platform, wait, now });
     } catch (error) { failure = error; throw error; }
     finally {
       if (owned) try { await unlinkFile(temporary); }
@@ -103,12 +117,15 @@ function validateRecord(record, id, legacy = false) {
 }
 
 export class ConcurrentStore {
-  constructor({ dataDir, ownerId = randomUUID(), registryWaitMs = 5000, writer = atomicWrite } = {}) {
+  constructor({ dataDir, ownerId = randomUUID(), registryWaitMs = 5000, writer = atomicWrite,
+    lockIO: { openFile = open, lstatFile = lstat, unlinkFile = unlink, platform = process.platform,
+      now = Date.now, wait = delay } = {} } = {}) {
     requireValue(typeof dataDir === 'string' && isAbsolute(dataDir), 'INVALID_CONFIG', 'The bridge data directory must be absolute.');
     requireValue(typeof ownerId === 'string' && UUID.test(ownerId), 'INVALID_CONFIG', 'The store owner identity is invalid.');
     requireValue(Number.isSafeInteger(registryWaitMs) && registryWaitMs >= 0, 'INVALID_CONFIG', 'The registry wait must be a nonnegative duration.');
     requireValue(typeof writer === 'function', 'INVALID_CONFIG', 'The store publication writer must be a function.');
     this.dataDir = resolve(dataDir); this.ownerId = ownerId; this.registryWaitMs = registryWaitMs; this.writer = writer;
+    this.lockIO = { openFile, lstatFile, unlinkFile, platform, now, wait };
     this.owned = new Map();
   }
 
@@ -287,13 +304,23 @@ export class ConcurrentStore {
   async transaction(operation) {
     await this.initialize();
     const lockPath = join(this.dataDir, 'registry.lock');
-    const nonce = randomUUID(); const started = Date.now(); let handle;
+    const { openFile, lstatFile, platform, now, wait } = this.lockIO;
+    const nonce = randomUUID(); const started = now(); let handle; let transientRetries = 0;
     while (!handle) {
-      try { handle = await open(lockPath, 'wx', 0o600); }
+      try { handle = await openFile(lockPath, 'wx', 0o600); }
       catch (error) {
-        if (error.code !== 'EEXIST') throw error;
-        if (Date.now() - started >= this.registryWaitMs) throw new BridgeError('STATE_LOCKED', 'The short registry transaction lock remains owned; it was not removed.');
-        await delay(Math.min(25, Math.max(1, this.registryWaitMs - (Date.now() - started))));
+        const elapsed = now() - started;
+        if (error.code === 'EEXIST') {
+          if (elapsed >= this.registryWaitMs) throw new BridgeError('STATE_LOCKED', 'The short registry transaction lock remains owned; it was not removed.');
+        } else {
+          // Windows may still be retiring the previous owner's exclusive file.
+          if (platform !== 'win32' || !['EPERM', 'EACCES'].includes(error.code)
+            || transientRetries >= 8 || elapsed >= this.registryWaitMs
+            || !await regularOrRetiredLock(lockPath, lstatFile) || now() - started >= this.registryWaitMs) throw error;
+          transientRetries++;
+        }
+        await wait(Math.min(25, Math.max(1, this.registryWaitMs - (now() - started))));
+        if (error.code !== 'EEXIST' && now() - started >= this.registryWaitMs) throw error;
       }
     }
     try {
@@ -307,9 +334,12 @@ export class ConcurrentStore {
       return result.value;
     } finally {
       await handle.close();
-      const lock = await json(lockPath);
-      requireValue(lock.nonce === nonce && lock.ownerId === this.ownerId, 'RECOVERY_REQUIRED', 'Registry lock ownership changed; the foreign lock was preserved.');
-      await unlink(lockPath);
+      const verifyOwner = async () => {
+        const lock = await json(lockPath);
+        requireValue(lock.nonce === nonce && lock.ownerId === this.ownerId, 'RECOVERY_REQUIRED', 'Registry lock ownership changed; the foreign lock was preserved.');
+      };
+      await verifyOwner();
+      await retryWindowsSharing(() => this.lockIO.unlinkFile(lockPath), this.lockIO, verifyOwner);
     }
   }
 
@@ -425,7 +455,8 @@ export class ConcurrentStore {
       const record = await this.snapshot(registry, taskId);
       requireValue(TERMINAL.has(record.attempts.at(-1).status) && record.attempts.at(-1).cleanup === 'confirmed', 'RECOVERY_REQUIRED', 'A confirmed terminal snapshot must be committed before releasing ownership.');
       // Removal precedes clearing the registry claim; a crash leaves conservative exclusion.
-      await unlink(join(this.taskDirectory(taskId), 'lease.lock'));
+      const path = join(this.taskDirectory(taskId), 'lease.lock');
+      await retryWindowsSharing(() => this.lockIO.unlinkFile(path), this.lockIO, () => this.ownLease(registry, taskId));
       entry.lease = null; this.owned.get(taskId).lease = null;
       return { commit: true, value: { released: true } };
     });

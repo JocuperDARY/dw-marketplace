@@ -1,16 +1,17 @@
 import { setTimeout as delay } from 'node:timers/promises';
 
 const waits = [5, 10, 20];
+const retryable = (platform, error) => platform === 'win32' && ['ENOENT', 'EPERM', 'EBUSY'].includes(error?.code);
 const pause = milliseconds => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, milliseconds);
 
-// Windows observations can briefly miss a mutable pointer during replacement.
+// On Windows, replacement can briefly hide a mutable pointer or deny sharing.
 // Retry only that read, never parsing errors, writes, leases or model work.
 // Callers retain their path/link/schema validation on every attempt.
 export async function readPublished(operation, { platform = process.platform, wait = delay } = {}) {
   for (let attempt = 0; ; attempt++) {
     try { return await operation(); }
     catch (error) {
-      if (platform !== 'win32' || error.code !== 'ENOENT' || attempt >= waits.length) throw error;
+      if (!retryable(platform, error) || attempt >= waits.length) throw error;
       await wait(waits[attempt]);
     }
   }
@@ -22,7 +23,7 @@ export function readPublishedSync(operation, { platform = process.platform, wait
   for (let attempt = 0; ; attempt++) {
     try { return operation(); }
     catch (error) {
-      if (platform !== 'win32' || error.code !== 'ENOENT' || attempt >= waits.length) throw error;
+      if (!retryable(platform, error) || attempt >= waits.length) throw error;
       wait(waits[attempt]);
     }
   }

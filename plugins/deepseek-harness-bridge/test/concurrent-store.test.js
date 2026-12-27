@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readFile, readdir, rename, rm, writeFile, access } from 'node:fs/promises';
+import { mkdtemp, mkdir, open, readFile, readdir, rename, rm, unlink, writeFile, access } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -209,7 +209,164 @@ record.attempts[0].status='completed';record.attempts[0].cleanup='confirmed';awa
   assert.equal((await first.read()).leases.length, 0);
 });
 
-const filesystemError = code => Object.assign(new Error(`fixture ${code}`), { code, syscall: 'rename' });
+const filesystemError = (code, syscall = 'rename') => Object.assign(new Error(`fixture ${code}`), { code, syscall });
+
+test('registry open retries Windows sharing errors only for a regular or just-retired lock', async t => {
+  const { first, dataDir } = await fixture(t); await first.initialize();
+  const path = join(first.dataDir, 'registry.lock');
+  await writeFile(path, 'previous owner');
+  let attempts = 0; let calls = 0; const waits = [];
+  const store = new ConcurrentStore({ dataDir, lockIO: {
+    platform: 'win32', now: () => 0,
+    openFile: async (target, flags, mode) => {
+      assert.equal(target, path); assert.equal(flags, 'wx'); assert.equal(mode, 0o600);
+      attempts++;
+      if (attempts === 1) throw filesystemError('EPERM', 'open');
+      if (attempts === 2) throw filesystemError('EACCES', 'open');
+      return open(target, flags, mode);
+    },
+    wait: async ms => {
+      waits.push(ms);
+      if (waits.length === 1) {
+        assert.equal(await readFile(path, 'utf8'), 'previous owner');
+        await unlink(path); // The previous owner releases the regular lock.
+      }
+    },
+  } });
+  await store.transaction(() => { calls++; return { commit: true }; });
+  assert.equal(calls, 1); assert.equal(attempts, 3); assert.deepEqual(waits, [25, 25]);
+  assert.equal((await first.read()).revision, 1);
+});
+
+test('registry open bounds sharing retries independently of EEXIST and propagates the open failure', async t => {
+  const { dataDir } = await fixture(t);
+  for (const [platform, code, registryWaitMs, expected, opens = expected.length + 1] of [
+    ['win32', 'EPERM', 5000, Array(8).fill(25)], ['win32', 'EACCES', 5000, Array(8).fill(25)],
+    ['win32', 'EACCES', 32, [25, 7], 2],
+    ['win32', 'EPERM', 0, []], ['win32', 'EEXIST', 210, [...Array(8).fill(25), 10]],
+    ['win32', 'EBUSY', 5000, []], ['linux', 'EPERM', 5000, []], ['linux', 'EACCES', 5000, []],
+  ]) {
+    let elapsed = 0; let attempts = 0; let probes = 0; const waits = [];
+    const failure = filesystemError(code, 'open');
+    const store = new ConcurrentStore({ dataDir, registryWaitMs, lockIO: {
+      platform, now: () => elapsed, wait: ms => { waits.push(ms); elapsed += ms; },
+      openFile: async () => { attempts++; throw failure; },
+      lstatFile: async () => { probes++; throw filesystemError('ENOENT', 'lstat'); },
+    } });
+    await assert.rejects(store.transaction(() => assert.fail('lock required')),
+      error => code === 'EEXIST' ? error.code === 'STATE_LOCKED' : error === failure);
+    assert.deepEqual(waits, expected); assert.equal(attempts, opens);
+    assert.equal(probes, code === 'EEXIST' ? 0 : expected.length);
+  }
+});
+
+test('registry open stops when probing or waiting exhausts the transient retry budget', async t => {
+  const { dataDir } = await fixture(t);
+  for (const slowProbe of [false, true]) {
+    let elapsed = 0; let attempts = 0;
+    const failure = filesystemError('EACCES', 'open');
+    const store = new ConcurrentStore({ dataDir, registryWaitMs: 30, lockIO: {
+      platform: 'win32', now: () => elapsed,
+      openFile: async () => { attempts++; throw failure; },
+      lstatFile: async () => { elapsed = slowProbe ? 31 : 10; throw filesystemError('ENOENT', 'lstat'); },
+      wait: ms => { assert.equal(slowProbe, false); assert.equal(ms, 20); elapsed += 25; },
+    } });
+    await assert.rejects(store.transaction(() => assert.fail('lock required')), error => error === failure);
+    assert.equal(attempts, 1);
+  }
+});
+
+test('registry open preserves the original error for non-files, links and inconclusive probes', async t => {
+  const { dataDir } = await fixture(t);
+  for (const lstatFile of [
+    async () => ({ isFile: () => false, isSymbolicLink: () => false }),
+    async () => ({ isFile: () => true, isSymbolicLink: () => true }),
+    async () => { throw filesystemError('EPERM', 'lstat'); },
+  ]) {
+    const failure = filesystemError('EACCES', 'open'); let attempts = 0;
+    const store = new ConcurrentStore({ dataDir, lockIO: {
+      platform: 'win32', lstatFile, wait: () => assert.fail('unsafe retry'),
+      openFile: async () => { attempts++; throw failure; },
+    } });
+    await assert.rejects(store.transaction(() => assert.fail('lock required')), error => error === failure);
+    assert.equal(attempts, 1);
+  }
+});
+
+async function releaseFixture(t, name, { platform = 'win32', now = () => 0, wait, unlinkFile }) {
+  const { dataDir, workspace, second } = await fixture(t);
+  const store = new ConcurrentStore({ dataDir, lockIO: { platform, now, wait,
+    unlinkFile: path => path.endsWith(name) ? unlinkFile(path) : unlink(path),
+  } });
+  await store.initialize();
+  if (name === 'registry.lock') {
+    return { observer: second, path: join(store.dataDir, name),
+      release: () => store.transaction(() => ({ commit: true })) };
+  }
+  const record = task(workspace); await store.admit(record, options(record));
+  Object.assign(record.attempts[0], { status: 'completed', cleanup: 'confirmed' });
+  await store.persist(record);
+  return { observer: second, path: join(store.taskDirectory(record.taskId), name),
+    release: () => store.release(record.taskId, { cleanup: 'confirmed' }) };
+}
+
+for (const name of ['registry.lock', 'lease.lock']) {
+  test(`${name} removal retries only the transient Windows unlink and commits once`, async t => {
+    let attempts = 0; const waits = [];
+    const f = await releaseFixture(t, name, {
+      wait: ms => waits.push(ms),
+      unlinkFile: async path => {
+        attempts++;
+        if (attempts === 1) throw filesystemError('EPERM', 'unlink');
+        if (attempts === 2) throw filesystemError('EBUSY', 'unlink');
+        await unlink(path);
+      },
+    });
+    const before = await f.observer.read(); await f.release();
+    const after = await f.observer.read();
+    assert.equal(after.revision, before.revision + 1); assert.equal(after.leases.length, 0);
+    assert.equal(attempts, 3); assert.deepEqual(waits, [10, 20]);
+    await assert.rejects(access(f.path), { code: 'ENOENT' });
+  });
+
+  test(`${name} removal preserves ownership after exhaustion, deadline or a nonretryable error`, async t => {
+    for (const [platform, code, oversleep, expected] of [
+      ['win32', 'EBUSY', false, [10, 20, 40, 80, 160]], ['win32', 'EPERM', true, [10]],
+      ['win32', 'EACCES', false, []], ['linux', 'EBUSY', false, []],
+    ]) {
+      let attempts = 0; let elapsed = 0; const waits = []; const failure = filesystemError(code, 'unlink');
+      const f = await releaseFixture(t, name, {
+        platform, now: () => elapsed, wait: ms => { waits.push(ms); elapsed += oversleep ? 500 : ms; },
+        unlinkFile: async () => { attempts++; throw failure; },
+      });
+      await assert.rejects(f.release(), error => error === failure);
+      assert.deepEqual(waits, expected); assert.equal(attempts, oversleep ? 1 : expected.length + 1);
+      await access(f.path);
+      const view = await f.observer.read();
+      if (name === 'lease.lock') assert.equal(view.leases.length, 1);
+      else assert.equal(view.revision, 1);
+    }
+  });
+
+  test(`${name} removal rechecks the nonce after waiting and preserves a replacement lock`, async t => {
+    let attempts = 0; let replacement;
+    const f = await releaseFixture(t, name, {
+      wait: async () => {
+        const original = JSON.parse(await readFile(f.path, 'utf8'));
+        replacement = JSON.stringify({ ...original, nonce: randomUUID() });
+        await writeFile(f.path, replacement);
+      },
+      unlinkFile: async path => {
+        if (++attempts === 1) throw filesystemError('EBUSY', 'unlink');
+        await unlink(path);
+      },
+    });
+    await assert.rejects(f.release(), { code: name === 'registry.lock' ? 'RECOVERY_REQUIRED' : 'NOT_OWNER' });
+    assert.equal(attempts, 1); assert.equal(await readFile(f.path, 'utf8'), replacement);
+    if (name === 'lease.lock') assert.equal((await f.observer.read()).leases.length, 1);
+  });
+}
+
 for (const persistent of [false, true]) {
   test(`terminal registry publication ${persistent ? 'retains quarantine after persistent' : 'recovers from one transient'} Windows sharing failure`, async t => {
     const f = await fixture(t); let armed = false; let attempts = 0; let elapsed = 0; let calls = 0;

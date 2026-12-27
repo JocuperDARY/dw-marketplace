@@ -3,6 +3,7 @@
 ## 6.0.0 — 2026-12-27
 
 - Adopt the MIT + No Capture License (`MITNC-1.1`, `LicenseRef-MITNC-1.1`) and update the package notices. The MCP tools, protocol 4 and third-party dependency versions are unchanged.
+- Capture both child streams through anonymous pipes in the Windows PowerShell sandbox and retry transient Windows file conflicts during lock operations and published state reads.
 
 ## 5.0.0 — 2026-12-23
 
